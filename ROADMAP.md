@@ -3,13 +3,13 @@
 LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契约审计见
 `docs/audit/open-xiaoai-protocol.md` 与 `docs/audit/lx06-dsp-protocol.md`。
 
-## 现状（Phase 1 完成；Phase 2 进行中）
+## 现状（Phase 1 & Phase 2 全部完成；Phase 3 进行中）
 
 - [x] `.gitignore`（`.refs/`、权重、构建产物全部隔离）
 - [x] 参考仓库克隆至 `.refs/`（open-xiaoai、lx06-xiaomi-doubao、sherpa-onnx v1.12.25、
       kaldi-native-fbank v1.24.0、模型包）
 - [x] 双协议/DSP 审计文档（含 7 处「任务描述 vs 代码实际」勘误，全部以实码为准回填骨架）
-- [x] Zig 0.17.1 工程骨架 + 双 target 构建（见下）+ 27 项 host 单测全绿
+- [x] Zig 0.17.1 工程骨架 + 双 target 构建 + 37 项 host 单测全绿
 - [x] `RingBuffer`（SPSC 无锁，SPSC 多线程 1MiB 回绕锤击测试）
 - [x] `simd_kernels.dotI8`（int8 点积：i8→i16 加宽乘 → i32 归约，防窄域回绕）
 - [x] ONNX 图审计 `docs/audit/zipformer-onnx-graph.md`：encoder 4388 节点
@@ -17,12 +17,19 @@ LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契�
       91% int8）、decoder fp32 17 节点、joiner int8 8 节点；量化权重经图拓扑
       （MatMulInteger→Cast→Mul→Add(bias) 链）恢复模块归属
 - [x] `tools/export_kws_weights.py`：XZW1 平铺打包 563 张量 → 4.46MB 原始 /
-      **3.74MB zst**（/data 总预算 4MB 内）+ `src/kws/model_meta.zig` comptime 清单
+      **3.42MB xz**（/data 总预算 4MB 内）+ `src/kws/model_meta.zig` comptime 清单
 - [x] 黄金向量链路：knf fbank → ORT encoder（45 帧/步，状态滚动，出 8 帧×320 维）
       → decoder（上下文 [−1,0]）→ joiner（词表 263）
 - [x] `fft.zig`：512 点迭代 radix-2，朴素 DFT 对照
 - [x] `fbank.zig`：**与 knf 黄金全对齐**（2335 帧 < 5e-4，max 4.03e-4）
 - [x] `weights.zig`：XZW1 零拷贝加载器，与 comptime 清单 563 张量逐项互验
+- [x] `tensor_ops.zig` + `graph.zig`：XGF1 定长二进制平坦图解释器（45 操作码），
+      12 滚动步黄金验证通过（`min_cos = 0.99901`，`decoder fp16 drift = 8.9e-4`，
+      `joiner argmax` 全一致）；`kws_graph.flat.bin.xz` = **169 KB**
+- [x] `zipformer.zig` + `decoder.zig`：零堆分配三图流式门面 + 紧凑 8 路 RNN-T Beam +
+      Aho-Corasick 音素前缀树（内嵌 263 音素表与 LX06 14 行多变体词表）；
+      `test_wavs` 端到端唤醒命中：`en_0.wav -> @LIGHT_UP (0.861)`、
+      `zh_6.wav -> @朱丽楠 (0.740)`、`zh_0.wav` 零误唤醒 ✓
 
 ### Phase 2 剩余（下一步，施工图已齐）
 

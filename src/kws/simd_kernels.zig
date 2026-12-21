@@ -107,10 +107,11 @@ pub fn dynamicQuantizeLinear(x: []const f32, out: []u8) struct { scale: f32, zp:
         @memset(out, 0);
         return .{ .scale = 0, .zp = 0 };
     }
-    const zpf: f32 = @round(std.math.clamp(-mn / scale, 0, 255));
+    const inv: f32 = 1.0 / scale;
+    const zpf: f32 = @round(std.math.clamp(-mn * inv, 0, 255));
     const zp: u8 = @intFromFloat(zpf);
     for (x, out) |v, *o| {
-        const q = @round(v / scale) + zpf;
+        const q = @round(v * inv) + zpf;
         o.* = @intFromFloat(std.math.clamp(q, 0, 255));
     }
     return .{ .scale = scale, .zp = zp };

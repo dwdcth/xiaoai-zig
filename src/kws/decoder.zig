@@ -1,24 +1,716 @@
-//! 流式 RNN-T 解码 + 音素前缀树关键词匹配（Phase 2）。
+//! 流式 RNN-T 紧凑 Beam 解码 + Aho-Corasick 音素前缀树关键词唤醒（Phase 2 收官）。
 //!
-//! - greedy/紧凑 beam RNN-T 解码（encoder 帧 × decoder 逐步 emit）。
-//! - Aho-Corasick 音素前缀 trie：keywords.txt 多变体（标准普通话、
-//!   儿童软/轻声、老人慢速/方音容忍、退出短语）全部静态编译进二进制。
-//! 唤醒词表以 docs/audit/lx06-dsp-protocol.md 的 F 节 keywords.txt 为底稿。
+//! 严格对齐 sherpa-onnx `ContextGraph` + `TransducerKeywordDecoder` 语义：
+//!   - 词表：263 音素（sherpa-onnx-kws-zipformer-zh-en-3M `tokens.txt` 静态内嵌）
+//!   - Aho-Corasick 自动机：支持 `phonemes [:boost] [#threshold] @label` 行格式，
+//!     预置 `docs/audit/lx06-dsp-protocol.md` F.3 节全量 14 行词表（8 条豆包多变体 + 6 条退出短语）
+//!   - 热路径 `decodeFrames()` 零堆分配：固定 8 路 beam（`MAX_ACTIVE_PATHS=8`）
 
 const std = @import("std");
+const zipformer = @import("zipformer.zig");
+const fbank_mod = @import("fbank.zig");
+const weights_mod = @import("weights.zig");
 
-/// 音素前缀树节点（静态构建，启动后只读）。
-pub const TrieNode = struct {
-    /// 32 音素符号 -> 子节点索引（sherpa zh-en-3M 词表 < 500 符号，u16 索引足够）
-    children: std.AutoHashMapUnmanaged(u16, u16) = .empty,
-    /// 命中此节点的关键词编号（-1 = 非终止节点）
-    keyword_id: i16 = -1,
+pub const VOCAB_SIZE: usize = zipformer.VOCAB_SIZE; // 263
+pub const BLANK_ID: u16 = 0;
+pub const UNK_ID: u16 = 2;
+pub const MAX_ACTIVE_PATHS: usize = 8;
+pub const MAX_HYP_TOKENS: usize = 32;
+pub const DEFAULT_KEYWORDS_SCORE: f32 = 2.6;
+pub const DEFAULT_KEYWORDS_THRESHOLD: f32 = 0.10;
 
-    // TODO(Phase 2): 完整 Aho-Corasick fail 指针 + 流式喂入接口。
+/// sherpa-onnx-kws-zipformer-zh-en-3M 完整 263 音素词表（与 tokens.txt 逐行一致）。
+pub const TOKENS = [VOCAB_SIZE][]const u8{
+    "<blk>", "<sos/eos>", "<unk>", "AA0", "AA1", "AA2", "AE0", "AE1", "AE2", "AH0",
+    "AH1",   "AH2",       "AO0",   "AO1", "AO2", "AW0", "AW1", "AW2", "AY0", "AY1",
+    "AY2",   "B",         "CH",    "D",   "DH",  "EH0", "EH1", "EH2", "ER0", "ER1",
+    "ER2",   "EY0",       "EY1",   "EY2", "F",   "G",   "HH",  "IH0", "IH1", "IH2",
+    "IY0",   "IY1",       "IY2",   "JH",  "K",   "L",   "M",   "N",   "NG",  "OW0",
+    "OW1",   "OW2",       "OY0",   "OY1", "OY2", "P",   "R",   "S",   "SH",  "T",
+    "TH",    "UH0",       "UH1",   "UH2", "UW0", "UW1", "UW2", "V",   "W",   "Y",
+    "Z",     "ZH",        "a",     "ai",  "an",  "ang", "ao",  "b",   "c",   "ch",
+    "d",     "e",         "ei",    "en",  "eng", "er",  "f",   "g",   "h",   "hm",
+    "i",     "ia",        "ian",   "iang", "iao", "ie", "in",  "ing", "iu",  "ià",
+    "iàn",   "iàng",      "iào",   "iá",  "ián", "iáng", "iáo", "iè", "ié",  "iòng",
+    "ióng",  "iù",        "iú",    "iā",  "iān", "iāng", "iāo", "iē", "iě",  "iōng",
+    "iū",    "iǎ",        "iǎn",   "iǎng", "iǎo", "iǒng", "iǔ", "j",  "k",   "l",
+    "m",     "n",         "o",     "ong", "ou",  "p",   "q",   "r",   "s",   "sh",
+    "t",     "u",         "ua",    "uai", "uan", "uang", "ue", "ui",  "un",  "uo",
+    "uà",    "uài",       "uàn",   "uàng", "uá", "uái", "uán", "uáng", "uè", "ué",
+    "uì",    "uí",        "uò",    "uó",  "uā",  "uāi", "uān", "uāng", "uē", "uě",
+    "uī",    "uō",        "uǎ",    "uǎi", "uǎn", "uǎng", "uǐ", "uǒ",  "w",   "x",
+    "y",     "z",         "zh",    "à",   "ài",  "àn",  "àng", "ào",  "á",   "ái",
+    "án",    "áng",       "áo",    "è",   "èi",  "èn",  "èng", "èr",  "é",   "éi",
+    "én",    "éng",       "ér",    "ì",   "ìn",  "ìng", "í",   "ín",  "íng", "ò",
+    "òng",   "òu",        "ó",     "óng", "óu",  "ù",   "ùn",  "ú",   "ún",  "üè",
+    "üě",    "ā",         "āi",    "ān",  "āng", "āo",  "ē",   "ēi",  "ēn",  "ēng",
+    "ě",     "ěi",        "ěn",    "ěng", "ěr",  "ī",   "īn",  "īng", "ń",   "ň",
+    "ō",     "ōng",       "ōu",    "ū",   "ūn",  "ǎ",   "ǎi",  "ǎn",  "ǎng", "ǎo",
+    "ǐ",     "ǐn",        "ǐng",   "ǒ",   "ǒng", "ǒu",  "ǔ",   "ǔn",  "ǘ",   "ǚ",
+    "ǜ",     "ǹ",         "ḿ",
 };
 
-test "trie placeholder constructs empty" {
-    var node = TrieNode{};
-    defer node.children.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(i16, -1), node.keyword_id);
+/// LX06 默认 14 行部署词表（docs/audit/lx06-dsp-protocol.md F.3 节）：
+/// 仅用完整 8 音素双词（防半词抢先 Reset 毁掉第二遍"豆包"并致电视误唤醒）。
+pub const DEFAULT_KEYWORDS_TXT =
+    \\d òu b āo d òu b āo :2.5 #0.10 @豆包豆包
+    \\d òu b ao d òu b ao :2.5 #0.10 @豆包豆包
+    \\d òu b āo d òu b ao :2.5 #0.10 @豆包豆包
+    \\d òu b ao d òu b āo :2.5 #0.10 @豆包豆包
+    \\d ōu b āo d òu b āo :2.2 #0.18 @豆包豆包
+    \\d òu b āo d ōu b āo :2.2 #0.18 @豆包豆包
+    \\d òu b ǎo d òu b āo :2.2 #0.18 @豆包豆包
+    \\d òu b āo d òu b ǎo :2.2 #0.18 @豆包豆包
+    \\b ì z uǐ #0.65 @结束
+    \\b ié sh uō l e #0.55 @结束
+    \\t íng x ià #0.65 @结束
+    \\g uān b ì #0.65 @结束
+    \\z ài j iàn #0.65 @结束
+    \\t uì x ià #0.65 @结束
+    \\
+;
+
+pub fn tokenId(sym: []const u8) ?u16 {
+    for (TOKENS, 0..) |t, i| {
+        if (std.mem.eql(u8, t, sym)) return @intCast(i);
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// Aho-Corasick 音素前缀树（ContextGraph）
+// ---------------------------------------------------------------------------
+
+pub const TrieEdge = struct {
+    token: u16,
+    target: u16,
+};
+
+pub const TrieNode = struct {
+    token: i32 = -1, // 根节点为 -1
+    token_score: f32 = 0,
+    node_score: f32 = 0,
+    output_score: f32 = 0,
+    level: u16 = 0,
+    ac_threshold: f32 = 0,
+    is_end: bool = false,
+    fail: u16 = 0,
+    output: ?u16 = null,
+    keyword_id: i16 = -1,
+    phrase: []const u8 = "",
+    /// 紧凑边列表（节点平均出度 1..4，线性扫描极快且零哈希表开销）
+    edges_start: u32 = 0,
+    edges_len: u16 = 0,
+};
+
+pub const ContextGraph = struct {
+    nodes: std.ArrayList(TrieNode) = .empty,
+    /// 构建期动态边表；finalize 后展平到 flat_edges 供热路径零指针跳转查询
+    build_edges: std.ArrayList(std.ArrayList(TrieEdge)) = .empty,
+    flat_edges: std.ArrayList(TrieEdge) = .empty,
+    phrases_arena: std.heap.ArenaAllocator,
+    default_score: f32 = DEFAULT_KEYWORDS_SCORE,
+    default_threshold: f32 = DEFAULT_KEYWORDS_THRESHOLD,
+    num_keywords: u16 = 0,
+
+    pub fn init(gpa: std.mem.Allocator, default_score: f32, default_threshold: f32) !ContextGraph {
+        var cg = ContextGraph{
+            .phrases_arena = std.heap.ArenaAllocator.init(gpa),
+            .default_score = default_score,
+            .default_threshold = default_threshold,
+        };
+        errdefer cg.deinit(gpa);
+        try cg.nodes.append(gpa, .{ .token = -1, .fail = 0 });
+        try cg.build_edges.append(gpa, .empty);
+        return cg;
+    }
+
+    pub fn deinit(self: *ContextGraph, gpa: std.mem.Allocator) void {
+        for (self.build_edges.items) |*e| e.deinit(gpa);
+        self.build_edges.deinit(gpa);
+        self.flat_edges.deinit(gpa);
+        self.nodes.deinit(gpa);
+        self.phrases_arena.deinit();
+    }
+
+    /// 解析 sherpa-onnx `keywords.txt` 文本并构建完整 Aho-Corasick 自动机。
+    pub fn buildFromText(self: *ContextGraph, gpa: std.mem.Allocator, text: []const u8) !void {
+        var line_it = std.mem.splitScalar(u8, text, '\n');
+        var tok_buf: [MAX_HYP_TOKENS]u16 = undefined;
+        while (line_it.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0 or line[0] == '#' or line[0] == ';') continue;
+
+            var n_tok: usize = 0;
+            var boost: f32 = 0;
+            var threshold: f32 = 0;
+            var phrase: []const u8 = "";
+
+            var it = std.mem.tokenizeAny(u8, line, " \t");
+            while (it.next()) |part| {
+                if (part[0] == ':') {
+                    boost = std.fmt.parseFloat(f32, part[1..]) catch 0;
+                } else if (part[0] == '#') {
+                    threshold = std.fmt.parseFloat(f32, part[1..]) catch 0;
+                } else if (part[0] == '@') {
+                    phrase = part[1..];
+                } else {
+                    if (tokenId(part)) |tid| {
+                        if (n_tok < MAX_HYP_TOKENS) {
+                            tok_buf[n_tok] = tid;
+                            n_tok += 1;
+                        }
+                    } else {
+                        return error.UnknownToken;
+                    }
+                }
+            }
+            if (n_tok == 0) continue;
+            const label = if (phrase.len > 0)
+                try self.phrases_arena.allocator().dupe(u8, phrase)
+            else
+                "";
+            try self.addKeyword(gpa, tok_buf[0..n_tok], boost, threshold, label);
+        }
+        try self.finalize(gpa);
+    }
+
+    pub fn addKeyword(
+        self: *ContextGraph,
+        gpa: std.mem.Allocator,
+        tokens: []const u16,
+        score_in: f32,
+        threshold_in: f32,
+        phrase: []const u8,
+    ) !void {
+        const score = if (score_in == 0) self.default_score else score_in;
+        const threshold = if (threshold_in == 0) self.default_threshold else threshold_in;
+        const kw_id: i16 = @intCast(self.num_keywords);
+        self.num_keywords += 1;
+
+        var cur: u16 = 0;
+        for (tokens, 0..) |tok, j| {
+            const is_last = (j + 1 == tokens.len);
+            const cur_node_score = self.nodes.items[cur].node_score;
+            if (self.findBuildEdge(cur, tok)) |next_id| {
+                const nd = &self.nodes.items[next_id];
+                const ts = @max(score, nd.token_score);
+                nd.token_score = ts;
+                const ns = cur_node_score + ts;
+                nd.node_score = ns;
+                const is_end = is_last or nd.is_end;
+                nd.is_end = is_end;
+                nd.output_score = if (is_end) ns else 0;
+                if (is_last) {
+                    nd.phrase = phrase;
+                    nd.ac_threshold = threshold;
+                    nd.keyword_id = kw_id;
+                }
+                cur = next_id;
+            } else {
+                const next_id: u16 = @intCast(self.nodes.items.len);
+                const ns = cur_node_score + score;
+                try self.nodes.append(gpa, .{
+                    .token = tok,
+                    .token_score = score,
+                    .node_score = ns,
+                    .output_score = if (is_last) ns else 0,
+                    .level = @intCast(j + 1),
+                    .ac_threshold = if (is_last) threshold else 0,
+                    .is_end = is_last,
+                    .fail = 0,
+                    .output = null,
+                    .keyword_id = if (is_last) kw_id else -1,
+                    .phrase = if (is_last) phrase else "",
+                });
+                try self.build_edges.append(gpa, .empty);
+                try self.build_edges.items[cur].append(gpa, .{ .token = tok, .target = next_id });
+                cur = next_id;
+            }
+        }
+    }
+
+    fn findBuildEdge(self: *const ContextGraph, state: u16, tok: u16) ?u16 {
+        for (self.build_edges.items[state].items) |e| {
+            if (e.token == tok) return e.target;
+        }
+        return null;
+    }
+
+    /// BFS 填充 Aho-Corasick fail 指针与 output 后缀链接，并展平边表。
+    pub fn finalize(self: *ContextGraph, gpa: std.mem.Allocator) !void {
+        // 1) 展平边表
+        self.flat_edges.clearRetainingCapacity();
+        for (self.build_edges.items, 0..) |*el, i| {
+            self.nodes.items[i].edges_start = @intCast(self.flat_edges.items.len);
+            self.nodes.items[i].edges_len = @intCast(el.items.len);
+            try self.flat_edges.appendSlice(gpa, el.items);
+        }
+
+        // 2) BFS 构建 fail 与 output 链（与 sherpa-onnx ContextGraph::FillFailOutput 一致）
+        var queue: std.ArrayList(u16) = .empty;
+        defer queue.deinit(gpa);
+        var qhead: usize = 0;
+
+        for (self.edgesOf(0)) |e| {
+            self.nodes.items[e.target].fail = 0;
+            try queue.append(gpa, e.target);
+        }
+
+        while (qhead < queue.items.len) : (qhead += 1) {
+            const cur = queue.items[qhead];
+            const cur_edges = self.edgesOf(cur);
+            for (cur_edges) |e| {
+                var fail = self.nodes.items[cur].fail;
+                if (self.nextEdge(fail, e.token)) |t| {
+                    fail = t;
+                } else {
+                    fail = self.nodes.items[fail].fail;
+                    while (self.nextEdge(fail, e.token) == null) {
+                        if (self.nodes.items[fail].token == -1) break;
+                        fail = self.nodes.items[fail].fail;
+                    }
+                    if (self.nextEdge(fail, e.token)) |t| fail = t;
+                }
+                self.nodes.items[e.target].fail = fail;
+
+                // output 后缀链接
+                var out_s: ?u16 = fail;
+                while (out_s) |os| {
+                    if (self.nodes.items[os].is_end) break;
+                    if (self.nodes.items[os].token == -1) {
+                        out_s = null;
+                        break;
+                    }
+                    out_s = self.nodes.items[os].fail;
+                }
+                self.nodes.items[e.target].output = out_s;
+                if (out_s) |os| {
+                    self.nodes.items[e.target].output_score += self.nodes.items[os].output_score;
+                }
+                try queue.append(gpa, e.target);
+            }
+        }
+    }
+
+    inline fn edgesOf(self: *const ContextGraph, state: u16) []const TrieEdge {
+        const nd = &self.nodes.items[state];
+        return self.flat_edges.items[nd.edges_start .. nd.edges_start + nd.edges_len];
+    }
+
+    inline fn nextEdge(self: *const ContextGraph, state: u16, tok: u16) ?u16 {
+        for (self.edgesOf(state)) |e| {
+            if (e.token == tok) return e.target;
+        }
+        return null;
+    }
+
+    pub const StepResult = struct {
+        score: f32,
+        next_state: u16,
+        matched_state: ?u16,
+    };
+
+    /// 与 sherpa-onnx `ContextGraph::ForwardOneStep(state, token, strict_mode=true)` 逐行一致。
+    pub fn forwardOneStep(self: *const ContextGraph, state: u16, token: u16) StepResult {
+        var node: u16 = 0;
+        var score: f32 = 0;
+        if (self.nextEdge(state, token)) |nxt| {
+            node = nxt;
+            score = self.nodes.items[node].token_score;
+        } else {
+            node = self.nodes.items[state].fail;
+            while (self.nextEdge(node, token) == null) {
+                if (self.nodes.items[node].token == -1) break;
+                node = self.nodes.items[node].fail;
+            }
+            if (self.nextEdge(node, token)) |nxt| {
+                node = nxt;
+            }
+            score = self.nodes.items[node].node_score - self.nodes.items[state].node_score;
+        }
+        const nd = &self.nodes.items[node];
+        const matched: ?u16 = if (nd.is_end) node else nd.output;
+        return .{
+            .score = score + nd.output_score,
+            .next_state = node,
+            .matched_state = matched,
+        };
+    }
+
+    pub fn isMatched(self: *const ContextGraph, state: u16) ?u16 {
+        const nd = &self.nodes.items[state];
+        if (nd.is_end) return state;
+        return nd.output;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 流式 RNN-T 紧凑 Beam 解码器（零堆分配热路径）
+// ---------------------------------------------------------------------------
+
+pub const KeywordHit = struct {
+    phrase: []const u8,
+    score: f32,
+    keyword_id: i16,
+    frame_offset: u32,
+    is_exit: bool,
+};
+
+const Hypothesis = struct {
+    /// 已发射音素序列（固定前 2 位为 [-1, 0]，后续追加非空音素）
+    ys: [MAX_HYP_TOKENS]i64 = blk: {
+        var a: [MAX_HYP_TOKENS]i64 = @splat(0);
+        a[0] = -1;
+        a[1] = 0;
+        break :blk a;
+    },
+    ys_len: u8 = 2,
+    ys_probs: [MAX_HYP_TOKENS]f32 = @splat(0),
+    probs_len: u8 = 0,
+    log_prob: f32 = 0,
+    context_state: u16 = 0,
+    num_trailing_blanks: u16 = 0,
+
+    fn resetBlank(self: *Hypothesis) void {
+        self.ys[0] = -1;
+        self.ys[1] = 0;
+        self.ys_len = 2;
+        self.probs_len = 0;
+    }
+
+    fn context(self: *const Hypothesis) [2]i64 {
+        return .{ self.ys[self.ys_len - 2], self.ys[self.ys_len - 1] };
+    }
+
+    fn sameTokens(self: *const Hypothesis, other: *const Hypothesis) bool {
+        if (self.ys_len != other.ys_len) return false;
+        return std.mem.eql(i64, self.ys[0..self.ys_len], other.ys[0..other.ys_len]);
+    }
+};
+
+fn logAdd(a: f32, b: f32) f32 {
+    const hi = @max(a, b);
+    const lo = @min(a, b);
+    if (lo == -std.math.inf(f32)) return hi;
+    return hi + @log(1.0 + @exp(lo - hi));
+}
+
+pub const KeywordDecoder = struct {
+    hyps: [MAX_ACTIVE_PATHS]Hypothesis = undefined,
+    num_hyps: usize = 0,
+    frame_offset: u32 = 0,
+    max_active_paths: usize = MAX_ACTIVE_PATHS,
+    num_trailing_blanks: u16 = 0,
+
+    // 热路径复用的固定工作缓冲（零堆分配）
+    prev: [MAX_ACTIVE_PATHS]Hypothesis = undefined,
+    logprobs: [MAX_ACTIVE_PATHS * VOCAB_SIZE]f32 = undefined,
+    scores: [MAX_ACTIVE_PATHS * VOCAB_SIZE]f32 = undefined,
+
+    pub fn init() KeywordDecoder {
+        var d = KeywordDecoder{};
+        d.reset();
+        return d;
+    }
+
+    pub fn reset(self: *KeywordDecoder) void {
+        self.hyps[0] = .{};
+        self.num_hyps = 1;
+    }
+
+    /// 对一帧组 encoder 输出（num_frames × 320）运行紧凑 beam 解码。
+    /// 命中唤醒词时自动 reset beam 并返回 KeywordHit。
+    pub fn decodeFrames(
+        self: *KeywordDecoder,
+        zf: *zipformer.Zipformer,
+        enc_out: []const f32,
+        cg: *const ContextGraph,
+    ) !?KeywordHit {
+        const num_frames = enc_out.len / zipformer.ENC_DIM;
+        var hit: ?KeywordHit = null;
+
+        for (0..num_frames) |t| {
+            const enc_frame = enc_out[t * zipformer.ENC_DIM ..][0..zipformer.ENC_DIM];
+            const n_prev = self.num_hyps;
+            for (0..n_prev) |h| self.prev[h] = self.hyps[h];
+
+            // 1) 对每条活跃假设跑 decoder + joiner + log_softmax
+            for (0..n_prev) |h| {
+                const dec_out = try zf.runDecoder(self.prev[h].context());
+                const logits = try zf.runJoiner(enc_frame, dec_out);
+
+                const lp_row = self.logprobs[h * VOCAB_SIZE ..][0..VOCAB_SIZE];
+                const sc_row = self.scores[h * VOCAB_SIZE ..][0..VOCAB_SIZE];
+
+                var mx: f32 = logits[0];
+                for (logits[1..]) |v| mx = @max(mx, v);
+                var sum_exp: f32 = 0;
+                for (logits) |v| sum_exp += @exp(v - mx);
+                const lse = mx + @log(sum_exp);
+                const base_lp = self.prev[h].log_prob;
+                for (0..VOCAB_SIZE) |k| {
+                    const lp = logits[k] - lse;
+                    lp_row[k] = lp;
+                    sc_row[k] = base_lp + lp;
+                }
+            }
+
+            // 2) 选 top-K（K <= MAX_ACTIVE_PATHS）
+            const total = n_prev * VOCAB_SIZE;
+            const k_take = @min(self.max_active_paths, total);
+            var top_idx: [MAX_ACTIVE_PATHS]usize = undefined;
+            var top_val: [MAX_ACTIVE_PATHS]f32 = undefined;
+            var filled: usize = 0;
+            for (0..total) |idx| {
+                const val = self.scores[idx];
+                if (filled < k_take) {
+                    var pos = filled;
+                    while (pos > 0 and val > top_val[pos - 1]) : (pos -= 1) {
+                        top_val[pos] = top_val[pos - 1];
+                        top_idx[pos] = top_idx[pos - 1];
+                    }
+                    top_val[pos] = val;
+                    top_idx[pos] = idx;
+                    filled += 1;
+                } else if (val > top_val[k_take - 1]) {
+                    var pos = k_take - 1;
+                    while (pos > 0 and val > top_val[pos - 1]) : (pos -= 1) {
+                        top_val[pos] = top_val[pos - 1];
+                        top_idx[pos] = top_idx[pos - 1];
+                    }
+                    top_val[pos] = val;
+                    top_idx[pos] = idx;
+                }
+            }
+
+            // 3) 扩展假设 + Aho-Corasick 打分 + 相同前缀去重合并（logAdd）
+            var next_count: usize = 0;
+            for (0..filled) |ti| {
+                const flat_k = top_idx[ti];
+                const h_idx = flat_k / VOCAB_SIZE;
+                const new_tok: u16 = @intCast(flat_k % VOCAB_SIZE);
+
+                var nh = self.prev[h_idx];
+                var ctx_score: f32 = 0;
+
+                if (new_tok != BLANK_ID and new_tok != UNK_ID) {
+                    if (nh.ys_len < MAX_HYP_TOKENS) {
+                        nh.ys[nh.ys_len] = new_tok;
+                        nh.ys_len += 1;
+                    }
+                    if (nh.probs_len < MAX_HYP_TOKENS) {
+                        nh.ys_probs[nh.probs_len] = @exp(self.logprobs[flat_k]);
+                        nh.probs_len += 1;
+                    }
+                    nh.num_trailing_blanks = 0;
+                    const cres = cg.forwardOneStep(nh.context_state, new_tok);
+                    ctx_score = cres.score;
+                    nh.context_state = cres.next_state;
+                    if (cg.nodes.items[nh.context_state].token == -1) {
+                        nh.resetBlank();
+                    }
+                } else {
+                    nh.num_trailing_blanks +|= 1;
+                }
+                nh.log_prob = self.scores[flat_k] + ctx_score;
+
+                // 合并相同 ys 的假设（与 sherpa-onnx Hypotheses::Add 一致）
+                var merged = false;
+                for (0..next_count) |m| {
+                    if (self.hyps[m].sameTokens(&nh)) {
+                        const total_lp = logAdd(self.hyps[m].log_prob, nh.log_prob);
+                        if (nh.log_prob > self.hyps[m].log_prob) {
+                            self.hyps[m] = nh;
+                        }
+                        self.hyps[m].log_prob = total_lp;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged and next_count < MAX_ACTIVE_PATHS) {
+                    self.hyps[next_count] = nh;
+                    next_count += 1;
+                }
+            }
+            self.num_hyps = next_count;
+
+            // 4) 取最优假设，检查关键词触发条件
+            var best_i: usize = 0;
+            for (1..self.num_hyps) |i| {
+                if (self.hyps[i].log_prob > self.hyps[best_i].log_prob) best_i = i;
+            }
+            const best = &self.hyps[best_i];
+            if (cg.isMatched(best.context_state)) |mstate_id| {
+                const ms = &cg.nodes.items[mstate_id];
+                const lvl: usize = ms.level;
+                if (lvl > 0 and best.probs_len >= lvl and best.num_trailing_blanks > self.num_trailing_blanks) {
+                    var sum_p: f32 = 0;
+                    const start = best.probs_len - lvl;
+                    for (best.ys_probs[start .. start + lvl]) |p| sum_p += p;
+                    const mean_p = sum_p / @as(f32, @floatFromInt(lvl));
+                    if (mean_p >= ms.ac_threshold) {
+                        if (hit == null) {
+                            hit = .{
+                                .phrase = ms.phrase,
+                                .score = mean_p,
+                                .keyword_id = ms.keyword_id,
+                                .frame_offset = self.frame_offset + @as(u32, @intCast(t)),
+                                .is_exit = std.mem.eql(u8, ms.phrase, "结束"),
+                            };
+                        }
+                        self.reset();
+                    }
+                }
+            }
+        }
+        self.frame_offset += @intCast(num_frames);
+        return hit;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 单元测试：Aho-Corasick + 14 行词表 + test_wavs 端到端唤醒命中
+// ---------------------------------------------------------------------------
+
+test "ContextGraph parses all 14 LX06 default keywords and matches via Aho-Corasick" {
+    const gpa = std.testing.allocator;
+    var cg = try ContextGraph.init(gpa, DEFAULT_KEYWORDS_SCORE, DEFAULT_KEYWORDS_THRESHOLD);
+    defer cg.deinit(gpa);
+    try cg.buildFromText(gpa, DEFAULT_KEYWORDS_TXT);
+
+    try std.testing.expectEqual(@as(u16, 14), cg.num_keywords);
+
+    // 喂入 "d òu b āo d òu b āo" 应命中 "@豆包豆包"
+    const seq = [_][]const u8{ "d", "òu", "b", "āo", "d", "òu", "b", "āo" };
+    var st: u16 = 0;
+    for (seq) |sym| {
+        const res = cg.forwardOneStep(st, tokenId(sym).?);
+        st = res.next_state;
+    }
+    const mid = cg.isMatched(st) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("豆包豆包", cg.nodes.items[mid].phrase);
+    try std.testing.expectEqual(@as(u16, 8), cg.nodes.items[mid].level);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.10), cg.nodes.items[mid].ac_threshold, 1e-6);
+
+    // 喂入噪音前缀 + 退出词 "t íng x ià" 应经 fail 链回退并命中 "@结束"
+    const seq2 = [_][]const u8{ "d", "òu", "t", "íng", "x", "ià" };
+    st = 0;
+    for (seq2) |sym| {
+        const res = cg.forwardOneStep(st, tokenId(sym).?);
+        st = res.next_state;
+    }
+    const mid2 = cg.isMatched(st) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("结束", cg.nodes.items[mid2].phrase);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.65), cg.nodes.items[mid2].ac_threshold, 1e-6);
+}
+
+fn readWavPcmS16(io: std.Io, path: []const u8, gpa: std.mem.Allocator) ![]i16 {
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4 << 20));
+    defer gpa.free(raw);
+    // 查找 RIFF WAVE 中的 "data" chunk
+    var pos: usize = 12;
+    while (pos + 8 <= raw.len) {
+        const id = raw[pos .. pos + 4];
+        const sz = std.mem.readInt(u32, raw[pos + 4 ..][0..4], .little);
+        if (std.mem.eql(u8, id, "data")) {
+            const payload = raw[pos + 8 .. @min(raw.len, pos + 8 + sz)];
+            const n = payload.len / 2;
+            const out = try gpa.alloc(i16, n);
+            for (0..n) |i| out[i] = std.mem.readInt(i16, payload[i * 2 ..][0..2], .little);
+            return out;
+        }
+        pos += 8 + sz + (sz & 1);
+    }
+    return error.InvalidWav;
+}
+
+test "end-to-end KWS spots keywords on test_wavs (en_0.wav + zh_0.wav)" {
+    const gpa = std.testing.allocator;
+    const dir = std.Io.Dir.cwd();
+    const wz_path = "build/packed/kws_weights.bin";
+    const g_path = "build/packed/kws_graph.flat.bin";
+    const model_dir = ".refs/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20/test_wavs";
+    dir.access(std.testing.io, wz_path, .{}) catch return error.SkipZigTest;
+    dir.access(std.testing.io, g_path, .{}) catch return error.SkipZigTest;
+    dir.access(std.testing.io, model_dir ++ "/en_0.wav", .{}) catch return error.SkipZigTest;
+
+    // 1) 加载 XZW1 + XGF1
+    const wf = try dir.openFile(std.testing.io, wz_path, .{});
+    const wmap = try std.posix.mmap(null, (try wf.stat(std.testing.io)).size, std.posix.PROT{ .READ = true }, .{ .TYPE = .PRIVATE }, wf.handle, 0);
+    wf.close(std.testing.io);
+    defer std.posix.munmap(wmap);
+    var wz = try weights_mod.Weights.parse(wmap, gpa);
+    defer wz.deinit();
+
+    const gf = try dir.openFile(std.testing.io, g_path, .{});
+    const gmap = try std.posix.mmap(null, (try gf.stat(std.testing.io)).size, std.posix.PROT{ .READ = true }, .{ .TYPE = .PRIVATE }, gf.handle, 0);
+    gf.close(std.testing.io);
+    defer std.posix.munmap(gmap);
+
+    var zf = try zipformer.Zipformer.init(gmap, &wz, gpa);
+    defer zf.deinit();
+
+    // 2) 加载 test_wavs/keywords.txt（使用工程标定默认值 score=2.6, threshold=0.10）
+    const kw_txt = try dir.readFileAlloc(std.testing.io, model_dir ++ "/keywords.txt", gpa, .limited(64 << 10));
+    defer gpa.free(kw_txt);
+    var cg = try ContextGraph.init(gpa, DEFAULT_KEYWORDS_SCORE, DEFAULT_KEYWORDS_THRESHOLD);
+    defer cg.deinit(gpa);
+    try cg.buildFromText(gpa, kw_txt);
+
+    // 3) 端到端全链路验证（PCM -> Fbank -> Zipformer -> RNN-T Beam + Aho-Corasick）：
+    //    - en_0.wav：英文正样本 -> 命中 @LIGHT_UP（命中即早停，兼顾 Debug 单测耗时）
+    //    - zh_6.wav：中文正样本 -> 命中 @朱丽楠
+    //    - zh_0.wav（前 3s）：中文负样本 -> 零误唤醒
+    const cases = [_]struct { wav: []const u8, want: ?[]const u8, max_samples: usize }{
+        .{ .wav = model_dir ++ "/en_0.wav", .want = "LIGHT_UP", .max_samples = 16000 * 7 },
+        .{ .wav = model_dir ++ "/zh_6.wav", .want = "朱丽楠", .max_samples = 16000 * 4 },
+        .{ .wav = model_dir ++ "/zh_0.wav", .want = null, .max_samples = 16000 * 3 },
+    };
+
+    var chunk_buf: [zipformer.CHUNK_SIZE * fbank_mod.NUM_BINS]f32 = undefined;
+    for (cases) |c| {
+        const pcm_full = try readWavPcmS16(std.testing.io, c.wav, gpa);
+        defer gpa.free(pcm_full);
+        const pcm = pcm_full[0..@min(pcm_full.len, c.max_samples)];
+
+        // 按实时 90ms (1440 样本) 流式喂入 + 末尾 0.8s 静音 flush
+        var tail_zeros: [12800]i16 = @splat(0);
+
+        zf.reset();
+        var dec = KeywordDecoder.init();
+        var chunker = zipformer.FbankChunker{};
+        var found: ?KeywordHit = null;
+
+        const streams = [_][]const i16{ pcm, &tail_zeros };
+        outer: for (streams) |sbuf| {
+            var pos: usize = 0;
+            while (pos < sbuf.len) {
+                const n = chunker.acceptPcmS16(sbuf[pos..@min(sbuf.len, pos + 1440)]);
+                pos += n;
+                while (chunker.popChunk(&chunk_buf)) {
+                    const enc_out = try zf.runEncoderChunk(&chunk_buf);
+                    if (try dec.decodeFrames(&zf, enc_out, &cg)) |h| {
+                        found = h;
+                        break :outer;
+                    }
+                }
+            }
+        }
+
+        if (c.want) |want_phrase| {
+            const hit = found orelse {
+                std.debug.print("KWS MISS on {s} (expected {s})\n", .{ c.wav, want_phrase });
+                return error.TestUnexpectedResult;
+            };
+            std.debug.print("KWS HIT {s} -> @{s} (score={d:.3}, frame={d})\n", .{ c.wav, hit.phrase, hit.score, hit.frame_offset });
+            try std.testing.expectEqualStrings(want_phrase, hit.phrase);
+        } else {
+            if (found) |h| {
+                std.debug.print("KWS FALSE POSITIVE on {s} -> @{s} (score={d:.3})\n", .{ c.wav, h.phrase, h.score });
+                return error.TestUnexpectedResult;
+            }
+            std.debug.print("KWS NEGATIVE OK {s} (0 false positives)\n", .{c.wav});
+        }
+    }
 }

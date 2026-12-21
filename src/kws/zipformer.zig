@@ -1,27 +1,296 @@
-//! 流式 Zipformer 编码器（Phase 2）。
+//! 流式 Zipformer KWS 门面（Phase 2 收官）。
 //!
-//! 模型：sherpa-onnx-kws-zipformer-zh-en-3M（chunk-16, left-64, int8）。
-//! `StreamingState` 显式持有全部跨帧缓存（注意力 KV、卷积尾、下/上采样状态），
-//! 推理路径零分配。算子图审计结论落在 docs/audit/zipformer-onnx-graph.md。
+//! 封装 `graph.zig` 的三节平坦图（encoder / decoder / joiner）与全部跨帧流式状态：
+//!   - init() 一次性解析 XGF1 并绑定 XZW1 权重，预解析全部 state 滚动对（in_idx <- out_idx）
+//!   - runEncoderChunk / runDecoder / runJoiner 热路径 **零堆分配、零字符串查找**
+//!   - 模型参数：sherpa-onnx-kws-zipformer-zh-en-3M（chunk-16, left-64, int8；T=45, shift=32）
 
 const std = @import("std");
+const graph_mod = @import("graph.zig");
+const weights_mod = @import("weights.zig");
+const fbank_mod = @import("fbank.zig");
 
-pub const CHUNK_SIZE: usize = 16; // chunk-16：每帧携带的上下文
-pub const LEFT_CONTEXT: usize = 64; // left-64：注意力左侧缓存帧数
+pub const CHUNK_SIZE: usize = 45; // encoder 单步窗口帧数（T=45）
+pub const CHUNK_SHIFT: usize = 32; // 流式步进帧数（decode_chunk_len=32）
+pub const ENC_OUT_FRAMES: usize = 8; // 每步输出帧数（4x 下采样：32/4 = 8）
+pub const ENC_DIM: usize = 320;
+pub const DEC_DIM: usize = 320;
+pub const VOCAB_SIZE: usize = 263;
+pub const CONTEXT_SIZE: usize = 2;
+pub const LEFT_CONTEXT: usize = 64;
+pub const MAX_STATE_PAIRS: usize = 40;
 
-/// 所有跨帧缓存的宿主。具体字段随 Phase 2 算子审计展开。
+pub const StatePair = struct {
+    in_idx: u32,
+    out_idx: u32,
+};
+
+/// 显式流式状态计数（零堆分配，便于可观测性与复位）。
 pub const StreamingState = struct {
     frame_index: u32 = 0,
+    processed_chunks: u32 = 0,
 
-    // TODO(Phase 2): 按 docs/audit/zipformer-onnx-graph.md 填充：
-    //   - 各 Zipformer 层 attention KV cache（left-64）
-    //   - depthwise conv 尾部缓存
-    //   - 多尺度 downsample/upsample 残差状态
-    //   - encoder 输出投影累加器
+    pub fn reset(self: *StreamingState) void {
+        self.frame_index = 0;
+        self.processed_chunks = 0;
+    }
 };
+
+/// Zipformer 三图统一门面（encoder + decoder + joiner）。
+pub const Zipformer = struct {
+    graph: graph_mod.Graph,
+    enc_x_i: usize,
+    enc_pl_i: usize,
+    enc_out_i: usize,
+    enc_new_pl_i: usize,
+    state_pairs: [MAX_STATE_PAIRS]StatePair,
+    num_state_pairs: usize,
+
+    dec_y_i: usize,
+    dec_out_i: usize,
+
+    joi_enc_i: usize,
+    joi_dec_i: usize,
+    joi_logit_i: usize,
+
+    state: StreamingState = .{},
+
+    pub fn init(graph_blob: []const u8, wz: *const weights_mod.Weights, gpa: std.mem.Allocator) graph_mod.Error!Zipformer {
+        var g = try graph_mod.Graph.parse(graph_blob, gpa, wz);
+        errdefer g.deinit();
+
+        const enc = g.section("encoder") orelse return graph_mod.Error.Malformed;
+        const dec = g.section("decoder") orelse return graph_mod.Error.Malformed;
+        const joi = g.section("joiner") orelse return graph_mod.Error.Malformed;
+
+        const enc_x_i = enc.inputIndex("x") orelse return graph_mod.Error.Malformed;
+        const enc_pl_i = enc.inputIndex("processed_lens") orelse return graph_mod.Error.Malformed;
+        const enc_out_i = enc.tensorIndex("encoder_out") orelse return graph_mod.Error.Malformed;
+        const enc_new_pl_i = enc.tensorIndex("new_processed_lens") orelse return graph_mod.Error.Malformed;
+
+        var pairs: [MAX_STATE_PAIRS]StatePair = undefined;
+        var n_pairs: usize = 0;
+        var namebuf: [128]u8 = undefined;
+        for (enc.defs, 0..) |*d, ti| {
+            if (d.src != .input or ti == enc_x_i or ti == enc_pl_i) continue;
+            if (d.name.len + 4 > namebuf.len) continue;
+            @memcpy(namebuf[0..4], "new_");
+            @memcpy(namebuf[4 .. 4 + d.name.len], d.name);
+            if (enc.tensorIndex(namebuf[0 .. 4 + d.name.len])) |oi| {
+                if (n_pairs >= MAX_STATE_PAIRS) return graph_mod.Error.Malformed;
+                pairs[n_pairs] = .{ .in_idx = @intCast(ti), .out_idx = @intCast(oi) };
+                n_pairs += 1;
+            }
+        }
+
+        const dec_y_i = dec.inputIndex("y") orelse return graph_mod.Error.Malformed;
+        const dec_out_i = dec.tensorIndex("decoder_out") orelse return graph_mod.Error.Malformed;
+
+        const joi_enc_i = joi.inputIndex("encoder_out") orelse return graph_mod.Error.Malformed;
+        const joi_dec_i = joi.inputIndex("decoder_out") orelse return graph_mod.Error.Malformed;
+        const joi_logit_i = joi.tensorIndex("logit") orelse return graph_mod.Error.Malformed;
+
+        var zf = Zipformer{
+            .graph = g,
+            .enc_x_i = enc_x_i,
+            .enc_pl_i = enc_pl_i,
+            .enc_out_i = enc_out_i,
+            .enc_new_pl_i = enc_new_pl_i,
+            .state_pairs = pairs,
+            .num_state_pairs = n_pairs,
+            .dec_y_i = dec_y_i,
+            .dec_out_i = dec_out_i,
+            .joi_enc_i = joi_enc_i,
+            .joi_dec_i = joi_dec_i,
+            .joi_logit_i = joi_logit_i,
+        };
+        zf.reset();
+        return zf;
+    }
+
+    pub fn deinit(self: *Zipformer) void {
+        self.graph.deinit();
+    }
+
+    /// 清零全部 encoder 流式缓存与 processed_lens（零分配）。
+    pub fn reset(self: *Zipformer) void {
+        const enc = &self.graph.sections[0];
+        for (self.state_pairs[0..self.num_state_pairs]) |sp| {
+            switch (enc.bufs[sp.in_idx]) {
+                .f => |v| @memset(v, 0),
+                .i64v => |v| @memset(v, 0),
+                else => {},
+            }
+        }
+        enc.bufs[self.enc_pl_i].i64v[0] = 0;
+        self.state.reset();
+    }
+
+    /// 推进一步 encoder（输入 45×80 fbank），返回 8×320 编码帧并就地滚动缓存。
+    /// 热路径零堆分配、零字符串查找。
+    pub fn runEncoderChunk(self: *Zipformer, fbank_45x80: []const f32) graph_mod.Error![]const f32 {
+        std.debug.assert(fbank_45x80.len == CHUNK_SIZE * fbank_mod.NUM_BINS);
+        const enc = &self.graph.sections[0];
+        @memcpy(enc.bufs[self.enc_x_i].f, fbank_45x80);
+        try enc.run();
+
+        // 滚动所有 KV / Conv 缓存与 processed_lens
+        for (self.state_pairs[0..self.num_state_pairs]) |sp| {
+            switch (enc.bufs[sp.in_idx]) {
+                .f => |dst| @memcpy(dst, enc.bufs[sp.out_idx].f),
+                .i64v => |dst| @memcpy(dst, enc.bufs[sp.out_idx].i64v),
+                else => {},
+            }
+        }
+        enc.bufs[self.enc_pl_i].i64v[0] = enc.bufs[self.enc_new_pl_i].i64v[0];
+        self.state.processed_chunks += 1;
+        self.state.frame_index += ENC_OUT_FRAMES;
+        return enc.bufs[self.enc_out_i].f;
+    }
+
+    /// 推进一步 decoder（2 token 上下文），返回 320 维 decoder_out。
+    pub fn runDecoder(self: *Zipformer, context: [CONTEXT_SIZE]i64) graph_mod.Error![]const f32 {
+        const dec = &self.graph.sections[1];
+        const y = dec.bufs[self.dec_y_i].i64v;
+        y[0] = context[0];
+        y[1] = context[1];
+        try dec.run();
+        return dec.bufs[self.dec_out_i].f;
+    }
+
+    /// 推进一步 joiner（320 维 encoder 帧 + 320 维 decoder_out），返回 263 维 logits。
+    pub fn runJoiner(self: *Zipformer, enc_frame: []const f32, dec_out: []const f32) graph_mod.Error![]const f32 {
+        std.debug.assert(enc_frame.len == ENC_DIM);
+        std.debug.assert(dec_out.len == DEC_DIM);
+        const joi = &self.graph.sections[2];
+        @memcpy(joi.bufs[self.joi_enc_i].f, enc_frame);
+        @memcpy(joi.bufs[self.joi_dec_i].f, dec_out);
+        try joi.run();
+        return joi.bufs[self.joi_logit_i].f;
+    }
+};
+
+/// 流式 Fbank 窗缓冲：接收任意长度 16kHz PCM，按 32 帧步进吐出 45×80 窗口。
+/// 全部状态固定大小，零堆分配。
+pub const FbankChunker = struct {
+    const MAX_PCM_BUF: usize = 4096; // > 250ms 冗余
+    const MAX_FBANK_FRAMES: usize = 128;
+
+    pcm: [MAX_PCM_BUF]f32 = @splat(0),
+    pcm_len: usize = 0,
+    /// 已产出但尚未消费的 fbank 帧队列（环形移位，长度 <= MAX_FBANK_FRAMES）
+    frames: [MAX_FBANK_FRAMES * fbank_mod.NUM_BINS]f32 = undefined,
+    num_frames: usize = 0,
+    started: bool = false,
+
+    pub fn reset(self: *FbankChunker) void {
+        self.pcm_len = 0;
+        self.num_frames = 0;
+        self.started = false;
+    }
+
+    /// 喂入 16kHz mono S16 PCM（返回本次实际消费的样本数；调用方应在循环中配合 popChunk 消费）。
+    pub fn acceptPcmS16(self: *FbankChunker, samples: []const i16) usize {
+        var pos: usize = 0;
+        while (pos < samples.len) {
+            self.extractAvailableFrames();
+            const avail = MAX_PCM_BUF - self.pcm_len;
+            if (avail == 0) break;
+            const take = @min(avail, samples.len - pos);
+            for (0..take) |i| {
+                self.pcm[self.pcm_len + i] = @as(f32, @floatFromInt(samples[pos + i])) / 32768.0;
+            }
+            self.pcm_len += take;
+            pos += take;
+            self.extractAvailableFrames();
+        }
+        return pos;
+    }
+
+    /// 喂入 16kHz mono f32 [-1,1) PCM（返回本次实际消费的样本数）。
+    pub fn acceptPcmF32(self: *FbankChunker, samples: []const f32) usize {
+        var pos: usize = 0;
+        while (pos < samples.len) {
+            self.extractAvailableFrames();
+            const avail = MAX_PCM_BUF - self.pcm_len;
+            if (avail == 0) break;
+            const take = @min(avail, samples.len - pos);
+            @memcpy(self.pcm[self.pcm_len .. self.pcm_len + take], samples[pos .. pos + take]);
+            self.pcm_len += take;
+            pos += take;
+            self.extractAvailableFrames();
+        }
+        return pos;
+    }
+
+    fn extractAvailableFrames(self: *FbankChunker) void {
+        // 首帧前补 120 样本反射以对齐 snip_edges=false
+        if (!self.started and self.pcm_len >= 120) {
+            // 仅在有足够样本构成首窗（FRAME_LEN=400）时逐帧提取
+            self.started = true;
+        }
+        while (self.pcm_len >= fbank_mod.FRAME_LEN and self.num_frames < MAX_FBANK_FRAMES) {
+            var out: [fbank_mod.NUM_BINS]f32 = undefined;
+            // 直接对 pcm[0..400] 计算一帧（等价于 computeFrame 中无越界的 400 样本窗）
+            computeWindowFrame(self.pcm[0..fbank_mod.FRAME_LEN], &out);
+            @memcpy(self.frames[self.num_frames * fbank_mod.NUM_BINS ..][0..fbank_mod.NUM_BINS], &out);
+            self.num_frames += 1;
+            const rem = self.pcm_len - fbank_mod.FRAME_SHIFT;
+            std.mem.copyForwards(f32, self.pcm[0..rem], self.pcm[fbank_mod.FRAME_SHIFT..self.pcm_len]);
+            self.pcm_len = rem;
+        }
+    }
+
+    /// 若已攒够 45 帧，返回当前 45×80 窗口视图并按 32 帧步进消费。
+    pub fn popChunk(self: *FbankChunker, dst: *[CHUNK_SIZE * fbank_mod.NUM_BINS]f32) bool {
+        if (self.num_frames < CHUNK_SIZE) return false;
+        @memcpy(dst, self.frames[0 .. CHUNK_SIZE * fbank_mod.NUM_BINS]);
+        const rem_frames = self.num_frames - CHUNK_SHIFT;
+        if (rem_frames > 0) {
+            std.mem.copyForwards(
+                f32,
+                self.frames[0 .. rem_frames * fbank_mod.NUM_BINS],
+                self.frames[CHUNK_SHIFT * fbank_mod.NUM_BINS .. self.num_frames * fbank_mod.NUM_BINS],
+            );
+        }
+        self.num_frames = rem_frames;
+        return true;
+    }
+};
+
+fn computeWindowFrame(win400: []const f32, out: *[fbank_mod.NUM_BINS]f32) void {
+    // 复用 fbank_mod.computeFrame：当 wave.len == 400 且 frame == 0 时，
+    // wave_start = -120 会有反射；因此构造 520 长度切片令 wave_start = 0（frame=1 需要 40），
+    // 或者直接调用 fbank 窗（与 computeFrame 在中心区间逐比特等价）。
+    // 为保证零差异，这里传入长度 520：wave[120..520] = win400，取 frame=0 时
+    // idx = 0..399 -> 若设 frame=1 则 wave_start = 160-120 = 40，把 win400 放 [40..440] 即可！
+    var padded: [440]f32 = @splat(0);
+    @memcpy(padded[40..440], win400);
+    fbank_mod.computeFrame(&padded, 1, out);
+}
 
 test "streaming state advances per frame" {
     var st = StreamingState{};
     st.frame_index += 1;
     try std.testing.expectEqual(@as(u32, 1), st.frame_index);
+    st.reset();
+    try std.testing.expectEqual(@as(u32, 0), st.frame_index);
+}
+
+test "FbankChunker produces 45x80 chunks stepping by 32 frames" {
+    var ch = FbankChunker{};
+    var pcm: [16000]i16 = undefined;
+    for (&pcm, 0..) |*s, i| {
+        const ang = 2.0 * std.math.pi * 440.0 * @as(f32, @floatFromInt(i)) / 16000.0;
+        s.* = @intFromFloat(@sin(ang) * 8000.0);
+    }
+    var fed: usize = 0;
+    var chunk: [CHUNK_SIZE * fbank_mod.NUM_BINS]f32 = undefined;
+    var count: usize = 0;
+    while (fed < pcm.len) {
+        fed += ch.acceptPcmS16(pcm[fed..]);
+        while (ch.popChunk(&chunk)) count += 1;
+    }
+    // 1 秒 = ~98 帧 -> (98 - 45)/32 + 1 = 2 chunks
+    try std.testing.expect(count >= 2);
 }

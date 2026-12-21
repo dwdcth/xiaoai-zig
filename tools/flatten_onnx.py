@@ -14,7 +14,9 @@
   - 整数 Div 向零截断（ONNX 语义）
   - Max 变参、Slice 索引 int 化
 """
-import json, os
+import json, os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from export_kws_weights import recover_module_map
 import numpy as np
 import onnx
 from onnx import numpy_helper
@@ -38,6 +40,7 @@ class Exec:
         self.consts = {}
         self.outputs = {}
         self.shapes = {}
+        self.dtypes = {}
         for init in self.g.initializer:
             self.consts[init.name] = numpy_helper.to_array(init)
         for n in self.g.node:
@@ -118,6 +121,7 @@ class Exec:
             self.outputs[n.output[2]] = np.array(zp, dtype=np.uint8)
             for o in n.output:
                 self.shapes[o] = list(self.outputs[o].shape)
+                self.dtypes[o] = str(self.outputs[o].dtype)
             return
         elif op == "Conv":
             self._conv(n, ins, A)
@@ -242,6 +246,7 @@ class Exec:
             raise NotImplementedError(op)
         self.outputs[n.output[0]] = out
         self.shapes[n.output[0]] = list(out.shape)
+        self.dtypes[n.output[0]] = str(out.dtype)
 
     def _conv(self, n, ins, A):
         x, w = ins[0], ins[1]
@@ -420,13 +425,38 @@ def flatten():
                 if o in exe.shapes:
                     shapes[o] = exe.shapes[o]
         print(f"{label}: {len(model.graph.node)} -> {len(nodes)} runtime nodes, {len(inline)} inline consts")
-        return nodes, inline, shapes, sorted(graph_inputs)
+        xz_shapes = {i.name: list(i.dims) for i in model.graph.initializer}
+        xz_dtypes = {i.name: int(i.data_type) for i in model.graph.initializer}
+        input_shapes = {i.name: [d.dim_value if d.HasField("dim_value") else 1
+                                 for d in i.type.tensor_type.shape.dim]
+                        for i in model.graph.input}
+        input_dtypes = {i.name: int(i.type.tensor_type.elem_type) for i in model.graph.input}
+        out_dtypes = {k: v for k, v in exe.dtypes.items()}
+        return nodes, inline, shapes, sorted(graph_inputs), xz_shapes, input_shapes, xz_dtypes, input_dtypes, out_dtypes
+
+    # XZW1 名字别名表：onnx:: 改名张量 -> 打包名（模块归属恢复规则同 collect_tensors）
+    xz_alias = {}
+    for label, model in (("encoder", enc), ("decoder", dec), ("joiner", joi)):
+        pref = {"encoder": "enc", "decoder": "dec", "joiner": "joi"}[label]
+        rec_map = recover_module_map(model.graph) if label == "encoder" else {}
+        for init in model.graph.initializer:
+            n = init.name
+            if not n.startswith("onnx::"):
+                continue
+            if "_quantized" in n and n in rec_map:
+                module, role = rec_map[n]
+                base_num = n.split("_quantized")[0].split("_")[-1]
+                xz_alias[(label, n)] = f"{pref}.{module}.{role}.q{base_num}"
+            else:
+                xz_alias[(label, n)] = f"{pref}.ANON." + n.split("_quantized")[0].replace("onnx::", "")
 
     flat = {}
     for label, model, exe in (("encoder", enc, ex), ("decoder", dec, dx), ("joiner", joi, jx)):
-        nodes, inline, shapes, gin = build_flat(model, exe, label)
+        nodes, inline, shapes, gin, xz_shapes, input_shapes, xz_dtypes, input_dtypes, out_dtypes = build_flat(model, exe, label)
         flat[label] = {"nodes": nodes, "inline": inline, "shapes": shapes,
-                       "inputs": gin,
+                       "inputs": gin, "xz_shapes": xz_shapes, "input_shapes": input_shapes,
+                       "xz_dtypes": xz_dtypes, "input_dtypes": input_dtypes, "out_dtypes": out_dtypes,
+                       "xz_alias": {k[1]: v for k, v in xz_alias.items() if k[0] == label},
                        "outputs": [o.name for o in model.graph.output]}
     with open(OUT, "w") as f:
         json.dump(flat, f)
@@ -455,6 +485,18 @@ DT_BIN = {"float32": 0, "uint8": 1, "int8": 2, "int32": 3, "int64": 4, "bool": 5
 DT_SIZE = {"float32": 4, "uint8": 1, "int8": 1, "int32": 4, "int64": 8, "bool": 1}
 
 
+def pad4(shape):
+    """左填充到 4 维：矩阵维（M,K/N）必须落在 dims[2],dims[3]。"""
+    d = list(shape)
+    if len(d) > 4:
+        d = d[-4:]
+    return ([1, 1, 1, 1] + d)[-4:]
+
+
+def ndim_of(shape):
+    return max(1, min(4, len(shape)))
+
+
 def emit_binary(flat, out_path):
     import struct
     sections = ["encoder", "decoder", "joiner"]
@@ -467,6 +509,7 @@ def emit_binary(flat, out_path):
         return off, len(s)
 
     sec_blobs = []
+    xz_prefix = {"encoder": "enc", "decoder": "dec", "joiner": "joi"}
     for sec_name in sections:
         sec = flat[sec_name]
         gin = set(sec["inputs"])
@@ -496,38 +539,54 @@ def emit_binary(flat, out_path):
                 nodes_blob += struct.pack("<I", v)
             nodes_blob += attr
 
+        ONNX_DT = {1: 0, 2: 1, 3: 2, 6: 3, 7: 4, 9: 5, 10: 6}
         tens_blob = bytearray()
+        inline_names = set(sec["inline"])
+        xz_names_all = set(sec.get("xz_shapes", {}))
         for n in names:
             if n in gin:
                 src = 0
-                dt = 4 if n == "processed_lens" else 0
-                dims = [1, 45, 80, 1] if n == "x" else ([1, 1, 1, 1])
-                if n != "x" and n != "processed_lens":
-                    dt = 0
-                    dims = list(sec["shapes"].get(n, [1, 1, 1, 1]))
-                dims = (dims + [1, 1, 1, 1])[:4]
+                dt = ONNX_DT.get(sec.get("input_dtypes", {}).get(n, 1), 0)
+                shp = sec.get("input_shapes", {}).get(n, [1, 45, 80] if n == "x" else [1])
+                dims = pad4(shp)
+                ndim = ndim_of(shp)
                 off = size = 0
             elif n in sec["inline"]:
                 src = 2
                 c = sec["inline"][n]
                 dt = DT_BIN[c["dtype"]]
-                dims = (list(c["shape"]) + [1, 1, 1, 1])[:4]
+                dims = pad4(c["shape"])
+                ndim = ndim_of(c["shape"])
                 arr = np.asarray(c["data"], dtype=c["dtype"])
                 pad = (-len(payload)) % 4
                 payload += b"\0" * pad
                 off = len(payload)
                 payload += arr.tobytes()
                 size = arr.nbytes
+            elif n in xz_names_all:
+                src = 1  # XZW1 权重按名解析（名字加 enc./dec./joi. 前缀）
+                dt = ONNX_DT.get(sec.get("xz_dtypes", {}).get(n, 1), 0)
+                xz_shp = sec.get("xz_shapes", {}).get(n, [1])
+                dims = pad4(xz_shp)
+                ndim = ndim_of(xz_shp)
+                off = size = 0
+                if n.startswith("onnx::"):
+                    # 兜底须与 collect_tensors 的 ANON 规则一致：剥 _quantized 后缀
+                    fallback = xz_prefix[sec_name] + ".ANON." + n.split("_quantized")[0].replace("onnx::", "")
+                    n = sec.get("xz_alias", {}).get(n, fallback)
+                else:
+                    n = xz_prefix[sec_name] + "." + n  # 发射为 XZW1 名
             else:
-                src = 1  # XZW1 权重按名解析
-                sh = sec["shapes"].get(n)
-                if n in sec["inline"]:
-                    sh = None
-                dt = 0
-                dims = [1, 1, 1, 1]
+                src = 3  # 运行时中间张量：初始化期按形状预分配
+                dt = ONNX_DT.get(int(sec.get("out_dtypes", {}).get(n, "float32") == "float32" and 1 or 7), 0)
+                dt = {"float32": 0, "uint8": 1, "int8": 2, "int32": 3, "int64": 4, "bool": 5}.get(
+                    sec.get("out_dtypes", {}).get(n, "float32"), 0)
+                rshp = sec["shapes"].get(n, [1])
+                dims = pad4(rshp)
+                ndim = ndim_of(rshp)
                 off = size = 0
             so, sl = sid(n)
-            tens_blob += struct.pack("<IIBBB", so, sl, src, dt, 0)
+            tens_blob += struct.pack("<IIBBB", so, sl, src, dt, ndim)
             tens_blob += struct.pack("<4IQQ", *[int(d) for d in dims], off, size)
         sec_blob = struct.pack("<HII", len(names), len(sec["nodes"]), 0)
         ns_off, ns_len = sid(sec_name)
@@ -550,8 +609,16 @@ def encode_attr(op, attr):
         def pad_to(k, n, d):
             v = [int(x) for x in (a.get(k) or [])][:n]
             return v + [d] * (n - len(v))
-        vals = [int(a.get("group", 1))] + pad_to("strides", 2, 1) + \
-               pad_to("pads", 4, 0) + pad_to("dilations", 2, 1)
+        strides = pad_to("strides", 2, 1)
+        dilations = pad_to("dilations", 2, 1)
+        pads_raw = [int(x) for x in (a.get("pads") or [])]
+        if len(pads_raw) == 2:  # Conv1d: H 轴左右pad，W 恒 1
+            pads = [pads_raw[0], 0, pads_raw[1], 0]
+            strides = [strides[0], 1]
+            dilations = [dilations[0], 1]
+        else:
+            pads = pad_to("pads", 4, 0)
+        vals = [int(a.get("group", 1))] + strides + pads + dilations
         return struct.pack("<9i", *vals)
     if op == "Transpose":
         perm = list(a.get("perm", [])) + [-1] * (4 - len(a.get("perm", [])))
@@ -573,7 +640,9 @@ def encode_attr(op, attr):
         return b""
     if op == "ConstantOfShape":
         v = a.get("value", 0.0)
-        arr = np.asarray(v if not isinstance(v, dict) else 0.0)
+        if isinstance(v, dict) and "__tensor__" in v:
+            v = v["__tensor__"]
+        arr = np.asarray(v)
         if arr.dtype == np.bool_:
             return struct.pack("<BQ", 2, int(bool(arr.ravel()[0])))
         if np.issubdtype(arr.dtype, np.integer):
@@ -591,3 +660,8 @@ def encode_attr(op, attr):
 def emit():
     flat = json.load(open(OUT))
     emit_binary(flat, "build/packed/kws_graph.flat.bin")
+    import lzma
+    raw = open("build/packed/kws_graph.flat.bin", "rb").read()
+    with open("build/packed/kws_graph.flat.bin.xz", "wb") as f:
+        f.write(lzma.compress(raw, preset=9 | lzma.PRESET_EXTREME))
+    print("xz:", os.path.getsize("build/packed/kws_graph.flat.bin.xz"), "bytes")
