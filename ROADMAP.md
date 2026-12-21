@@ -24,17 +24,41 @@ LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契�
 - [x] `fbank.zig`：**与 knf 黄金全对齐**（2335 帧 < 5e-4，max 4.03e-4）
 - [x] `weights.zig`：XZW1 零拷贝加载器，与 comptime 清单 563 张量逐项互验
 
-### Phase 2 剩余（下一步）
+### Phase 2 剩余（下一步，施工图已齐）
 
-1. 逐模块黄金展开：ORT 图手术导出中间激活（embed 输出、每 stack 输出、
-   attention/conv 模块级），驱动 TDD。
-2. `simd_kernels.zig`：tiled int8 GEMM（权重 per-tensor 反量化 → 需与
-   MatMulInteger 语义一致：(x_q−x_zp)·(w_q−w_zp)·x_scale·w_scale）、
-   DepthwiseConv1d、BiasNorm、SwooshL/R、Softmax、down/upsample。
-3. `zipformer.zig`：6 stack 流式结构（左上下文 64/32/16/8/16/32，
-   维度 128/128/128/256/128/128，每层 7 缓存 + embed_states[1,128,3,19]）。
-4. `decoder.zig`：RNN-T greedy/紧凑 beam + Aho-Corasick 音素 trie
-   （keywords.txt 14 行多变体、score 2.6 / threshold 0.10 / max_active_paths 8）。
+**已锁定的架构事实**（全部来自 ONNX 元数据 + 图审计，勿再重新推导）：
+- 6 栈全 encoder_dim=128，每栈 1 层；num_heads=4,4,4,8,4,4（query_head 32，
+  value_head 12 → key_dim 128/128/128/256/128/128，value_dim 48/…/96/…/48）；
+  cnn kernel=15（cache 7）；left_context 64,32,16,8,16,32；U 型采样率
+  1,2,4,8,4,2（栈 4/5 上采样 + out_combiner 回全速率）。
+- 每层模块：norm(BiasNorm) → bypass → attention(self_attn_weights 272/544 +
+  self_attn1/2 48/96 + nonlin_attention 288) → bypass_mid → feed_forward1(144)
+  → conv_module1 → feed_forward2(192) → conv_module2 → feed_forward3(240)
+  → 残差缩放(bypass_scale[128])。
+- embed：conv.0[8,1,3,3]→conv.4[32,8,3,3]→conv.7[128,32,3,3]→out_norm→
+  convnext(dw7x7+pw384)→out 线性；encoder_proj 128→320（末尾）。
+- pe 表 = enc.CONST.Slice_565 [1999,48]（已打包；非对称半表，勿用奇偶简化）。
+- 黄金：build/packed/golden/（每步 32 帧滑窗 × 窗 45、逐模块中间激活
+  x@* 系列 + extra_outputs.json 生产节点索引）；算子级 ops.bin/ops.json。
+- 算子层（simd_kernels.zig）全部 ORT 真值对齐完毕：DQL/MMI/quantLinear/
+  linearF32/biasNorm/softmax/swoosh/depthwiseCausal/conv2d。
+- 体积：kws_weights.bin.xz = 3,415,424B；/data 总 3,562,720B ≤ 4MiB ✓。
+  encoder 任何 fp32→fp16 都被实测否决（3σ 漂移），fp16 仅 decoder 三件套。
+
+**剩余工作**：
+1. `zipformer.zig`：StreamingState 显式持全部缓存（6 栈 × 7 缓存 +
+   embed_states[1,128,3,19] + processed_lens），权重绑定用初始化期
+   comptime 偏移查表（推理期零字符串查找零分配）；按上表模块顺序组装，
+   逐模块对 golden extras 验收（先 embed → stack0 → 逐栈推进）。
+2. attention 数据流精确化：从 extra_outputs.json + 图节点邻域提取
+   pos_emb 投影/分数缩放/缓存滚动语义（self_attn_weights 输出切分
+   272 = key(128)+key(128)+4×num_heads 每头 scale）。
+3. `decoder.zig`：RNN-T greedy/紧凑 beam（max_active_paths=8）+
+   Aho-Corasick trie（keywords.txt 14 行多变体，score 2.6/threshold 0.10）；
+   e2e 测试用 test_wavs（en 语音，先用模型 greedy 转写提取音素序列构造
+   自洽关键词）验证端到端命中。
+4. Swoosh/卷积常数：从 enc.CONST.* 提取激活簇常数（图回溯法见
+   tools/dump_encoder_graph.py 输出），黄金对齐定值。
 
 ## 构建命令（Zig 0.17.1：`/Users/mac/.local/share/mise/installs/zig/0.17.1/bin/zig`）
 
