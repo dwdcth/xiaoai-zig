@@ -46,3 +46,19 @@ playback_gain = 2.60
 servers =
 switch = off
 switch_keywords = 小智模式,对话模式
+
+[voiceprint]
+# 声纹识别 + 老人/小孩零样本人群识别（零额外模型权重）
+enabled = on
+file = /data/xiaoai-zig/voiceprints.dat
+# 家庭成员声纹匹配阈值（推荐 0.70 ~ 0.78）
+threshold = 0.72
+# 唤醒后自动把「谁在说话 / 老人或小孩」注入豆包大模型 system_role
+auto_prompt = on
+
+[web]
+# 内置局域网网页配置与声纹管理后台（浏览器访问 http://<音箱IP>:8080）
+enabled = on
+port = 8080
+# 可选访问口令（留空则局域网内免密访问）
+password =

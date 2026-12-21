@@ -28,17 +28,21 @@ const weights_mod = @import("kws/weights.zig");
 const zipformer_mod = @import("kws/zipformer.zig");
 const decoder_mod = @import("kws/decoder.zig");
 const fbank_mod = @import("kws/fbank.zig");
+const voiceprint_mod = @import("kws/voiceprint.zig");
 const lx06_mod = @import("system/lx06.zig");
 const open_xiaoai_mod = @import("client/open_xiaoai.zig");
 const doubao_mod = @import("client/doubao_o2.zig");
 const router_mod = @import("client/router.zig");
+const web_mod = @import("web.zig");
 
-pub const version = "0.5.0";
+pub const version = "0.6.0";
 
 const CliOptions = struct {
     config_path: ?[]const u8 = null,
     keywords_override: ?[]const u8 = null,
     s32_shift_override: ?u5 = null,
+    web_port_override: ?u16 = null,
+    no_web: bool = false,
     unxz_src: ?[]const u8 = null,
     unxz_dst: ?[]const u8 = null,
     check_config: bool = false,
@@ -76,6 +80,11 @@ fn parseCli(args: std.process.Args) !CliOptions {
         } else if (std.mem.eql(u8, arg, "--kws-s32-shift")) {
             const v = it.next() orelse return error.MissingShiftValue;
             opts.s32_shift_override = try std.fmt.parseInt(u5, v, 10);
+        } else if (std.mem.eql(u8, arg, "--web-port")) {
+            const v = it.next() orelse return error.MissingWebPort;
+            opts.web_port_override = try std.fmt.parseInt(u16, v, 10);
+        } else if (std.mem.eql(u8, arg, "--no-web")) {
+            opts.no_web = true;
         } else if (std.mem.eql(u8, arg, "-switch-keywords")) {
             opts.switch_keywords = it.next() orelse return error.MissingSwitchKeywords;
         } else if (std.mem.startsWith(u8, arg, "ws://") or std.mem.startsWith(u8, arg, "wss://")) {
@@ -188,6 +197,8 @@ pub fn main(init: std.process.Init) !void {
     }
     if (cli.s32_shift_override) |sh| cfg.s32_shift = sh;
     if (cli.keywords_override) |kp| cfg.keywords_file = kp;
+    if (cli.web_port_override) |wp| cfg.web_port = wp;
+    if (cli.no_web) cfg.web_enabled = false;
     if (cli.switch_mode) cfg.switch_mode = true;
     if (cli.switch_keywords) |sk| cfg.switch_keywords = sk;
     if (cli.ws_url_count > 0) {
@@ -295,6 +306,39 @@ pub fn main(init: std.process.Init) !void {
         .switch_keywords = cfg.switch_keywords,
     };
 
+    // 4.5 初始化声纹库与内置局域网网页配置后台（独立线程，不阻塞音频主循环）
+    var web_state = try gpa.create(web_mod.SharedState);
+    defer gpa.destroy(web_state);
+    web_state.init(&cfg, cli.config_path orelse "", version);
+    web_state.vp_bank.loadFromFile(io, cfg.voiceprint_file) catch {};
+    std.debug.print("voiceprint bank loaded: {d} profiles (enabled={any}, file={s})\n", .{
+        web_state.vp_bank.count(), cfg.voiceprint_enabled, cfg.voiceprint_file,
+    });
+
+    var web_server = web_mod.Server{
+        .io = io,
+        .state = web_state,
+        .port = cfg.web_port,
+    };
+    if (cfg.web_enabled) {
+        web_server.start() catch |err| {
+            std.debug.print("[web] failed to start HTTP server: {any}\n", .{err});
+        };
+    }
+
+    // 1.6s 唤醒前语音滚动缓冲（25600×2B = 51KB，供唤醒瞬间提取声纹与老人/小孩特征）
+    const VP_RING_LEN: usize = 16000 * 16 / 10;
+    const vp_ring = try gpa.alloc(i16, VP_RING_LEN);
+    defer gpa.free(vp_ring);
+    @memset(vp_ring, 0);
+    const vp_win = try gpa.alloc(i16, VP_RING_LEN);
+    defer gpa.free(vp_win);
+    var vp_ring_pos: usize = 0;
+
+    // 热重载 INI 持有缓冲
+    var hot_ini_buf = try gpa.alloc(u8, config_mod.MAX_INI_BYTES);
+    defer gpa.free(hot_ini_buf);
+
     // 5. 拉起 arecord 子进程进入实时 90ms 主循环
     try cap.start(io);
     defer cap.stop();
@@ -312,20 +356,21 @@ pub fn main(init: std.process.Init) !void {
     var aec_cooldown_chunks: u8 = 0;
     var last_poll_ms: u64 = 0;
     var last_diag_ms: u64 = nowMs(io);
+    var last_ui_sync_ms: u64 = nowMs(io);
     var chunks_processed: u64 = 0;
     var dsp_total_ms: u64 = 0;
     var enc_total_ms: u64 = 0;
     var dec_total_ms: u64 = 0;
     var kws_steps: u64 = 0;
 
-    std.debug.print("xiaoai-zig ready (keywords={d}, kws_only={any}, ox_servers={d})\n", .{
-        cg.num_keywords, cli.kws_only, ox_client.servers.len,
+    std.debug.print("xiaoai-zig ready (keywords={d}, kws_only={any}, ox_servers={d}, web={any}:{d})\n", .{
+        cg.num_keywords, cli.kws_only, ox_client.servers.len, cfg.web_enabled, cfg.web_port,
     });
 
     while (true) {
         const t_now = nowMs(io);
 
-        // 每 30ms 轮询一次 /tmp/log/messages 监听原生「小爱同学」唤醒
+        // 每 30ms 轮询一次 /tmp/log/messages 监听原生「小爱同学」唤醒 + 处理网页热重载/快捷动作
         if (t_now -| last_poll_ms >= lx06_mod.NATIVE_POLL_MS) {
             last_poll_ms = t_now;
             if (native_mon.pollFile(io, t_now) == .wake) {
@@ -337,6 +382,41 @@ pub fn main(init: std.process.Init) !void {
                 kws_dec.reset();
                 chunker.reset();
                 std.debug.print("[native] xiaoai wake detected -> yielded for 2s\n", .{});
+            }
+            if (web_state.config_dirty.swap(false, .acq_rel)) {
+                web_state.mu.lockUncancelable(io);
+                const n = web_state.ini_len;
+                @memcpy(hot_ini_buf[0..n], web_state.ini_buf[0..n]);
+                web_state.mu.unlock(io);
+                if (config_mod.Config.parseIni(hot_ini_buf[0..n])) |new_cfg| {
+                    cfg = new_cfg;
+                    decim.s32_shift = cfg.s32_shift;
+                    aplay.cfg.playback_gain = cfg.playback_gain;
+                    router.exit_playback_threshold = cfg.exit_playback_threshold;
+                    router.default_backend = if (cfg.doubao_api_key.len > 0) .doubao_o2 else .open_xiaoai_chat;
+                    o2_sess.cfg.api_key = cfg.doubao_api_key;
+                    o2_sess.cfg.voice = cfg.doubao_voice;
+                    o2_sess.cfg.bot_name = cfg.doubao_bot_name;
+                    o2_sess.cfg.system_role = cfg.doubao_system_role;
+                    o2_sess.cfg.speaking_style = cfg.doubao_speaking_style;
+                    o2_sess.cfg.websearch_api_key = cfg.doubao_websearch_api_key;
+                    ox_client.servers = cfg.servers();
+                    ox_client.switch_mode = cfg.switch_mode;
+                    ox_client.switch_keywords = cfg.switch_keywords;
+                    std.debug.print("[web] hot-reloaded config (shift={d}, gain={d:.2}, vp_th={d:.2})\n", .{
+                        cfg.s32_shift, cfg.playback_gain, cfg.voiceprint_threshold,
+                    });
+                } else |_| {}
+            }
+            if (web_state.action_led_test.swap(false, .acq_rel)) {
+                led.setMode(io, .listen);
+                std.Io.sleep(io, .fromMilliseconds(400), .awake) catch {};
+                led.setMode(io, .off);
+            }
+            if (web_state.action_restore.swap(false, .acq_rel)) {
+                _ = aplay.interrupt();
+                o2_sess.cancelResponse();
+                _ = led.nativeTakeover(io);
             }
             router.tick(t_now);
         }
@@ -372,6 +452,13 @@ pub fn main(init: std.process.Init) !void {
             @memcpy(kws_mono[0..out_frames], aec_out[0..out_frames]);
         }
 
+        // 将未过 AGC 的干净 6 麦波束人声写入 1.6s 声纹滚动窗，并响应网页端声纹录制
+        for (kws_mono[0..out_frames]) |s| {
+            vp_ring[vp_ring_pos] = s;
+            vp_ring_pos = (vp_ring_pos + 1) % VP_RING_LEN;
+        }
+        web_state.feedRecordingAudio(io, kws_mono[0..out_frames]);
+
         // KWS 专用因果 AGC（首字零削波）
         if (cfg.kws_agc) {
             kws_agc.process(kws_mono[0..out_frames]);
@@ -396,6 +483,36 @@ pub fn main(init: std.process.Init) !void {
                         std.debug.print("[kws] HIT @{s} score={d:.3} frame={d}\n", .{
                             hit.phrase, hit.score, hit.frame_offset,
                         });
+                        // 唤醒瞬间提取声纹 + 老人/小孩零样本人群识别（复用 enc_out，耗时 <2ms）
+                        var spk_match = voiceprint_mod.MatchResult{};
+                        var prompt_buf: [512]u8 = undefined;
+                        var spk_prompt: []const u8 = "";
+                        if (cfg.voiceprint_enabled) {
+                            const tail = VP_RING_LEN - vp_ring_pos;
+                            @memcpy(vp_win[0..tail], vp_ring[vp_ring_pos..VP_RING_LEN]);
+                            @memcpy(vp_win[tail..VP_RING_LEN], vp_ring[0..vp_ring_pos]);
+                            const feat = voiceprint_mod.extractFeatures(vp_win, enc_out);
+                            web_state.mu.lockUncancelable(io);
+                            spk_match = web_state.vp_bank.identify(&feat, cfg.voiceprint_threshold);
+                            spk_prompt = voiceprint_mod.formatSpeakerPrompt(&spk_match, &prompt_buf);
+                            web_state.metrics.setWake(hit.phrase, hit.score);
+                            web_state.metrics.setSpeaker(spk_match, spk_prompt);
+                            web_state.mu.unlock(io);
+                            if (cfg.voiceprint_auto_prompt) {
+                                o2_sess.setSpeakerPrompt(spk_prompt);
+                            }
+                            std.debug.print("[vp] speaker={s} group={s} f0={d:.1}Hz sim={d:.3} elderly={d:.2}\n", .{
+                                if (spk_match.is_registered) spk_match.name() else "(guest)",
+                                spk_match.group.zhLabel(),
+                                spk_match.f0_median_hz,
+                                spk_match.similarity,
+                                spk_match.elderly_score,
+                            });
+                        } else {
+                            web_state.mu.lockUncancelable(io);
+                            web_state.metrics.setWake(hit.phrase, hit.score);
+                            web_state.mu.unlock(io);
+                        }
                         if (!cli.kws_only) {
                             const eff = router.onKwsHit(hit, t_now);
                             if (eff.interrupt_playback) _ = aplay.interrupt();
@@ -406,6 +523,24 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
             }
+        }
+
+        // 每 1s 同步实时遥测到网页后台
+        if (t_now -| last_ui_sync_ms >= 1000) {
+            last_ui_sync_ms = t_now;
+            web_state.mu.lockUncancelable(io);
+            web_state.metrics.chunks = chunks_processed;
+            web_state.metrics.steps = kws_steps;
+            web_state.metrics.dsp_ms = dsp_total_ms;
+            web_state.metrics.enc_ms = enc_total_ms;
+            web_state.metrics.dec_ms = dec_total_ms;
+            web_state.metrics.overruns = cap.overruns.load(.monotonic);
+            web_state.metrics.active_dir = @intCast(bf.active_dir);
+            web_state.metrics.tv_mode = bf.tv_mode;
+            web_state.metrics.aec_db = @floatCast(kws_aec.reductionDb());
+            web_state.metrics.agc_gain = @floatCast(kws_agc.gain);
+            web_state.metrics.native_blocked = native_mon.isBlocked(t_now);
+            web_state.mu.unlock(io);
         }
 
         if (cli.kws_diagnostics and t_now -| last_diag_ms >= 5000) {

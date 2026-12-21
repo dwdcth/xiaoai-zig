@@ -216,26 +216,54 @@ pub const SessionConfig = struct {
 
 /// 构造 `StartSession (100)` JSON 载荷（含 `pcm_s16le 24000 mono` 与可选 `websearch`）。
 pub fn buildStartSessionJson(cfg: SessionConfig, out: []u8) ![]const u8 {
+    return buildStartSessionJsonWithSpeaker(cfg, "", out);
+}
+
+/// 构造带声纹/人群说话人上下文的 `StartSession (100)` JSON 载荷（自动安全转义 JSON 字符串）。
+pub fn buildStartSessionJsonWithSpeaker(cfg: SessionConfig, speaker_prompt: []const u8, out: []u8) ![]const u8 {
     const ws_enabled = cfg.websearch_api_key.len > 0;
-    return std.fmt.bufPrint(
-        out,
+    var fbs = std.Io.Writer.fixed(out);
+    const w = &fbs;
+    try w.print(
         "{{\"asr\":{{\"extra\":{{\"enable_custom_vad\":true,\"end_smooth_window_ms\":{d}}}}}," ++
-            "\"tts\":{{\"speaker\":\"{s}\",\"audio_config\":{{\"format\":\"pcm_s16le\",\"sample_rate\":24000,\"channel\":1}}}}," ++
-            "\"dialog\":{{\"bot_name\":\"{s}\",\"system_role\":\"{s}\",\"speaking_style\":\"{s}\"," ++
-            "\"extra\":{{\"model\":\"1.2.1.1\",\"input_mod\":\"keep_alive\"," ++
-            "\"enable_user_query_exit\":true,\"enable_music\":true," ++
-            "\"enable_volc_websearch\":{s},\"volc_websearch_type\":\"{s}\",\"volc_websearch_api_key\":\"{s}\"}}}}}}",
-        .{
-            cfg.end_smooth_window_ms,
-            cfg.voice,
-            cfg.bot_name,
-            cfg.system_role,
-            cfg.speaking_style,
-            if (ws_enabled) "true" else "false",
-            cfg.websearch_type,
-            cfg.websearch_api_key,
-        },
+            "\"tts\":{{\"speaker\":\"",
+        .{cfg.end_smooth_window_ms},
     );
+    try writeJsonEscaped(w, cfg.voice);
+    try w.writeAll("\",\"audio_config\":{\"format\":\"pcm_s16le\",\"sample_rate\":24000,\"channel\":1}}},\"dialog\":{\"bot_name\":\"");
+    try writeJsonEscaped(w, cfg.bot_name);
+    try w.writeAll("\",\"system_role\":\"");
+    try writeJsonEscaped(w, cfg.system_role);
+    if (speaker_prompt.len > 0) {
+        try w.writeAll(" ");
+        try writeJsonEscaped(w, speaker_prompt);
+    }
+    try w.writeAll("\",\"speaking_style\":\"");
+    try writeJsonEscaped(w, cfg.speaking_style);
+    try w.print(
+        "\",\"extra\":{{\"model\":\"1.2.1.1\",\"input_mod\":\"keep_alive\"," ++
+            "\"enable_user_query_exit\":true,\"enable_music\":true," ++
+            "\"enable_volc_websearch\":{s},\"volc_websearch_type\":\"",
+        .{if (ws_enabled) "true" else "false"},
+    );
+    try writeJsonEscaped(w, cfg.websearch_type);
+    try w.writeAll("\",\"volc_websearch_api_key\":\"");
+    try writeJsonEscaped(w, cfg.websearch_api_key);
+    try w.writeAll("\"}}}}");
+    return out[0..fbs.end];
+}
+
+fn writeJsonEscaped(w: *std.Io.Writer, s: []const u8) !void {
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => if (ch >= 0x20) try w.writeByte(ch),
+        }
+    }
 }
 
 /// 构造 `SayHello (300)` JSON 载荷（无紧跟提问时的「在呢」应答）。
@@ -279,6 +307,19 @@ pub const Session = struct {
     canceled: bool = false,
     current_question_id: [64]u8 = @splat(0),
     current_question_len: usize = 0,
+    /// 当前识别到的说话人声纹/人群提示词（由 KWS 唤醒瞬间注入）
+    speaker_prompt_buf: [512]u8 = @splat(0),
+    speaker_prompt_len: usize = 0,
+
+    pub fn setSpeakerPrompt(self: *Session, prompt: []const u8) void {
+        const n = @min(prompt.len, self.speaker_prompt_buf.len);
+        @memcpy(self.speaker_prompt_buf[0..n], prompt[0..n]);
+        self.speaker_prompt_len = n;
+    }
+
+    pub fn buildStartSessionPayload(self: *const Session, out: []u8) ![]const u8 {
+        return buildStartSessionJsonWithSpeaker(self.cfg, self.speaker_prompt_buf[0..self.speaker_prompt_len], out);
+    }
 
     pub fn init(cfg: SessionConfig, seed: u64) Session {
         var s = Session{

@@ -52,6 +52,17 @@ pub const Config = struct {
     switch_mode: bool = false,
     switch_keywords: []const u8 = "小智模式,对话模式",
 
+    // --- 声纹与人群识别（老人/小孩/家庭成员） ---
+    voiceprint_enabled: bool = true,
+    voiceprint_file: []const u8 = "/data/xiaoai-zig/voiceprints.dat",
+    voiceprint_threshold: f32 = 0.72,
+    voiceprint_auto_prompt: bool = true,
+
+    // --- 内置局域网网页配置后台 ---
+    web_enabled: bool = true,
+    web_port: u16 = 8080,
+    web_password: []const u8 = "",
+
     pub fn validate(self: *const Config) !void {
         if (self.s32_shift < 8 or self.s32_shift > 16) return error.InvalidS32Shift;
         if (self.playback_gain <= 0.0 or self.playback_gain > 3.0) return error.InvalidPlaybackGain;
@@ -60,6 +71,8 @@ pub const Config = struct {
         if (self.doubao_end_smooth_window_ms < 500 or self.doubao_end_smooth_window_ms > 50000) return error.InvalidSmoothWindow;
         if (self.smart_turn_complete_ms < 300 or self.smart_turn_complete_ms > 10000) return error.InvalidSmartTurnMs;
         if (self.idle_seconds < 1 or self.idle_seconds > 900) return error.InvalidIdleSeconds;
+        if (self.voiceprint_threshold < 0.30 or self.voiceprint_threshold > 0.99) return error.InvalidVoiceprintThreshold;
+        if (self.web_enabled and self.web_port == 0) return error.InvalidWebPort;
     }
 
     pub fn servers(self: *const Config) []const []const u8 {
@@ -139,10 +152,83 @@ pub const Config = struct {
                     }
                 } else if (std.mem.eql(u8, key, "switch")) cfg.switch_mode = parseBool(val)
                 else if (std.mem.eql(u8, key, "switch_keywords")) cfg.switch_keywords = val;
+            } else if (std.mem.eql(u8, section, "voiceprint")) {
+                if (std.mem.eql(u8, key, "enabled")) cfg.voiceprint_enabled = parseBool(val)
+                else if (std.mem.eql(u8, key, "file")) cfg.voiceprint_file = val
+                else if (std.mem.eql(u8, key, "threshold")) cfg.voiceprint_threshold = try std.fmt.parseFloat(f32, val)
+                else if (std.mem.eql(u8, key, "auto_prompt")) cfg.voiceprint_auto_prompt = parseBool(val);
+            } else if (std.mem.eql(u8, section, "web")) {
+                if (std.mem.eql(u8, key, "enabled")) cfg.web_enabled = parseBool(val)
+                else if (std.mem.eql(u8, key, "port")) cfg.web_port = try std.fmt.parseInt(u16, val, 10)
+                else if (std.mem.eql(u8, key, "password")) cfg.web_password = val;
             }
         }
         try cfg.validate();
         return cfg;
+    }
+
+    /// 序列化为标准 config.ini 文本（供网页配置页落盘保存）。
+    pub fn serializeIni(self: *const Config, out: []u8) ![]const u8 {
+        var fbs = std.Io.Writer.fixed(out);
+        const w = &fbs;
+        try w.print(
+            "[realtime]\nprotocol = {s}\nurl = {s}\napi_key = {s}\napp_key = {s}\nbot_name = {s}\n" ++
+                "system_role = {s}\nspeaking_style = {s}\nca_cert = {s}\n\n" ++
+                "[realtime.o2]\nvoice = {s}\nend_smooth_window_ms = {d}\nwebsearch_api_key = {s}\nwebsearch_type = {s}\n\n" ++
+                "[wakeup]\ns32_shift = {d}\nkws_agc = {s}\nkws_threshold = {d:.2}\nkws_score = {d:.2}\n" ++
+                "exit_playback_threshold = {d:.2}\nsay_hello = {s}\nkeywords_file = {s}\n\n" ++
+                "[conversation]\nidle_seconds = {d}\nsmart_turn = {s}\nsmart_turn_complete_ms = {d}\n\n" ++
+                "[audio]\nalsa_device = {s}\nplayback_gain = {d:.2}\n\n" ++
+                "[open_xiaoai]\nservers = ",
+            .{
+                self.doubao_protocol,
+                self.doubao_url,
+                self.doubao_api_key,
+                self.doubao_appkey,
+                self.doubao_bot_name,
+                self.doubao_system_role,
+                self.doubao_speaking_style,
+                self.ca_cert_path,
+                self.doubao_voice,
+                self.doubao_end_smooth_window_ms,
+                self.doubao_websearch_api_key,
+                self.doubao_websearch_type,
+                self.s32_shift,
+                if (self.kws_agc) "on" else "off",
+                self.kws_threshold,
+                self.kws_score,
+                self.exit_playback_threshold,
+                self.say_hello,
+                self.keywords_file,
+                self.idle_seconds,
+                if (self.smart_turn) "on" else "off",
+                self.smart_turn_complete_ms,
+                self.alsa_device,
+                self.playback_gain,
+            },
+        );
+        const srvs = self.servers();
+        for (srvs, 0..) |srv, i| {
+            if (i > 0) try w.writeAll(",");
+            try w.writeAll(srv);
+        }
+        try w.print(
+            "\nswitch = {s}\nswitch_keywords = {s}\n\n" ++
+                "[voiceprint]\nenabled = {s}\nfile = {s}\nthreshold = {d:.2}\nauto_prompt = {s}\n\n" ++
+                "[web]\nenabled = {s}\nport = {d}\npassword = {s}\n",
+            .{
+                if (self.switch_mode) "on" else "off",
+                self.switch_keywords,
+                if (self.voiceprint_enabled) "on" else "off",
+                self.voiceprint_file,
+                self.voiceprint_threshold,
+                if (self.voiceprint_auto_prompt) "on" else "off",
+                if (self.web_enabled) "on" else "off",
+                self.web_port,
+                self.web_password,
+            },
+        );
+        return out[0..fbs.end];
     }
 };
 
@@ -195,4 +281,12 @@ test "parseIni parses sections, values, servers and enforces bounds" {
 
     // 越界参数必须拒绝
     try std.testing.expectError(error.InvalidPlaybackGain, Config.parseIni("[audio]\nplayback_gain = 4.5\n"));
+
+    // serializeIni -> parseIni 往返一致（含 [web] 与 [voiceprint]）
+    var ser_buf: [4096]u8 = undefined;
+    const ini_out = try cfg.serializeIni(&ser_buf);
+    const cfg2 = try Config.parseIni(ini_out);
+    try std.testing.expectEqualStrings(cfg.doubao_api_key, cfg2.doubao_api_key);
+    try std.testing.expectEqual(cfg.web_port, cfg2.web_port);
+    try std.testing.expectApproxEqAbs(cfg.voiceprint_threshold, cfg2.voiceprint_threshold, 1e-4);
 }

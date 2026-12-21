@@ -11,7 +11,7 @@ test {
     _ = @import("audio/beamformer.zig");
     _ = @import("audio/aec_agc.zig");
 
-    // 唤醒词 KWS（Phase 2）
+    // 唤醒词 KWS 与声纹/人群识别（Phase 2 + 声纹扩展）
     _ = @import("kws/fft.zig");
     _ = @import("kws/fbank.zig");
     _ = @import("kws/weights.zig");
@@ -21,6 +21,7 @@ test {
     _ = @import("kws/graph.zig");
     _ = @import("kws/zipformer.zig");
     _ = @import("kws/decoder.zig");
+    _ = @import("kws/voiceprint.zig");
 
     // 客户端与系统（Phase 4）
     _ = @import("client/open_xiaoai.zig");
@@ -28,6 +29,7 @@ test {
     _ = @import("client/router.zig");
     _ = @import("system/lx06.zig");
 
-    // 入口与内置 --unxz（Phase 5）
+    // 入口、内置 --unxz 与网页控制台（Phase 5+）
+    _ = @import("web.zig");
     _ = @import("main.zig");
 }

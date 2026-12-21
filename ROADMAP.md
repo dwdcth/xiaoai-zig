@@ -46,7 +46,8 @@ LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契�
       - LX06 实机性能调优：`graph.zig` 零拷贝只读 mmap 权重 + 生命周期缓冲复用池 + 4×16 无分支 NEON `MatMulInteger` + 4×8 分块 `matmul2` + 1×1 Conv→GEMM + `fastExp4`/`fastLog4`（Cody-Waite）+ 8 槽 `runDecoder` 缓存
       - 实机 12s 持续采集烟测（LX06 `1.94.41`, Amlogic A113X 4×Cortex-A53）：`VmRSS = 14.45 MiB`（从 33.5 MiB 降 57%），`DSP = 2.9 ms/90ms`，`Encoder = 287 ms/320ms`，`Decoder = 10.9 ms/step`，连续 110 块 **`overruns = 0`** ✓
       - `config.ini.example`、`scripts/build_release.sh`、`scripts/init_lx06.sh`（BusyBox `ash` 三级探测 + `nice -n -10` + 熔断退避 + 一键 `restore`）
-      - 最终双红线终审：aarch64 strip **`390,992 B`**（381.8 KiB ≤ 500 KiB，余量 121.0 KB），arm32 回退 **`395,392 B`**，`/data` 总部署体积 **`3,989,611 B`（3.80 MiB ≤ 4.00 MiB）**，55/55 单测全绿 ✓
+      - 最终双红线终审：aarch64 strip **`459,456 B`**（448.7 KiB ≤ 500 KiB，余量 52.5 KB），arm32 回退 **`462,688 B`**，`/data` 总部署体积 **`4,058,600 B`（3.87 MiB ≤ 4.00 MiB）**，59/59 单测全绿 ✓
+- [x] v0.6.0 局域网网页配置后台与家庭声纹/老人小孩识别：`src/kws/voiceprint.zig`（96 维声学+Zipformer 双分支声纹、YIN 基频/Jitter/HNR/频谱倾斜/音节调制率零样本区分小孩/老人/成年男女、最多 16 人 `XVP1` 持久化与豆包 O2 `system_role` 自动人设注入）+ `src/web.zig`（内置 `:8080` 响应式中文控制台，支持 6 麦声纹 3 秒一键录制/2 秒测试、可视化配置热重载、实时声源监控与可选口令保护），LX06 实机 `curl` 与 `overruns=0`、`VmRSS=14.8 MiB` 联调通过 ✓
 
 ### Phase 2 剩余（下一步，施工图已齐）
 
