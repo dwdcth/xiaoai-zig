@@ -1,0 +1,48 @@
+# xiaoai-zig — LX06 音箱纯 Zig 融合客户端配置模板
+# 复制到 /data/xiaoai-zig/config.ini 并填入你的火山豆包 API Key / open-xiaoai 地址
+
+[realtime]
+protocol = o2
+url = wss://openspeech.bytedance.com/api/v3/realtime/dialogue
+# 必填（使用豆包 O2 时）：火山引擎实时语音 X-Api-Key
+api_key =
+app_key = PlgvMymc7f3tQnJ6
+bot_name = 豆包
+system_role = 你是豆包，一个友善简洁的家庭语音助手。
+speaking_style = 语气温暖自然、简明清晰。
+ca_cert = /data/xiaoai-zig/ca-certificates.crt
+
+[realtime.o2]
+voice = zh_female_vv_jupiter_bigtts
+end_smooth_window_ms = 2500
+# 可选：填写火山联网搜索 Key 后自动开启 enable_volc_websearch
+websearch_api_key =
+websearch_type = web
+
+[wakeup]
+# s32_shift: 14=原厂, 13=+6dB 推荐（兼顾儿童/远场）, 12=极高（范围 8..16）
+s32_shift = 13
+kws_agc = on
+kws_threshold = 0.10
+kws_score = 2.6
+exit_playback_threshold = 0.75
+say_hello = 在呢
+# 留空默认使用内置 14 行 LX06 词表（8 条豆包豆包变体 + 6 条退出词）
+keywords_file =
+
+[conversation]
+idle_seconds = 120
+smart_turn = on
+smart_turn_complete_ms = 1200
+
+[audio]
+# 必须保持 noop（共享 ALSA dsnoop，与原生 mipns-xiaomi 共存，禁止占锁 hw:0,3）
+alsa_device = noop
+# 下行 TTS 增益（0.80 膝点 tanh 软限幅，合法范围 0..3.0）
+playback_gain = 2.60
+
+[open_xiaoai]
+# 可选：open-xiaoai 服务端列表（逗号或空格分隔）
+servers =
+switch = off
+switch_keywords = 小智模式,对话模式

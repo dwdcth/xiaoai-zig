@@ -1,4 +1,4 @@
-//! xiaoai-zig — LX06 音箱纯 Zig 融合客户端入口（Phase 4 完整主循环）。
+//! xiaoai-zig — LX06 音箱纯 Zig 融合客户端入口（Phase 5 发布版）。
 //!
 //! 融合来源：
 //!   - cxjava/open-xiaoai        : 多服务端 WebSocket/RPC/音乐联动（src/client/open_xiaoai.zig）
@@ -33,12 +33,14 @@ const open_xiaoai_mod = @import("client/open_xiaoai.zig");
 const doubao_mod = @import("client/doubao_o2.zig");
 const router_mod = @import("client/router.zig");
 
-pub const version = "0.4.0";
+pub const version = "0.5.0";
 
 const CliOptions = struct {
     config_path: ?[]const u8 = null,
     keywords_override: ?[]const u8 = null,
     s32_shift_override: ?u5 = null,
+    unxz_src: ?[]const u8 = null,
+    unxz_dst: ?[]const u8 = null,
     check_config: bool = false,
     kws_only: bool = false,
     kws_diagnostics: bool = false,
@@ -56,6 +58,9 @@ fn parseCli(args: std.process.Args) !CliOptions {
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V")) {
             opts.show_version = true;
+        } else if (std.mem.eql(u8, arg, "--unxz")) {
+            opts.unxz_src = it.next() orelse return error.MissingUnxzSrc;
+            opts.unxz_dst = it.next() orelse return error.MissingUnxzDst;
         } else if (std.mem.eql(u8, arg, "--check-config")) {
             opts.check_config = true;
         } else if (std.mem.eql(u8, arg, "--kws-only")) {
@@ -104,7 +109,7 @@ fn resolveModelAsset(io: std.Io, explicit: []const u8, filename: []const u8, buf
 fn mmapReadOnly(io: std.Io, path: []const u8) ![]align(std.heap.page_size_min) const u8 {
     const f = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer f.close(io);
-    const sz: usize = @intCast((try f.stat(io)).size);
+    const sz: usize = @intCast(try lx06_mod.NativeWakeMonitor.fileSizeCompat(io, f));
     return std.posix.mmap(null, sz, std.posix.PROT{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
 }
 
@@ -112,6 +117,45 @@ fn nowMs(io: std.Io) u64 {
     const ts = std.Io.Clock.awake.now(io);
     const ms = ts.toMilliseconds();
     return if (ms < 0) 0 else @intCast(ms);
+}
+
+pub fn decompressXzFile(io: std.Io, gpa: std.mem.Allocator, src_path: []const u8, dst_path: []const u8) !void {
+    const dir = std.Io.Dir.cwd();
+    const in_f = try dir.openFile(io, src_path, .{});
+    defer in_f.close(io);
+    const out_f = try dir.createFile(io, dst_path, .{ .truncate = true });
+    defer out_f.close(io);
+
+    var in_buf: [16 * 1024]u8 = undefined;
+    var f_reader = in_f.reader(io, &in_buf);
+    var decomp = try std.compress.xz.Decompress.init(&f_reader.interface, gpa, &.{});
+    defer decomp.deinit();
+
+    var out_buf: [16 * 1024]u8 = undefined;
+    var f_writer = out_f.writer(io, &out_buf);
+    _ = try decomp.reader.streamRemaining(&f_writer.interface);
+    try f_writer.interface.flush();
+}
+
+test "builtin --unxz decompresses kws_graph.flat.bin.xz bit-for-bit" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const dir = std.Io.Dir.cwd();
+    const xz_path = "build/packed/kws_graph.flat.bin.xz";
+    const ref_path = "build/packed/kws_graph.flat.bin";
+    dir.access(io, xz_path, .{}) catch return;
+    dir.access(io, ref_path, .{}) catch return;
+
+    const out_path = "build/packed/.test_unxz_graph.tmp";
+    defer dir.deleteFile(io, out_path) catch {};
+
+    try decompressXzFile(io, gpa, xz_path, out_path);
+
+    const got = try dir.readFileAlloc(io, out_path, gpa, .limited(2 << 20));
+    defer gpa.free(got);
+    const want = try dir.readFileAlloc(io, ref_path, gpa, .limited(2 << 20));
+    defer gpa.free(want);
+    try std.testing.expectEqualSlices(u8, want, got);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -125,6 +169,11 @@ pub fn main(init: std.process.Init) !void {
             @tagName(builtin.target.cpu.arch),
             @tagName(builtin.target.abi),
         });
+        return;
+    }
+
+    if (cli.unxz_src) |src_p| {
+        try decompressXzFile(io, gpa, src_p, cli.unxz_dst.?);
         return;
     }
 
@@ -264,6 +313,10 @@ pub fn main(init: std.process.Init) !void {
     var last_poll_ms: u64 = 0;
     var last_diag_ms: u64 = nowMs(io);
     var chunks_processed: u64 = 0;
+    var dsp_total_ms: u64 = 0;
+    var enc_total_ms: u64 = 0;
+    var dec_total_ms: u64 = 0;
+    var kws_steps: u64 = 0;
 
     std.debug.print("xiaoai-zig ready (keywords={d}, kws_only={any}, ox_servers={d})\n", .{
         cg.num_keywords, cli.kws_only, ox_client.servers.len,
@@ -293,6 +346,7 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
         chunks_processed += 1;
+        const t_dsp0 = nowMs(io);
 
         // 48k/8ch/S32 -> 16k/8ch/S16（ch7 取高 16 位 >>16）
         const out_frames = decim.process(raw_chunk_s32, &pcm16_8ch);
@@ -322,6 +376,8 @@ pub fn main(init: std.process.Init) !void {
         if (cfg.kws_agc) {
             kws_agc.process(kws_mono[0..out_frames]);
         }
+        const t_kws0 = nowMs(io);
+        dsp_total_ms += t_kws0 -| t_dsp0;
 
         // 原生让位 2s 窗内不喂 KWS
         if (!native_mon.isBlocked(t_now)) {
@@ -329,8 +385,14 @@ pub fn main(init: std.process.Init) !void {
             while (fed < out_frames) {
                 fed += chunker.acceptPcmS16(kws_mono[fed..out_frames]);
                 while (chunker.popChunk(&fb_chunk)) {
+                    const t_e0 = nowMs(io);
                     const enc_out = try zf.runEncoderChunk(&fb_chunk);
-                    if (try kws_dec.decodeFrames(&zf, enc_out, &cg)) |hit| {
+                    const t_e1 = nowMs(io);
+                    enc_total_ms += t_e1 -| t_e0;
+                    kws_steps += 1;
+                    const hit_opt = try kws_dec.decodeFrames(&zf, enc_out, &cg);
+                    dec_total_ms += nowMs(io) -| t_e1;
+                    if (hit_opt) |hit| {
                         std.debug.print("[kws] HIT @{s} score={d:.3} frame={d}\n", .{
                             hit.phrase, hit.score, hit.frame_offset,
                         });
@@ -348,8 +410,12 @@ pub fn main(init: std.process.Init) !void {
 
         if (cli.kws_diagnostics and t_now -| last_diag_ms >= 5000) {
             last_diag_ms = t_now;
-            std.debug.print("[diag] chunks={d} overruns={d} tv_mode={any} dir={d} aec_db={d:.1} agc_gain={d:.2}\n", .{
+            std.debug.print("[diag] chunks={d} steps={d} dsp_ms={d} enc_ms={d} dec_ms={d} overruns={d} tv={any} dir={d} aec_db={d:.1} agc={d:.2}\n", .{
                 chunks_processed,
+                kws_steps,
+                dsp_total_ms,
+                enc_total_ms,
+                dec_total_ms,
                 cap.overruns.load(.monotonic),
                 bf.tv_mode,
                 bf.active_dir,

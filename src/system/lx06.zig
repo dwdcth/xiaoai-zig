@@ -8,6 +8,7 @@
 //!   - `runShell`：`sh -c` 捕获 stdout/stderr（上限 512KB）+ 可打断 TTS/miplayer 进程组
 
 const std = @import("std");
+const builtin = @import("builtin");
 const aec_agc = @import("../audio/aec_agc.zig");
 
 /// 播放子系统常量
@@ -286,26 +287,49 @@ pub const NativeWakeMonitor = struct {
         return now_ms < self.hold_until_ms;
     }
 
-    /// 轮询一次 `/tmp/log/messages`（追踪 inode 变化与截断轮转，首次打开跳到文件尾）。
+    /// Linux 4.9 兼容文件长度查询（绕过 Zig 0.17 `file.stat` 硬调 `statx` 在 4.9 内核返回 ENOSYS 的问题）。
+    pub fn fileSizeCompat(io: std.Io, file: std.Io.File) !u64 {
+        if (builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            if (@sizeOf(usize) == 8) {
+                const rc = linux.lseek(file.handle, 0, linux.SEEK.END);
+                if (linux.errno(rc) != .SUCCESS) return error.Unexpected;
+                return rc;
+            } else {
+                var res: linux.off_t = 0;
+                const rc = linux.llseek(file.handle, 0, &res, linux.SEEK.END);
+                if (linux.errno(rc) != .SUCCESS or res < 0) return error.Unexpected;
+                return @intCast(res);
+            }
+        }
+        return (try file.stat(io)).size;
+    }
+
+    /// 轮询一次 `/tmp/log/messages`（追踪文件头签名与截断轮转，兼容 Linux 4.9，首次打开跳到文件尾）。
     pub fn pollFile(self: *NativeWakeMonitor, io: std.Io, now_ms: u64) NativeEvent {
         const dir = std.Io.Dir.cwd();
         const file = dir.openFile(io, self.log_path, .{}) catch return .none;
         defer file.close(io);
-        const st = file.stat(io) catch return .none;
-        const size: u64 = st.size;
-        const inode: u64 = @intCast(st.inode);
+        const size = fileSizeCompat(io, file) catch return .none;
+
+        // 用文件首 64 字节指纹代替 statx inode，全内核/全架构检测日志轮转
+        var head_buf: [64]u8 = undefined;
+        const head_n = if (size > 0) (file.readPositionalAll(io, &head_buf, 0) catch 0) else 0;
+        const head_sig: u64 = if (head_n > 0) std.hash.Wyhash.hash(0, head_buf[0..head_n]) else 0;
 
         if (!self.initialized) {
-            self.last_inode = inode;
+            self.last_inode = head_sig;
             self.offset = size; // 首次跳过历史日志
             self.initialized = true;
             return .none;
         }
-        if (inode != self.last_inode or size < self.offset) {
+        if (size < self.offset or (head_sig != 0 and self.last_inode != 0 and head_sig != self.last_inode)) {
             // 文件轮转或被截断
-            self.last_inode = inode;
+            self.last_inode = head_sig;
             self.offset = 0;
             self.partial_len = 0;
+        } else if (self.last_inode == 0 and head_sig != 0) {
+            self.last_inode = head_sig;
         }
         if (size == self.offset) return .none;
 

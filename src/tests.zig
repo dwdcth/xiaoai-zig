@@ -27,4 +27,7 @@ test {
     _ = @import("client/doubao_o2.zig");
     _ = @import("client/router.zig");
     _ = @import("system/lx06.zig");
+
+    // 入口与内置 --unxz（Phase 5）
+    _ = @import("main.zig");
 }

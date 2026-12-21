@@ -36,6 +36,14 @@ pub const StreamingState = struct {
     }
 };
 
+const DEC_CACHE_SIZE: usize = 8;
+
+const DecCacheEntry = struct {
+    valid: bool = false,
+    ctx: [CONTEXT_SIZE]i64 = .{ 0, 0 },
+    out: [ENC_DIM]f32 = @splat(0),
+};
+
 /// Zipformer 三图统一门面（encoder + decoder + joiner）。
 pub const Zipformer = struct {
     graph: graph_mod.Graph,
@@ -48,6 +56,8 @@ pub const Zipformer = struct {
 
     dec_y_i: usize,
     dec_out_i: usize,
+    dec_cache: [DEC_CACHE_SIZE]DecCacheEntry = @splat(.{}),
+    dec_cache_next: usize = 0,
 
     joi_enc_i: usize,
     joi_dec_i: usize,
@@ -148,14 +158,25 @@ pub const Zipformer = struct {
         return enc.bufs[self.enc_out_i].f;
     }
 
-    /// 推进一步 decoder（2 token 上下文），返回 320 维 decoder_out。
+    /// 推进一步 decoder（2 token 上下文），带 8 槽热缓存（与 sherpa-onnx 同策略），返回 320 维 decoder_out。
     pub fn runDecoder(self: *Zipformer, context: [CONTEXT_SIZE]i64) graph_mod.Error![]const f32 {
+        for (&self.dec_cache) |*e| {
+            if (e.valid and e.ctx[0] == context[0] and e.ctx[1] == context[1]) {
+                return &e.out;
+            }
+        }
         const dec = &self.graph.sections[1];
         const y = dec.bufs[self.dec_y_i].i64v;
         y[0] = context[0];
         y[1] = context[1];
         try dec.run();
-        return dec.bufs[self.dec_out_i].f;
+        const out_slice = dec.bufs[self.dec_out_i].f;
+        const slot = &self.dec_cache[self.dec_cache_next];
+        self.dec_cache_next = (self.dec_cache_next + 1) % DEC_CACHE_SIZE;
+        slot.valid = true;
+        slot.ctx = context;
+        @memcpy(&slot.out, out_slice[0..ENC_DIM]);
+        return &slot.out;
     }
 
     /// 推进一步 joiner（320 维 encoder 帧 + 320 维 decoder_out），返回 263 维 logits。

@@ -3,7 +3,7 @@
 LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契约审计见
 `docs/audit/open-xiaoai-protocol.md` 与 `docs/audit/lx06-dsp-protocol.md`。
 
-## 现状（Phase 1 ~ Phase 4 全部完成；Phase 5 进行中）
+## 现状（Phase 1 ~ Phase 5 全部完成）
 
 - [x] `.gitignore`（`.refs/`、权重、构建产物全部隔离）
 - [x] 参考仓库克隆至 `.refs/`（open-xiaoai、lx06-xiaomi-doubao、sherpa-onnx v1.12.25、
@@ -39,7 +39,14 @@ LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契�
       `/tmp/log/messages` 30ms 轮询含 3s 去重/2s 重武装及 1.94.41 SpeakStream 免疫、`runShell`）、
       `client/open_xiaoai.zig`（RFC6455 WS + Basic Auth + Binary JSON/base64 Stream + 9 RPC + `-switch`）、
       `client/doubao_o2.zig`（`std.crypto.tls.Client` 零 OpenSSL + O2 二进制帧 + 640B/20ms S16 上行 + 24kHz 352 下行 + websearch + 取消围栏）、
-      `client/router.zig` + `main.zig` 全链路串联；全功能 aarch64 strip 二进制 **`369,328 B`**（361 KB ≤ 500 KB ✓）
+      `client/router.zig` + `main.zig` 全链路串联 ✓
+- [x] Phase 5 发布构建、LX06 看护、实机性能优化与双体积门禁：
+      - 内置 `--unxz`（纯 Zig `std.compress.xz`，2s 完成 LX06 1.94.41 实机解压，比特级 SHA-256 一致，解决固件缺 `unxz` 问题）
+      - Linux 4.9 内核兼容修复（`fileSizeCompat` 用 `lseek`/`llseek` + 首 64B 指纹轮转，绕过 Zig 0.17 `statx` ENOSYS）
+      - LX06 实机性能调优：`graph.zig` 零拷贝只读 mmap 权重 + 生命周期缓冲复用池 + 4×16 无分支 NEON `MatMulInteger` + 4×8 分块 `matmul2` + 1×1 Conv→GEMM + `fastExp4`/`fastLog4`（Cody-Waite）+ 8 槽 `runDecoder` 缓存
+      - 实机 12s 持续采集烟测（LX06 `1.94.41`, Amlogic A113X 4×Cortex-A53）：`VmRSS = 14.45 MiB`（从 33.5 MiB 降 57%），`DSP = 2.9 ms/90ms`，`Encoder = 287 ms/320ms`，`Decoder = 10.9 ms/step`，连续 110 块 **`overruns = 0`** ✓
+      - `config.ini.example`、`scripts/build_release.sh`、`scripts/init_lx06.sh`（BusyBox `ash` 三级探测 + `nice -n -10` + 熔断退避 + 一键 `restore`）
+      - 最终双红线终审：aarch64 strip **`390,992 B`**（381.8 KiB ≤ 500 KiB，余量 121.0 KB），arm32 回退 **`395,392 B`**，`/data` 总部署体积 **`3,989,611 B`（3.80 MiB ≤ 4.00 MiB）**，55/55 单测全绿 ✓
 
 ### Phase 2 剩余（下一步，施工图已齐）
 
@@ -95,7 +102,7 @@ JSON 仅宿主机中间产物）。
 ```bash
 zig build test                        # host 单测（native，永远可跑）
 zig build                             # 主力：aarch64-linux-musl + cortex_a53，ReleaseSmall，strip
-zig build size-check                  # 500KB 预算审计（当前 131,936B / 512,000B）
+zig build size-check                  # 500KB 预算审计（当前 390,992B / 512,000B）
 zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a53 -p zig-out-arm32   # 32 位回退
 zig build -Doptimize=Debug            # 本地调试构建
 ```
