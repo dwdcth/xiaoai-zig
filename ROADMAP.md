@@ -3,7 +3,7 @@
 LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契约审计见
 `docs/audit/open-xiaoai-protocol.md` 与 `docs/audit/lx06-dsp-protocol.md`。
 
-## 现状（Phase 1 & Phase 2 全部完成；Phase 3 进行中）
+## 现状（Phase 1 ~ Phase 3 全部完成；Phase 4 进行中）
 
 - [x] `.gitignore`（`.refs/`、权重、构建产物全部隔离）
 - [x] 参考仓库克隆至 `.refs/`（open-xiaoai、lx06-xiaomi-doubao、sherpa-onnx v1.12.25、
@@ -30,6 +30,10 @@ LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契�
       Aho-Corasick 音素前缀树（内嵌 263 音素表与 LX06 14 行多变体词表）；
       `test_wavs` 端到端唤醒命中：`en_0.wav -> @LIGHT_UP (0.861)`、
       `zh_6.wav -> @朱丽楠 (0.740)`、`zh_0.wav` 零误唤醒 ✓
+- [x] Phase 3 六麦 DSP 流水线（`src/audio/`）：`capture.zig`（arecord 48k/8ch/S32 + F_SETPIPE_SZ 1MB + ch7 >>16）、
+      `resample.zig`（31-tap Kaiser FIR 3:1 + 51Hz HPF，12kHz 阻带 >70dB）、
+      `beamformer.zig`（6 麦 +150..-150° 12 向 DSB 消 3.5kHz 零点 + 250 帧漏桶抗电视心形零点 >8dB + 10ms crossfade）、
+      `aec_agc.zig`（1024 点每 4 帧高斯消元 SubbandAec >15dB + 帧内因果 KwsAgc 首字零削波 + 2.60/0.80 膝 tanh 软限幅）✓
 
 ### Phase 2 剩余（下一步，施工图已齐）
 

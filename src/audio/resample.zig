@@ -1,28 +1,193 @@
 //! 48k→16k 降采样（Phase 3）：31-tap 对称 Kaiser 低通 FIR（beta=6.0, fc=7kHz@48k）
-//! + 3:1 抽取（相位 0）+ 一阶 HPF：`y = 0.99(x - x') + 0.98y'`（~51Hz，R=0.980）。
-//! 精确 16 个半表系数已逐值录于 docs/audit/lx06-dsp-protocol.md B.1 节。
+//! + 3:1 抽取（相位 0）+ 一阶 51Hz 直流阻断 HPF：`y = 0.99(x - x') + 0.98y'`（R=0.980）。
+//!
+//! 严格对齐 docs/audit/lx06-dsp-protocol.md B 节：
+//!   - 7 活动槽位：slot 0..5 -> 麦 ch0..ch5（缩放 1/2^s32_shift，shift∈[8,16]），
+//!     slot 6 -> 功放回采 ch7（固定 1/65536 = 高 16 位 >>16），ch6 输出置 0。
+//!   - 仅麦通道串联 51Hz HPF；回采 ch7 走同一 31 阶线性相位 FIR（0 样本群延迟对齐）。
 
 const std = @import("std");
 
 pub const TAPS: usize = 31;
+pub const HIST: usize = TAPS - 1; // 30
 pub const DECIM: usize = 3; // 48000 / 3 = 16000
-/// 一阶高通系数（B.3 节）
+pub const NUM_CHANNELS: usize = 8;
+pub const NUM_SLOTS: usize = 7; // ch0..ch5 + ch7
+/// 一阶高通系数（audit B.3 节）
 pub const HPF_INPUT_COEF: f32 = 0.99;
 pub const HPF_FEEDBACK_COEF: f32 = 0.98;
+/// 最大单次输入帧数（90ms @ 48k = 4320）
+pub const MAX_IN_FRAMES: usize = 4320;
 
-pub const Resampler = struct {
-    /// 前一帧遗留的 history 尾部（TAPS-1 个样本），跨块保持连续相位。
-    history: [TAPS - 1]f32 = @splat(0),
-    /// 相位推进计数（0..DECIM-1），跨块保持。
-    phase: u2 = 0,
-
-    // TODO(Phase 3): processFrames(frames: []const f32, out: *std.ArrayList(f32))
+/// 31-tap 对称 Kaiser 低通 FIR 半表（beta=6.0, fc=7kHz @ 48kHz，h[k] = h[30-k]，Σh = 1.0）。
+/// 逐值抄自 docs/audit/lx06-dsp-protocol.md B.1 节。
+pub const FIR_HALF = [16]f32{
+    0.00029172,  0.00022267,  -0.00107668, -0.00316846,
+    -0.00317253, 0.00209102,  0.01108221,  0.01494100,
+    0.00316705,  -0.02381165, -0.04621450, -0.03265999,
+    0.03637192,  0.14646270,  0.24957953,  0.29178795,
 };
+
+fn floatToS16(v: f32) i16 {
+    const c = std.math.clamp(v, -32768.0, 32767.0);
+    return @intFromFloat(@round(c));
+}
+
+/// 单通道简单状态占位（向后兼容旧单测）。
+pub const Resampler = struct {
+    history: [HIST]f32 = @splat(0),
+    phase: u2 = 0,
+};
+
+/// LX06 8 声道 48kHz S32_LE -> 16kHz S16_LE 降采样器（零堆分配）。
+pub const Lx06Decimator48To16 = struct {
+    hist: [NUM_SLOTS][HIST]f32 = @splat(@splat(0)),
+    hp_x_prev: [6]f32 = @splat(0),
+    hp_y_prev: [6]f32 = @splat(0),
+    work: [HIST + MAX_IN_FRAMES]f32 = @splat(0),
+    s32_shift: u5 = 13,
+
+    pub fn init(s32_shift: u5) Lx06Decimator48To16 {
+        return .{ .s32_shift = std.math.clamp(s32_shift, 8, 16) };
+    }
+
+    pub fn reset(self: *Lx06Decimator48To16) void {
+        self.hist = @splat(@splat(0));
+        self.hp_x_prev = @splat(0);
+        self.hp_y_prev = @splat(0);
+    }
+
+    /// 降采样 48kHz 8ch S32_LE -> 16kHz 8ch S16_LE（输入帧数须为 3 的倍数且 <= MAX_IN_FRAMES）。
+    /// 返回产出的 16kHz 帧数（in_frames / 3）。
+    pub fn process(
+        self: *Lx06Decimator48To16,
+        in_s32_8ch: []const i32,
+        out_s16_8ch: []i16,
+    ) usize {
+        const in_frames = in_s32_8ch.len / NUM_CHANNELS;
+        if (in_frames < DECIM) return 0;
+        const usable_in = (in_frames / DECIM) * DECIM;
+        const out_frames = usable_in / DECIM;
+        std.debug.assert(usable_in <= MAX_IN_FRAMES);
+        std.debug.assert(out_s16_8ch.len >= out_frames * NUM_CHANNELS);
+
+        const safe_shift: u5 = std.math.clamp(self.s32_shift, 8, 16);
+        const mic_scale: f32 = 1.0 / @as(f32, @floatFromInt(@as(u32, 1) << safe_shift));
+        const ref_scale: f32 = 1.0 / 65536.0; // ch7 高 16 位（>>16）
+
+        // 先将 ch6 清零
+        for (0..out_frames) |o| out_s16_8ch[o * NUM_CHANNELS + 6] = 0;
+
+        const slot_ch = [NUM_SLOTS]usize{ 0, 1, 2, 3, 4, 5, 7 };
+        for (0..NUM_SLOTS) |slot| {
+            const ch = slot_ch[slot];
+            const scale = if (slot < 6) mic_scale else ref_scale;
+
+            @memcpy(self.work[0..HIST], &self.hist[slot]);
+            for (0..usable_in) |i| {
+                self.work[HIST + i] = @as(f32, @floatFromInt(in_s32_8ch[i * NUM_CHANNELS + ch])) * scale;
+            }
+            @memcpy(&self.hist[slot], self.work[usable_in .. usable_in + HIST]);
+
+            if (slot < 6) {
+                var xp = self.hp_x_prev[slot];
+                var yp = self.hp_y_prev[slot];
+                for (0..out_frames) |o| {
+                    const w = self.work[o * DECIM ..][0..TAPS];
+                    var acc: f32 = FIR_HALF[15] * w[15];
+                    inline for (0..15) |k| {
+                        acc += FIR_HALF[k] * (w[k] + w[30 - k]);
+                    }
+                    const y = HPF_INPUT_COEF * (acc - xp) + HPF_FEEDBACK_COEF * yp;
+                    xp = acc;
+                    yp = y;
+                    out_s16_8ch[o * NUM_CHANNELS + ch] = floatToS16(y);
+                }
+                self.hp_x_prev[slot] = xp;
+                self.hp_y_prev[slot] = yp;
+            } else {
+                // ch7 回采：不过 HPF，与 ch0..ch5 保持 0 样本群延迟对齐
+                for (0..out_frames) |o| {
+                    const w = self.work[o * DECIM ..][0..TAPS];
+                    var acc: f32 = FIR_HALF[15] * w[15];
+                    inline for (0..15) |k| {
+                        acc += FIR_HALF[k] * (w[k] + w[30 - k]);
+                    }
+                    out_s16_8ch[o * NUM_CHANNELS + ch] = floatToS16(acc);
+                }
+            }
+        }
+        return out_frames;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 单元测试
+// ---------------------------------------------------------------------------
 
 test "resampler state starts neutral and phase advances modulo DECIM" {
     var r = Resampler{};
     try std.testing.expectEqual(@as(u2, 0), r.phase);
     try std.testing.expectEqual(@as(u32, 16000), 48000 / DECIM);
-    r.phase +|= 1; // 跨块相位推进语义占位（Phase 3 实现真实抽取循环）
+    r.phase +|= 1;
     try std.testing.expectEqual(@as(u2, 1), r.phase);
+}
+
+test "31-tap Kaiser FIR has unit DC gain and >70 dB stopband attenuation at 12 kHz" {
+    var dc: f64 = FIR_HALF[15];
+    for (0..15) |k| dc += 2.0 * @as(f64, FIR_HALF[k]);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), dc, 1e-4);
+
+    // 验证 1 kHz 通带（~0 dB）与 12 kHz 阻带（> 70 dB 衰减）
+    var dec = Lx06Decimator48To16.init(14);
+    var in_buf: [900 * NUM_CHANNELS]i32 = @splat(0);
+    var out_buf: [300 * NUM_CHANNELS]i16 = @splat(0);
+
+    // 1 kHz 注入 ch0（移位 14 -> 原始 10000 << 14）
+    for (0..900) |i| {
+        const s = @sin(2.0 * std.math.pi * 1000.0 * @as(f32, @floatFromInt(i)) / 48000.0);
+        in_buf[i * NUM_CHANNELS + 0] = @as(i32, @intFromFloat(s * 10000.0)) << 14;
+    }
+    const n1 = dec.process(&in_buf, &out_buf);
+    try std.testing.expectEqual(@as(usize, 300), n1);
+    var rms_pass: f64 = 0;
+    for (100..300) |o| {
+        const v: f64 = @floatFromInt(out_buf[o * NUM_CHANNELS + 0]);
+        rms_pass += v * v;
+    }
+    rms_pass = @sqrt(rms_pass / 200.0);
+    try std.testing.expect(rms_pass > 6500.0 and rms_pass < 7500.0); // 10000/sqrt(2) ≈ 7071
+
+    // 12 kHz 注入 ch0 -> 应被阻带强衰减 > 70 dB
+    dec.reset();
+    @memset(&in_buf, 0);
+    for (0..900) |i| {
+        const s = @sin(2.0 * std.math.pi * 12000.0 * @as(f32, @floatFromInt(i)) / 48000.0);
+        in_buf[i * NUM_CHANNELS + 0] = @as(i32, @intFromFloat(s * 10000.0)) << 14;
+    }
+    _ = dec.process(&in_buf, &out_buf);
+    var rms_stop: f64 = 0;
+    for (100..300) |o| {
+        const v: f64 = @floatFromInt(out_buf[o * NUM_CHANNELS + 0]);
+        rms_stop += v * v;
+    }
+    rms_stop = @sqrt(rms_stop / 200.0);
+    const atten_db = 20.0 * @log10(rms_pass / @max(rms_stop, 1e-6));
+    try std.testing.expect(atten_db > 70.0);
+}
+
+test "decimator removes DC on mics while preserving DC/phase on ch7 loopback" {
+    var dec = Lx06Decimator48To16.init(14);
+    var in_buf: [2400 * NUM_CHANNELS]i32 = @splat(0);
+    var out_buf: [800 * NUM_CHANNELS]i16 = @splat(0);
+
+    for (0..2400) |i| {
+        in_buf[i * NUM_CHANNELS + 0] = @as(i32, 8000) << 14; // 麦 DC 偏置
+        in_buf[i * NUM_CHANNELS + 7] = @as(i32, 8000) << 16; // ch7 高 16 位 DC
+    }
+    _ = dec.process(&in_buf, &out_buf);
+    // 经过 800 帧 (50ms) HPF 后 ch0 DC 趋近于 0，ch7 保持 8000，ch6 为 0
+    try std.testing.expect(@abs(out_buf[799 * NUM_CHANNELS + 0]) < 10);
+    try std.testing.expect(@abs(out_buf[799 * NUM_CHANNELS + 7] - 8000) <= 2);
+    try std.testing.expectEqual(@as(i16, 0), out_buf[799 * NUM_CHANNELS + 6]);
 }
