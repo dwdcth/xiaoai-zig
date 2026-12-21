@@ -1,0 +1,931 @@
+
+=== conv.conv.3  (18 nodes, 8 math) ===
+  Sub                  in=["Conv_output_0:(1, ['N', 8, 43, 80])", 'Constant_output_0:(1, [])'] out=["Sub_output_0:(1, ['N', 8, 43, 80])"]
+  Mul                  in=["Conv_output_0:(1, ['N', 8, 43, 80])", 'Constant_4_output_0:(1, [])'] out=["Mul_output_0:(1, ['N', 8, 43, 80])"]
+  Max                  in=['Constant_1_output_0:(1, [])', "Sub_output_0:(1, ['N', 8, 43, 80])"] out=["Max_output_0:(1, ['N', 8, 43, 80])"]
+  Abs                  in=["Sub_1_output_0:(1, ['N', 8, 43, 80])"] out=["Abs_output_0:(1, ['N', 8, 43, 80])"]
+  Neg                  in=["Abs_output_0:(1, ['N', 8, 43, 80])"] out=["Neg_output_0:(1, ['N', 8, 43, 80])"]
+  Exp                  in=["Neg_output_0:(1, ['N', 8, 43, 80])"] out=["Exp_output_0:(1, ['N', 8, 43, 80])"]
+  Add                  in=['Constant_3_output_0:(1, [])', "Exp_output_0:(1, ['N', 8, 43, 80])"] out=["Add_output_0:(1, ['N', 8, 43, 80])"]
+  Log                  in=["Add_output_0:(1, ['N', 8, 43, 80])"] out=["Log_output_0:(1, ['N', 8, 43, 80])"]
+
+=== conv.conv.6  (18 nodes, 8 math) ===
+  Sub                  in=["Conv_output_0:(1, ['N', 32, 21, 39])", 'Constant_output_0:(1, [])'] out=["Sub_output_0:(1, ['N', 32, 21, 39])"]
+  Mul                  in=["Conv_output_0:(1, ['N', 32, 21, 39])", 'Constant_4_output_0:(1, [])'] out=["Mul_output_0:(1, ['N', 32, 21, 39])"]
+  Max                  in=['Constant_1_output_0:(1, [])', "Sub_output_0:(1, ['N', 32, 21, 39])"] out=["Max_output_0:(1, ['N', 32, 21, 39])"]
+  Abs                  in=["Sub_1_output_0:(1, ['N', 32, 21, 39])"] out=["Abs_output_0:(1, ['N', 32, 21, 39])"]
+  Neg                  in=["Abs_output_0:(1, ['N', 32, 21, 39])"] out=["Neg_output_0:(1, ['N', 32, 21, 39])"]
+  Exp                  in=["Neg_output_0:(1, ['N', 32, 21, 39])"] out=["Exp_output_0:(1, ['N', 32, 21, 39])"]
+  Add                  in=['Constant_3_output_0:(1, [])', "Exp_output_0:(1, ['N', 32, 21, 39])"] out=["Add_output_0:(1, ['N', 32, 21, 39])"]
+  Log                  in=["Add_output_0:(1, ['N', 32, 21, 39])"] out=["Log_output_0:(1, ['N', 32, 21, 39])"]
+
+=== conv.conv.9  (18 nodes, 8 math) ===
+  Sub                  in=["Conv_output_0:(1, ['N', 128, 19, 19])", 'Constant_output_0:(1, [])'] out=["Sub_output_0:(1, ['N', 128, 19, 19])"]
+  Mul                  in=["Conv_output_0:(1, ['N', 128, 19, 19])", 'Constant_4_output_0:(1, [])'] out=["Mul_output_0:(1, ['N', 128, 19, 19])"]
+  Max                  in=['Constant_1_output_0:(1, [])', "Sub_output_0:(1, ['N', 128, 19, 19])"] out=["Max_output_0:(1, ['N', 128, 19, 19])"]
+  Abs                  in=["Sub_1_output_0:(1, ['N', 128, 19, 19])"] out=["Abs_output_0:(1, ['N', 128, 19, 19])"]
+  Neg                  in=["Abs_output_0:(1, ['N', 128, 19, 19])"] out=["Neg_output_0:(1, ['N', 128, 19, 19])"]
+  Exp                  in=["Neg_output_0:(1, ['N', 128, 19, 19])"] out=["Exp_output_0:(1, ['N', 128, 19, 19])"]
+  Add                  in=['Constant_3_output_0:(1, [])', "Exp_output_0:(1, ['N', 128, 19, 19])"] out=["Add_output_0:(1, ['N', 128, 19, 19])"]
+  Log                  in=["Add_output_0:(1, ['N', 128, 19, 19])"] out=["Log_output_0:(1, ['N', 128, 19, 19])"]
+
+=== activation  (18 nodes, 8 math) ===
+  Sub                  in=["Conv_output_0:(1, ['N', 384, 16, 19])", 'Constant_output_0:(1, [])'] out=["Sub_output_0:(1, ['N', 384, 16, 19])"]
+  Mul                  in=["Conv_output_0:(1, ['N', 384, 16, 19])", 'Constant_4_output_0:(1, [])'] out=["Mul_output_0:(1, ['N', 384, 16, 19])"]
+  Max                  in=['Constant_1_output_0:(1, [])', "Sub_output_0:(1, ['N', 384, 16, 19])"] out=["Max_output_0:(1, ['N', 384, 16, 19])"]
+  Abs                  in=["Sub_1_output_0:(1, ['N', 384, 16, 19])"] out=["Abs_output_0:(1, ['N', 384, 16, 19])"]
+  Neg                  in=["Abs_output_0:(1, ['N', 384, 16, 19])"] out=["Neg_output_0:(1, ['N', 384, 16, 19])"]
+  Exp                  in=["Neg_output_0:(1, ['N', 384, 16, 19])"] out=["Exp_output_0:(1, ['N', 384, 16, 19])"]
+  Add                  in=['Constant_3_output_0:(1, [])', "Exp_output_0:(1, ['N', 384, 16, 19])"] out=["Add_output_0:(1, ['N', 384, 16, 19])"]
+  Log                  in=["Add_output_0:(1, ['N', 384, 16, 19])"] out=["Log_output_0:(1, ['N', 384, 16, 19])"]
+
+=== out_norm  (9 nodes, 5 math) ===
+  Exp                  in=['encoder_embed.out_norm.log_scale:init'] out=['Exp_output_0:(1, [])']
+  Sub                  in=['Add_output_0:(1, [])', 'encoder_embed.out_norm.bias:init'] out=['Sub_output_0:(1, [])']
+  Pow                  in=['Sub_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Pow_output_0:(1, [])']
+  ReduceMean           in=['Pow_output_0:(1, [])'] out=['ReduceMean_output_0:(1, [])']
+  Mul                  in=['Pow_1_output_0:(1, [])', 'Exp_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+
+=== encoder_pos  (21 nodes, 3 math) ===
+  Add                  in=['Gather_output_0:(7, [])', 'Constant_1_output_0:(7, [])'] out=['Add_output_0:(7, [])']
+  Sub                  in=['Constant_2_output_0:(7, [])', 'Add_output_0:(7, [])'] out=['Sub_output_0:(7, [])']
+  Slice                in=['onnx::Slice_565:(1, [1999, 48])', 'Unsqueeze_output_0:(7, [1])', 'Unsqueeze_1_output_0:(7, [1])', 'Constant_5_output_0:(7, [1])', 'Constant_8_output_0:(7, [1])'] out=["Slice_output_0:(1, ['unk__19', 'unk__20'])"]
+
+=== feed_forward1.out_proj  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== out_proj_2  (21 nodes, 7 math) ===
+  Sub                  in=['Transpose_11_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Transpose_11_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== feed_forward2.out_proj  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== out_proj_4  (21 nodes, 7 math) ===
+  Sub                  in=['Transpose_15_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Transpose_15_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== feed_forward3.out_proj  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== norm  (9 nodes, 5 math) ===
+  Exp                  in=['encoder.encoders.0.layers.0.norm.log_scale:init'] out=['Exp_output_0:(1, [])']
+  Sub                  in=['Add_24_output_0:(1, [])', 'encoder.encoders.0.layers.0.norm.bias:init'] out=['Sub_output_0:(1, [])']
+  Pow                  in=['Sub_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Pow_output_0:(1, [])']
+  ReduceMean           in=['Pow_output_0:(1, [])'] out=['ReduceMean_output_0:(1, [])']
+  Mul                  in=['Pow_1_output_0:(1, [])', 'Exp_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+
+=== downsample  (26 nodes, 7 math) ===
+  Add                  in=['Gather_output_0:(7, [])', 'Constant_3_output_0:(7, [])'] out=['Add_output_0:(7, [])']
+  Sub                  in=['Add_output_0:(7, [])', 'Constant_4_output_0:(7, [])'] out=['Sub_output_0:(7, [])']
+  Div                  in=['Sub_output_0:(7, [])', 'Constant_5_output_0:(7, [])'] out=['Div_output_0:(7, [])']
+  Concat               in=['Unsqueeze_output_0:(7, [1])', 'Constant_6_output_0:(7, [1])', 'Unsqueeze_1_output_0:(7, [1])', 'Unsqueeze_2_output_0:(7, [1])'] out=['Concat_output_0:(7, [4])']
+  Reshape              in=['Slice_24_output_0:(1, [])', 'Concat_output_0:(7, [4])'] out=['Reshape_output_0:(1, [])']
+  Mul                  in=['Reshape_output_0:(1, [])', 'onnx::Mul_5163:init'] out=['Mul_output_0:(1, [])']
+  ReduceSum            in=['Mul_output_0:(1, [])', 'onnx::ReduceSum_546:(7, [1])'] out=['ReduceSum_output_0:(1, [])']
+
+=== encoder_pos_1  (21 nodes, 3 math) ===
+  Add                  in=['Gather_output_0:(7, [])', 'Constant_1_output_0:(7, [])'] out=['Add_output_0:(7, [])']
+  Sub                  in=['Constant_2_output_0:(7, [])', 'Add_output_0:(7, [])'] out=['Sub_output_0:(7, [])']
+  Slice                in=['onnx::Slice_565:(1, [1999, 48])', 'Unsqueeze_output_0:(7, [1])', 'Unsqueeze_1_output_0:(7, [1])', 'Constant_5_output_0:(7, [1])', 'Constant_8_output_0:(7, [1])'] out=["Slice_output_0:(1, ['unk__66', 'unk__67'])"]
+
+=== feed_forward1.out_proj_1  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== out_proj_7  (21 nodes, 7 math) ===
+  Sub                  in=['Transpose_25_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Transpose_25_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== feed_forward2.out_proj_1  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== out_proj_9  (21 nodes, 7 math) ===
+  Sub                  in=['Transpose_29_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Transpose_29_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== feed_forward3.out_proj_1  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== norm_1  (9 nodes, 5 math) ===
+  Exp                  in=['encoder.encoders.1.encoder.layers.0.norm.log_scale:init'] out=['Exp_output_0:(1, [])']
+  Sub                  in=['Add_46_output_0:(1, [])', 'encoder.encoders.1.encoder.layers.0.norm.bias:init'] out=['Sub_output_0:(1, [])']
+  Pow                  in=['Sub_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Pow_output_0:(1, [])']
+  ReduceMean           in=['Pow_output_0:(1, [])'] out=['ReduceMean_output_0:(1, [])']
+  Mul                  in=['Pow_1_output_0:(1, [])', 'Exp_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+
+=== upsample  (35 nodes, 6 math) ===
+  Concat               in=['Unsqueeze_1_output_0:(7, [1])', 'Constant_5_output_0:(7, [1])', 'Unsqueeze_2_output_0:(7, [1])', 'Unsqueeze_3_output_0:(7, [1])'] out=['Concat_output_0:(7, [4])']
+  Reshape              in=['Concat_output_0:(7, [4])', 'Constant_8_output_0:(7, [1])'] out=['Reshape_output_0:(7, [4])']
+  Mul                  in=["ConstantOfShape_output_0:(7, ['unk__113'])", 'Constant_9_output_0:(7, [])'] out=["Mul_output_0:(7, ['unk__113'])"]
+  Equal                in=['Reshape_output_0:(7, [4])', "Mul_output_0:(7, ['unk__113'])"] out=['Equal_output_0:(9, [4])']
+  Where                in=['Equal_output_0:(9, [4])', "ConstantOfShape_output_0:(7, ['unk__113'])", 'Reshape_output_0:(7, [4])'] out=['Where_output_0:(7, [4])']
+  Expand               in=['Unsqueeze_output_0:(1, [])', 'Where_output_0:(7, [4])'] out=['Expand_output_0:(1, [])']
+
+=== downsample_1  (26 nodes, 7 math) ===
+  Add                  in=['Gather_output_0:(7, [])', 'Constant_3_output_0:(7, [])'] out=['Add_output_0:(7, [])']
+  Sub                  in=['Add_output_0:(7, [])', 'Constant_4_output_0:(7, [])'] out=['Sub_output_0:(7, [])']
+  Div                  in=['Sub_output_0:(7, [])', 'Constant_5_output_0:(7, [])'] out=['Div_output_0:(7, [])']
+  Concat               in=['Unsqueeze_output_0:(7, [1])', 'Constant_6_output_0:(7, [1])', 'Unsqueeze_1_output_0:(7, [1])', 'Unsqueeze_2_output_0:(7, [1])'] out=['Concat_output_0:(7, [4])']
+  Reshape              in=['Slice_51_output_0:(1, [])', 'Concat_output_0:(7, [4])'] out=['Reshape_output_0:(1, [])']
+  Mul                  in=['Reshape_output_0:(1, [])', 'onnx::Mul_5284:init'] out=['Mul_output_0:(1, [])']
+  ReduceSum            in=['Mul_output_0:(1, [])', 'onnx::ReduceSum_546:(7, [1])'] out=['ReduceSum_output_0:(1, [])']
+
+=== encoder_pos_2  (21 nodes, 3 math) ===
+  Add                  in=['Gather_output_0:(7, [])', 'Constant_1_output_0:(7, [])'] out=['Add_output_0:(7, [])']
+  Sub                  in=['Constant_2_output_0:(7, [])', 'Add_output_0:(7, [])'] out=['Sub_output_0:(7, [])']
+  Slice                in=['onnx::Slice_565:(1, [1999, 48])', 'Unsqueeze_output_0:(7, [1])', 'Unsqueeze_1_output_0:(7, [1])', 'Constant_5_output_0:(7, [1])', 'Constant_8_output_0:(7, [1])'] out=["Slice_output_0:(1, ['unk__119', 'unk__120'])"]
+
+=== feed_forward1.out_proj_2  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== out_proj_12  (21 nodes, 7 math) ===
+  Sub                  in=['Transpose_39_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Transpose_39_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== feed_forward2.out_proj_2  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== out_proj_14  (21 nodes, 7 math) ===
+  Sub                  in=['Transpose_43_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Transpose_43_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== feed_forward3.out_proj_2  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== norm_2  (9 nodes, 5 math) ===
+  Exp                  in=['encoder.encoders.2.encoder.layers.0.norm.log_scale:init'] out=['Exp_output_0:(1, [])']
+  Sub                  in=['Add_68_output_0:(1, [])', 'encoder.encoders.2.encoder.layers.0.norm.bias:init'] out=['Sub_output_0:(1, [])']
+  Pow                  in=['Sub_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Pow_output_0:(1, [])']
+  ReduceMean           in=['Pow_output_0:(1, [])'] out=['ReduceMean_output_0:(1, [])']
+  Mul                  in=['Pow_1_output_0:(1, [])', 'Exp_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+
+=== upsample_1  (35 nodes, 6 math) ===
+  Concat               in=['Unsqueeze_1_output_0:(7, [1])', 'Constant_5_output_0:(7, [1])', 'Unsqueeze_2_output_0:(7, [1])', 'Unsqueeze_3_output_0:(7, [1])'] out=['Concat_output_0:(7, [4])']
+  Reshape              in=['Concat_output_0:(7, [4])', 'Constant_8_output_0:(7, [1])'] out=['Reshape_output_0:(7, [4])']
+  Mul                  in=["ConstantOfShape_output_0:(7, ['unk__166'])", 'Constant_9_output_0:(7, [])'] out=["Mul_output_0:(7, ['unk__166'])"]
+  Equal                in=['Reshape_output_0:(7, [4])', "Mul_output_0:(7, ['unk__166'])"] out=['Equal_output_0:(9, [4])']
+  Where                in=['Equal_output_0:(9, [4])', "ConstantOfShape_output_0:(7, ['unk__166'])", 'Reshape_output_0:(7, [4])'] out=['Where_output_0:(7, [4])']
+  Expand               in=['Unsqueeze_output_0:(1, [])', 'Where_output_0:(7, [4])'] out=['Expand_output_0:(1, [])']
+
+=== downsample_2  (26 nodes, 7 math) ===
+  Add                  in=['Gather_output_0:(7, [])', 'Constant_3_output_0:(7, [])'] out=['Add_output_0:(7, [])']
+  Sub                  in=['Add_output_0:(7, [])', 'Constant_4_output_0:(7, [])'] out=['Sub_output_0:(7, [])']
+  Div                  in=['Sub_output_0:(7, [])', 'Constant_5_output_0:(7, [])'] out=['Div_output_0:(7, [])']
+  Concat               in=['Unsqueeze_output_0:(7, [1])', 'Constant_6_output_0:(7, [1])', 'Unsqueeze_1_output_0:(7, [1])', 'Unsqueeze_2_output_0:(7, [1])'] out=['Concat_output_0:(7, [4])']
+  Reshape              in=['Slice_78_output_0:(1, [])', 'Concat_output_0:(7, [4])'] out=['Reshape_output_0:(1, [])']
+  Mul                  in=['Reshape_output_0:(1, [])', 'onnx::Mul_5405:init'] out=['Mul_output_0:(1, [])']
+  ReduceSum            in=['Mul_output_0:(1, [])', 'onnx::ReduceSum_546:(7, [1])'] out=['ReduceSum_output_0:(1, [])']
+
+=== encoder_pos_3  (21 nodes, 3 math) ===
+  Add                  in=['Gather_output_0:(7, [])', 'Constant_1_output_0:(7, [])'] out=['Add_output_0:(7, [])']
+  Sub                  in=['Constant_2_output_0:(7, [])', 'Add_output_0:(7, [])'] out=['Sub_output_0:(7, [])']
+  Slice                in=['onnx::Slice_565:(1, [1999, 48])', 'Unsqueeze_output_0:(7, [1])', 'Unsqueeze_1_output_0:(7, [1])', 'Constant_5_output_0:(7, [1])', 'Constant_8_output_0:(7, [1])'] out=["Slice_output_0:(1, ['unk__172', 'unk__173'])"]
+
+=== feed_forward1.out_proj_3  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== out_proj_17  (21 nodes, 7 math) ===
+  Sub                  in=['Transpose_53_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Transpose_53_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== feed_forward2.out_proj_3  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== out_proj_19  (21 nodes, 7 math) ===
+  Sub                  in=['Transpose_57_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Transpose_57_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== feed_forward3.out_proj_3  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== norm_3  (9 nodes, 5 math) ===
+  Exp                  in=['encoder.encoders.3.encoder.layers.0.norm.log_scale:init'] out=['Exp_output_0:(1, [])']
+  Sub                  in=['Add_90_output_0:(1, [])', 'encoder.encoders.3.encoder.layers.0.norm.bias:init'] out=['Sub_output_0:(1, [])']
+  Pow                  in=['Sub_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Pow_output_0:(1, [])']
+  ReduceMean           in=['Pow_output_0:(1, [])'] out=['ReduceMean_output_0:(1, [])']
+  Mul                  in=['Pow_1_output_0:(1, [])', 'Exp_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+
+=== upsample_2  (35 nodes, 6 math) ===
+  Concat               in=['Unsqueeze_1_output_0:(7, [1])', 'Constant_5_output_0:(7, [1])', 'Unsqueeze_2_output_0:(7, [1])', 'Unsqueeze_3_output_0:(7, [1])'] out=['Concat_output_0:(7, [4])']
+  Reshape              in=['Concat_output_0:(7, [4])', 'Constant_8_output_0:(7, [1])'] out=['Reshape_output_0:(7, [4])']
+  Mul                  in=["ConstantOfShape_output_0:(7, ['unk__219'])", 'Constant_9_output_0:(7, [])'] out=["Mul_output_0:(7, ['unk__219'])"]
+  Equal                in=['Reshape_output_0:(7, [4])', "Mul_output_0:(7, ['unk__219'])"] out=['Equal_output_0:(9, [4])']
+  Where                in=['Equal_output_0:(9, [4])', "ConstantOfShape_output_0:(7, ['unk__219'])", 'Reshape_output_0:(7, [4])'] out=['Where_output_0:(7, [4])']
+  Expand               in=['Unsqueeze_output_0:(1, [])', 'Where_output_0:(7, [4])'] out=['Expand_output_0:(1, [])']
+
+=== downsample_3  (26 nodes, 7 math) ===
+  Add                  in=['Gather_output_0:(7, [])', 'Constant_3_output_0:(7, [])'] out=['Add_output_0:(7, [])']
+  Sub                  in=['Add_output_0:(7, [])', 'Constant_4_output_0:(7, [])'] out=['Sub_output_0:(7, [])']
+  Div                  in=['Sub_output_0:(7, [])', 'Constant_5_output_0:(7, [])'] out=['Div_output_0:(7, [])']
+  Concat               in=['Unsqueeze_output_0:(7, [1])', 'Constant_6_output_0:(7, [1])', 'Unsqueeze_1_output_0:(7, [1])', 'Unsqueeze_2_output_0:(7, [1])'] out=['Concat_output_0:(7, [4])']
+  Reshape              in=['Slice_105_output_0:(1, [])', 'Concat_output_0:(7, [4])'] out=['Reshape_output_0:(1, [])']
+  Mul                  in=['Reshape_output_0:(1, [])', 'onnx::Mul_5522:init'] out=['Mul_output_0:(1, [])']
+  ReduceSum            in=['Mul_output_0:(1, [])', 'onnx::ReduceSum_546:(7, [1])'] out=['ReduceSum_output_0:(1, [])']
+
+=== encoder_pos_4  (21 nodes, 3 math) ===
+  Add                  in=['Gather_output_0:(7, [])', 'Constant_1_output_0:(7, [])'] out=['Add_output_0:(7, [])']
+  Sub                  in=['Constant_2_output_0:(7, [])', 'Add_output_0:(7, [])'] out=['Sub_output_0:(7, [])']
+  Slice                in=['onnx::Slice_565:(1, [1999, 48])', 'Unsqueeze_output_0:(7, [1])', 'Unsqueeze_1_output_0:(7, [1])', 'Constant_5_output_0:(7, [1])', 'Constant_8_output_0:(7, [1])'] out=["Slice_output_0:(1, ['unk__224', 'unk__225'])"]
+
+=== feed_forward1.out_proj_4  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== out_proj_22  (21 nodes, 7 math) ===
+  Sub                  in=['Transpose_67_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Transpose_67_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== feed_forward2.out_proj_4  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== out_proj_24  (21 nodes, 7 math) ===
+  Sub                  in=['Transpose_71_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Transpose_71_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== feed_forward3.out_proj_4  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== norm_4  (9 nodes, 5 math) ===
+  Exp                  in=['encoder.encoders.4.encoder.layers.0.norm.log_scale:init'] out=['Exp_output_0:(1, [])']
+  Sub                  in=['Add_112_output_0:(1, [])', 'encoder.encoders.4.encoder.layers.0.norm.bias:init'] out=['Sub_output_0:(1, [])']
+  Pow                  in=['Sub_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Pow_output_0:(1, [])']
+  ReduceMean           in=['Pow_output_0:(1, [])'] out=['ReduceMean_output_0:(1, [])']
+  Mul                  in=['Pow_1_output_0:(1, [])', 'Exp_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+
+=== upsample_3  (35 nodes, 6 math) ===
+  Concat               in=['Unsqueeze_1_output_0:(7, [1])', 'Constant_5_output_0:(7, [1])', 'Unsqueeze_2_output_0:(7, [1])', 'Unsqueeze_3_output_0:(7, [1])'] out=['Concat_output_0:(7, [4])']
+  Reshape              in=['Concat_output_0:(7, [4])', 'Constant_8_output_0:(7, [1])'] out=['Reshape_output_0:(7, [4])']
+  Mul                  in=["ConstantOfShape_output_0:(7, ['unk__270'])", 'Constant_9_output_0:(7, [])'] out=["Mul_output_0:(7, ['unk__270'])"]
+  Equal                in=['Reshape_output_0:(7, [4])', "Mul_output_0:(7, ['unk__270'])"] out=['Equal_output_0:(9, [4])']
+  Where                in=['Equal_output_0:(9, [4])', "ConstantOfShape_output_0:(7, ['unk__270'])", 'Reshape_output_0:(7, [4])'] out=['Where_output_0:(7, [4])']
+  Expand               in=['Unsqueeze_output_0:(1, [])', 'Where_output_0:(7, [4])'] out=['Expand_output_0:(1, [])']
+
+=== downsample_4  (26 nodes, 7 math) ===
+  Add                  in=['Gather_output_0:(7, [])', 'Constant_3_output_0:(7, [])'] out=['Add_output_0:(7, [])']
+  Sub                  in=['Add_output_0:(7, [])', 'Constant_4_output_0:(7, [])'] out=['Sub_output_0:(7, [])']
+  Div                  in=['Sub_output_0:(7, [])', 'Constant_5_output_0:(7, [])'] out=['Div_output_0:(7, [])']
+  Concat               in=['Unsqueeze_output_0:(7, [1])', 'Constant_6_output_0:(7, [1])', 'Unsqueeze_1_output_0:(7, [1])', 'Unsqueeze_2_output_0:(7, [1])'] out=['Concat_output_0:(7, [4])']
+  Reshape              in=['Slice_130_output_0:(1, [])', 'Concat_output_0:(7, [4])'] out=['Reshape_output_0:(1, [])']
+  Mul                  in=['Reshape_output_0:(1, [])', 'onnx::Mul_5635:init'] out=['Mul_output_0:(1, [])']
+  ReduceSum            in=['Mul_output_0:(1, [])', 'onnx::ReduceSum_546:(7, [1])'] out=['ReduceSum_output_0:(1, [])']
+
+=== encoder_pos_5  (21 nodes, 3 math) ===
+  Add                  in=['Gather_output_0:(7, [])', 'Constant_1_output_0:(7, [])'] out=['Add_output_0:(7, [])']
+  Sub                  in=['Constant_2_output_0:(7, [])', 'Add_output_0:(7, [])'] out=['Sub_output_0:(7, [])']
+  Slice                in=['onnx::Slice_565:(1, [1999, 48])', 'Unsqueeze_output_0:(7, [1])', 'Unsqueeze_1_output_0:(7, [1])', 'Constant_5_output_0:(7, [1])', 'Constant_8_output_0:(7, [1])'] out=["Slice_output_0:(1, ['unk__275', 'unk__276'])"]
+
+=== feed_forward1.out_proj_5  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== out_proj_27  (21 nodes, 7 math) ===
+  Sub                  in=['Transpose_81_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Transpose_81_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== feed_forward2.out_proj_5  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== out_proj_29  (21 nodes, 7 math) ===
+  Sub                  in=['Transpose_85_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Transpose_85_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== feed_forward3.out_proj_5  (21 nodes, 7 math) ===
+  Sub                  in=['Add_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Add_output_0:(1, [])', 'Constant_3_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+  Exp                  in=['Sub_output_0:(1, [])'] out=['Exp_output_0:(1, [])']
+  Add                  in=['Exp_output_0:(1, [])', 'Constant_1_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+  Log                  in=['Add_output_0:(1, [])'] out=['Log_output_0:(1, [])']
+  Equal                in=['Cast_output_0:(1, [])', 'Constant_2_output_0:(1, [])'] out=['Equal_output_0:(9, [])']
+  Where                in=['Equal_output_0:(9, [])', 'Sub_output_0:(1, [])', 'Cast_output_0:(1, [])'] out=['Where_output_0:(1, [])']
+
+=== norm_5  (9 nodes, 5 math) ===
+  Exp                  in=['encoder.encoders.5.encoder.layers.0.norm.log_scale:init'] out=['Exp_output_0:(1, [])']
+  Sub                  in=['Add_134_output_0:(1, [])', 'encoder.encoders.5.encoder.layers.0.norm.bias:init'] out=['Sub_output_0:(1, [])']
+  Pow                  in=['Sub_output_0:(1, [])', 'Constant_output_0:(1, [])'] out=['Pow_output_0:(1, [])']
+  ReduceMean           in=['Pow_output_0:(1, [])'] out=['ReduceMean_output_0:(1, [])']
+  Mul                  in=['Pow_1_output_0:(1, [])', 'Exp_output_0:(1, [])'] out=['Mul_output_0:(1, [])']
+
+=== upsample_4  (35 nodes, 6 math) ===
+  Concat               in=['Unsqueeze_1_output_0:(7, [1])', 'Constant_5_output_0:(7, [1])', 'Unsqueeze_2_output_0:(7, [1])', 'Unsqueeze_3_output_0:(7, [1])'] out=['Concat_output_0:(7, [4])']
+  Reshape              in=['Concat_output_0:(7, [4])', 'Constant_8_output_0:(7, [1])'] out=['Reshape_output_0:(7, [4])']
+  Mul                  in=["ConstantOfShape_output_0:(7, ['unk__321'])", 'Constant_9_output_0:(7, [])'] out=["Mul_output_0:(7, ['unk__321'])"]
+  Equal                in=['Reshape_output_0:(7, [4])', "Mul_output_0:(7, ['unk__321'])"] out=['Equal_output_0:(9, [4])']
+  Where                in=['Equal_output_0:(9, [4])', "ConstantOfShape_output_0:(7, ['unk__321'])", 'Reshape_output_0:(7, [4])'] out=['Where_output_0:(7, [4])']
+  Expand               in=['Unsqueeze_output_0:(1, [])', 'Where_output_0:(7, [4])'] out=['Expand_output_0:(1, [])']
+
+=== downsample_output  (25 nodes, 7 math) ===
+  Add                  in=['Gather_output_0:(7, [])', 'Constant_3_output_0:(7, [])'] out=['Add_output_0:(7, [])']
+  Sub                  in=['Add_output_0:(7, [])', 'Constant_4_output_0:(7, [])'] out=['Sub_output_0:(7, [])']
+  Div                  in=['Sub_output_0:(7, [])', 'Constant_5_output_0:(7, [])'] out=['Div_output_0:(7, [])']
+  Concat               in=['Unsqueeze_output_0:(7, [1])', 'Constant_6_output_0:(7, [1])', 'Unsqueeze_1_output_0:(7, [1])', 'Unsqueeze_2_output_0:(7, [1])'] out=['Concat_output_0:(7, [4])']
+  Reshape              in=['Concat_137_output_0:(1, [])', 'Concat_output_0:(7, [4])'] out=['Reshape_output_0:(1, [])']
+  Mul                  in=['Reshape_output_0:(1, [])', 'onnx::Mul_5744:init'] out=['Mul_output_0:(1, [])']
+  ReduceSum            in=['Mul_output_0:(1, [])', 'onnx::ReduceSum_546:(7, [1])'] out=['ReduceSum_output_0:(1, [])']
+
+=== conv.conv.0  (1 nodes, 1 math) ===
+  Conv                 in=["Unsqueeze_output_0:(1, ['N', 1, 45, 80])", 'encoder_embed.conv.0.weight:init', 'encoder_embed.conv.0.bias:init'] out=["Conv_output_0:(1, ['N', 8, 43, 80])"]
+
+=== conv.conv.4  (1 nodes, 1 math) ===
+  Conv                 in=["Sub_3_output_0:(1, ['N', 8, 43, 80])", 'encoder_embed.conv.4.weight:init', 'encoder_embed.conv.4.bias:init'] out=["Conv_output_0:(1, ['N', 32, 21, 39])"]
+
+=== conv.conv.7  (1 nodes, 1 math) ===
+  Conv                 in=["Sub_3_output_0:(1, ['N', 32, 21, 39])", 'encoder_embed.conv.7.weight:init', 'encoder_embed.conv.7.bias:init'] out=["Conv_output_0:(1, ['N', 128, 19, 19])"]
+
+=== pointwise_conv1  (1 nodes, 1 math) ===
+  Conv                 in=["Conv_output_0:(1, ['N', 128, 16, 19])", 'encoder_embed.convnext.pointwise_conv1.weight:init', 'encoder_embed.convnext.pointwise_conv1.bias:init'] out=["Conv_output_0:(1, ['N', 384, 16, 19])"]
+
+=== pointwise_conv2  (1 nodes, 1 math) ===
+  Conv                 in=["Sub_3_output_0:(1, ['N', 384, 16, 19])", 'encoder_embed.convnext.pointwise_conv2.weight:init', 'encoder_embed.convnext.pointwise_conv2.bias:init'] out=["Conv_output_0:(1, ['N', 128, 16, 19])"]
+
+=== out  (5 nodes, 1 math) ===
+  Add                  in=['encoder_embed.out.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.0.layers.0.self_attn_weights.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== feed_forward1.in_proj  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.0.layers.0.feed_forward1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_1  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.0.layers.0.nonlin_attention.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== tanh  (1 nodes, 1 math) ===
+  Tanh                 in=['Slice_9_output_0:(1, [])'] out=['Tanh_output_0:(1, [])']
+
+=== out_proj  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.0.layers.0.nonlin_attention.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_2  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.0.layers.0.self_attn1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_proj_1  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.0.layers.0.self_attn1.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_3  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.0.layers.0.conv_module1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== sigmoid  (1 nodes, 1 math) ===
+  Sigmoid              in=['Slice_16_output_0:(1, [])'] out=['Sigmoid_output_0:(1, [])']
+
+=== causal_conv  (1 nodes, 1 math) ===
+  Conv                 in=['Concat_21_output_0:(1, [])', 'encoder.encoders.0.layers.0.conv_module1.depthwise_conv.causal_conv.weight:init', 'encoder.encoders.0.layers.0.conv_module1.depthwise_conv.causal_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== chunkwise_conv  (1 nodes, 1 math) ===
+  Conv                 in=['Slice_18_output_0:(1, [])', 'encoder.encoders.0.layers.0.conv_module1.depthwise_conv.chunkwise_conv.weight:init', 'encoder.encoders.0.layers.0.conv_module1.depthwise_conv.chunkwise_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== feed_forward2.in_proj  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.0.layers.0.feed_forward2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== bypass_mid  (4 nodes, 3 math) ===
+  Sub                  in=['Add_16_output_0:(1, [])', 'Slice_3_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.0.layers.0.bypass_mid.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['Slice_3_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_4  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.0.layers.0.self_attn2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_proj_3  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.0.layers.0.self_attn2.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_5  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.0.layers.0.conv_module2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== sigmoid_1  (1 nodes, 1 math) ===
+  Sigmoid              in=['Slice_21_output_0:(1, [])'] out=['Sigmoid_output_0:(1, [])']
+
+=== causal_conv_1  (1 nodes, 1 math) ===
+  Conv                 in=['Concat_28_output_0:(1, [])', 'encoder.encoders.0.layers.0.conv_module2.depthwise_conv.causal_conv.weight:init', 'encoder.encoders.0.layers.0.conv_module2.depthwise_conv.causal_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== chunkwise_conv_1  (1 nodes, 1 math) ===
+  Conv                 in=['Slice_23_output_0:(1, [])', 'encoder.encoders.0.layers.0.conv_module2.depthwise_conv.chunkwise_conv.weight:init', 'encoder.encoders.0.layers.0.conv_module2.depthwise_conv.chunkwise_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== feed_forward3.in_proj  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.0.layers.0.feed_forward3.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== bypass  (3 nodes, 3 math) ===
+  Sub                  in=['Mul_1_output_0:(1, [])', 'Slice_3_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.0.layers.0.bypass.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['Slice_3_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_6  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.1.encoder.layers.0.self_attn_weights.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== feed_forward1.in_proj_1  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.1.encoder.layers.0.feed_forward1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_7  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.1.encoder.layers.0.nonlin_attention.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== tanh_1  (1 nodes, 1 math) ===
+  Tanh                 in=['Slice_31_output_0:(1, [])'] out=['Tanh_output_0:(1, [])']
+
+=== out_proj_5  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.1.encoder.layers.0.nonlin_attention.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_8  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.1.encoder.layers.0.self_attn1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_proj_6  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.1.encoder.layers.0.self_attn1.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_9  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.1.encoder.layers.0.conv_module1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== sigmoid_2  (1 nodes, 1 math) ===
+  Sigmoid              in=['Slice_38_output_0:(1, [])'] out=['Sigmoid_output_0:(1, [])']
+
+=== causal_conv_2  (1 nodes, 1 math) ===
+  Conv                 in=['Concat_48_output_0:(1, [])', 'encoder.encoders.1.encoder.layers.0.conv_module1.depthwise_conv.causal_conv.weight:init', 'encoder.encoders.1.encoder.layers.0.conv_module1.depthwise_conv.causal_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== chunkwise_conv_2  (1 nodes, 1 math) ===
+  Conv                 in=['Slice_40_output_0:(1, [])', 'encoder.encoders.1.encoder.layers.0.conv_module1.depthwise_conv.chunkwise_conv.weight:init', 'encoder.encoders.1.encoder.layers.0.conv_module1.depthwise_conv.chunkwise_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== feed_forward2.in_proj_1  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.1.encoder.layers.0.feed_forward2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== bypass_mid_1  (4 nodes, 3 math) ===
+  Sub                  in=['Add_38_output_0:(1, [])', 'ReduceSum_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.1.encoder.layers.0.bypass_mid.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['ReduceSum_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_10  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.1.encoder.layers.0.self_attn2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_proj_8  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.1.encoder.layers.0.self_attn2.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_11  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.1.encoder.layers.0.conv_module2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== sigmoid_3  (1 nodes, 1 math) ===
+  Sigmoid              in=['Slice_45_output_0:(1, [])'] out=['Sigmoid_output_0:(1, [])']
+
+=== causal_conv_3  (1 nodes, 1 math) ===
+  Conv                 in=['Concat_52_output_0:(1, [])', 'encoder.encoders.1.encoder.layers.0.conv_module2.depthwise_conv.causal_conv.weight:init', 'encoder.encoders.1.encoder.layers.0.conv_module2.depthwise_conv.causal_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== chunkwise_conv_3  (1 nodes, 1 math) ===
+  Conv                 in=['Slice_47_output_0:(1, [])', 'encoder.encoders.1.encoder.layers.0.conv_module2.depthwise_conv.chunkwise_conv.weight:init', 'encoder.encoders.1.encoder.layers.0.conv_module2.depthwise_conv.chunkwise_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== feed_forward3.in_proj_1  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.1.encoder.layers.0.feed_forward3.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== bypass_1  (3 nodes, 3 math) ===
+  Sub                  in=['Mul_1_output_0:(1, [])', 'ReduceSum_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.1.encoder.layers.0.bypass.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['ReduceSum_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_combiner  (3 nodes, 3 math) ===
+  Sub                  in=['Slice_50_output_0:(1, [])', 'Slice_24_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.1.out_combiner.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['Slice_24_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_12  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.2.encoder.layers.0.self_attn_weights.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== feed_forward1.in_proj_2  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.2.encoder.layers.0.feed_forward1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_13  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.2.encoder.layers.0.nonlin_attention.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== tanh_2  (1 nodes, 1 math) ===
+  Tanh                 in=['Slice_58_output_0:(1, [])'] out=['Tanh_output_0:(1, [])']
+
+=== out_proj_10  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.2.encoder.layers.0.nonlin_attention.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_14  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.2.encoder.layers.0.self_attn1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_proj_11  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.2.encoder.layers.0.self_attn1.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_15  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.2.encoder.layers.0.conv_module1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== sigmoid_4  (1 nodes, 1 math) ===
+  Sigmoid              in=['Slice_65_output_0:(1, [])'] out=['Sigmoid_output_0:(1, [])']
+
+=== causal_conv_4  (1 nodes, 1 math) ===
+  Conv                 in=['Concat_69_output_0:(1, [])', 'encoder.encoders.2.encoder.layers.0.conv_module1.depthwise_conv.causal_conv.weight:init', 'encoder.encoders.2.encoder.layers.0.conv_module1.depthwise_conv.causal_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== chunkwise_conv_4  (1 nodes, 1 math) ===
+  Conv                 in=['Slice_67_output_0:(1, [])', 'encoder.encoders.2.encoder.layers.0.conv_module1.depthwise_conv.chunkwise_conv.weight:init', 'encoder.encoders.2.encoder.layers.0.conv_module1.depthwise_conv.chunkwise_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== feed_forward2.in_proj_2  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.2.encoder.layers.0.feed_forward2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== bypass_mid_2  (4 nodes, 3 math) ===
+  Sub                  in=['Add_60_output_0:(1, [])', 'ReduceSum_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.2.encoder.layers.0.bypass_mid.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['ReduceSum_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_16  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.2.encoder.layers.0.self_attn2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_proj_13  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.2.encoder.layers.0.self_attn2.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_17  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.2.encoder.layers.0.conv_module2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== sigmoid_5  (1 nodes, 1 math) ===
+  Sigmoid              in=['Slice_72_output_0:(1, [])'] out=['Sigmoid_output_0:(1, [])']
+
+=== causal_conv_5  (1 nodes, 1 math) ===
+  Conv                 in=['Concat_73_output_0:(1, [])', 'encoder.encoders.2.encoder.layers.0.conv_module2.depthwise_conv.causal_conv.weight:init', 'encoder.encoders.2.encoder.layers.0.conv_module2.depthwise_conv.causal_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== chunkwise_conv_5  (1 nodes, 1 math) ===
+  Conv                 in=['Slice_74_output_0:(1, [])', 'encoder.encoders.2.encoder.layers.0.conv_module2.depthwise_conv.chunkwise_conv.weight:init', 'encoder.encoders.2.encoder.layers.0.conv_module2.depthwise_conv.chunkwise_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== feed_forward3.in_proj_2  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.2.encoder.layers.0.feed_forward3.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== bypass_2  (3 nodes, 3 math) ===
+  Sub                  in=['Mul_1_output_0:(1, [])', 'ReduceSum_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.2.encoder.layers.0.bypass.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['ReduceSum_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_combiner_1  (3 nodes, 3 math) ===
+  Sub                  in=['Slice_77_output_0:(1, [])', 'Slice_51_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.2.out_combiner.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['Slice_51_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_18  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.3.encoder.layers.0.self_attn_weights.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== feed_forward1.in_proj_3  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.3.encoder.layers.0.feed_forward1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_19  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.3.encoder.layers.0.nonlin_attention.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== tanh_3  (1 nodes, 1 math) ===
+  Tanh                 in=['Slice_85_output_0:(1, [])'] out=['Tanh_output_0:(1, [])']
+
+=== out_proj_15  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.3.encoder.layers.0.nonlin_attention.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_20  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.3.encoder.layers.0.self_attn1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_proj_16  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.3.encoder.layers.0.self_attn1.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_21  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.3.encoder.layers.0.conv_module1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== sigmoid_6  (1 nodes, 1 math) ===
+  Sigmoid              in=['Slice_92_output_0:(1, [])'] out=['Sigmoid_output_0:(1, [])']
+
+=== causal_conv_6  (1 nodes, 1 math) ===
+  Conv                 in=['Concat_90_output_0:(1, [])', 'encoder.encoders.3.encoder.layers.0.conv_module1.depthwise_conv.causal_conv.weight:init', 'encoder.encoders.3.encoder.layers.0.conv_module1.depthwise_conv.causal_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== chunkwise_conv_6  (1 nodes, 1 math) ===
+  Conv                 in=['Slice_94_output_0:(1, [])', 'encoder.encoders.3.encoder.layers.0.conv_module1.depthwise_conv.chunkwise_conv.weight:init', 'encoder.encoders.3.encoder.layers.0.conv_module1.depthwise_conv.chunkwise_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== feed_forward2.in_proj_3  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.3.encoder.layers.0.feed_forward2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== bypass_mid_3  (4 nodes, 3 math) ===
+  Sub                  in=['Add_82_output_0:(1, [])', 'ReduceSum_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.3.encoder.layers.0.bypass_mid.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['ReduceSum_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_22  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.3.encoder.layers.0.self_attn2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_proj_18  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.3.encoder.layers.0.self_attn2.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_23  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.3.encoder.layers.0.conv_module2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== sigmoid_7  (1 nodes, 1 math) ===
+  Sigmoid              in=['Slice_99_output_0:(1, [])'] out=['Sigmoid_output_0:(1, [])']
+
+=== causal_conv_7  (1 nodes, 1 math) ===
+  Conv                 in=['Concat_94_output_0:(1, [])', 'encoder.encoders.3.encoder.layers.0.conv_module2.depthwise_conv.causal_conv.weight:init', 'encoder.encoders.3.encoder.layers.0.conv_module2.depthwise_conv.causal_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== chunkwise_conv_7  (1 nodes, 1 math) ===
+  Conv                 in=['Slice_101_output_0:(1, [])', 'encoder.encoders.3.encoder.layers.0.conv_module2.depthwise_conv.chunkwise_conv.weight:init', 'encoder.encoders.3.encoder.layers.0.conv_module2.depthwise_conv.chunkwise_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== feed_forward3.in_proj_3  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.3.encoder.layers.0.feed_forward3.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== bypass_3  (3 nodes, 3 math) ===
+  Sub                  in=['Mul_1_output_0:(1, [])', 'ReduceSum_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.3.encoder.layers.0.bypass.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['ReduceSum_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_combiner_2  (3 nodes, 3 math) ===
+  Sub                  in=['Slice_104_output_0:(1, [])', 'Slice_78_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.3.out_combiner.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['Slice_78_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_24  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.4.encoder.layers.0.self_attn_weights.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== feed_forward1.in_proj_4  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.4.encoder.layers.0.feed_forward1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_25  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.4.encoder.layers.0.nonlin_attention.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== tanh_4  (1 nodes, 1 math) ===
+  Tanh                 in=['Slice_111_output_0:(1, [])'] out=['Tanh_output_0:(1, [])']
+
+=== out_proj_20  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.4.encoder.layers.0.nonlin_attention.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_26  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.4.encoder.layers.0.self_attn1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_proj_21  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.4.encoder.layers.0.self_attn1.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_27  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.4.encoder.layers.0.conv_module1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== sigmoid_8  (1 nodes, 1 math) ===
+  Sigmoid              in=['Slice_117_output_0:(1, [])'] out=['Sigmoid_output_0:(1, [])']
+
+=== causal_conv_8  (1 nodes, 1 math) ===
+  Conv                 in=['Concat_111_output_0:(1, [])', 'encoder.encoders.4.encoder.layers.0.conv_module1.depthwise_conv.causal_conv.weight:init', 'encoder.encoders.4.encoder.layers.0.conv_module1.depthwise_conv.causal_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== chunkwise_conv_8  (1 nodes, 1 math) ===
+  Conv                 in=['Slice_119_output_0:(1, [])', 'encoder.encoders.4.encoder.layers.0.conv_module1.depthwise_conv.chunkwise_conv.weight:init', 'encoder.encoders.4.encoder.layers.0.conv_module1.depthwise_conv.chunkwise_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== feed_forward2.in_proj_4  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.4.encoder.layers.0.feed_forward2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== bypass_mid_4  (4 nodes, 3 math) ===
+  Sub                  in=['Add_104_output_0:(1, [])', 'ReduceSum_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.4.encoder.layers.0.bypass_mid.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['ReduceSum_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_28  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.4.encoder.layers.0.self_attn2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_proj_23  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.4.encoder.layers.0.self_attn2.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_29  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.4.encoder.layers.0.conv_module2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== sigmoid_9  (1 nodes, 1 math) ===
+  Sigmoid              in=['Slice_124_output_0:(1, [])'] out=['Sigmoid_output_0:(1, [])']
+
+=== causal_conv_9  (1 nodes, 1 math) ===
+  Conv                 in=['Concat_115_output_0:(1, [])', 'encoder.encoders.4.encoder.layers.0.conv_module2.depthwise_conv.causal_conv.weight:init', 'encoder.encoders.4.encoder.layers.0.conv_module2.depthwise_conv.causal_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== chunkwise_conv_9  (1 nodes, 1 math) ===
+  Conv                 in=['Slice_126_output_0:(1, [])', 'encoder.encoders.4.encoder.layers.0.conv_module2.depthwise_conv.chunkwise_conv.weight:init', 'encoder.encoders.4.encoder.layers.0.conv_module2.depthwise_conv.chunkwise_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== feed_forward3.in_proj_4  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.4.encoder.layers.0.feed_forward3.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== bypass_4  (3 nodes, 3 math) ===
+  Sub                  in=['Mul_1_output_0:(1, [])', 'ReduceSum_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.4.encoder.layers.0.bypass.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['ReduceSum_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_combiner_3  (3 nodes, 3 math) ===
+  Sub                  in=['Slice_129_output_0:(1, [])', 'Slice_105_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.4.out_combiner.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['Slice_105_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_30  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.5.encoder.layers.0.self_attn_weights.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== feed_forward1.in_proj_5  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.5.encoder.layers.0.feed_forward1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_31  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.5.encoder.layers.0.nonlin_attention.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== tanh_5  (1 nodes, 1 math) ===
+  Tanh                 in=['Slice_136_output_0:(1, [])'] out=['Tanh_output_0:(1, [])']
+
+=== out_proj_25  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.5.encoder.layers.0.nonlin_attention.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_32  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.5.encoder.layers.0.self_attn1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_proj_26  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.5.encoder.layers.0.self_attn1.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_33  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.5.encoder.layers.0.conv_module1.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== sigmoid_10  (1 nodes, 1 math) ===
+  Sigmoid              in=['Slice_142_output_0:(1, [])'] out=['Sigmoid_output_0:(1, [])']
+
+=== causal_conv_10  (1 nodes, 1 math) ===
+  Conv                 in=['Concat_132_output_0:(1, [])', 'encoder.encoders.5.encoder.layers.0.conv_module1.depthwise_conv.causal_conv.weight:init', 'encoder.encoders.5.encoder.layers.0.conv_module1.depthwise_conv.causal_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== chunkwise_conv_10  (1 nodes, 1 math) ===
+  Conv                 in=['Slice_144_output_0:(1, [])', 'encoder.encoders.5.encoder.layers.0.conv_module1.depthwise_conv.chunkwise_conv.weight:init', 'encoder.encoders.5.encoder.layers.0.conv_module1.depthwise_conv.chunkwise_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== feed_forward2.in_proj_5  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.5.encoder.layers.0.feed_forward2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== bypass_mid_5  (4 nodes, 3 math) ===
+  Sub                  in=['Add_126_output_0:(1, [])', 'ReduceSum_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.5.encoder.layers.0.bypass_mid.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['ReduceSum_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_34  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.5.encoder.layers.0.self_attn2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_proj_28  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.5.encoder.layers.0.self_attn2.out_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== in_proj_35  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.5.encoder.layers.0.conv_module2.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== sigmoid_11  (1 nodes, 1 math) ===
+  Sigmoid              in=['Slice_149_output_0:(1, [])'] out=['Sigmoid_output_0:(1, [])']
+
+=== causal_conv_11  (1 nodes, 1 math) ===
+  Conv                 in=['Concat_136_output_0:(1, [])', 'encoder.encoders.5.encoder.layers.0.conv_module2.depthwise_conv.causal_conv.weight:init', 'encoder.encoders.5.encoder.layers.0.conv_module2.depthwise_conv.causal_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== chunkwise_conv_11  (1 nodes, 1 math) ===
+  Conv                 in=['Slice_151_output_0:(1, [])', 'encoder.encoders.5.encoder.layers.0.conv_module2.depthwise_conv.chunkwise_conv.weight:init', 'encoder.encoders.5.encoder.layers.0.conv_module2.depthwise_conv.chunkwise_conv.bias:init'] out=['Conv_output_0:(1, [])']
+
+=== feed_forward3.in_proj_5  (5 nodes, 1 math) ===
+  Add                  in=['encoder.encoders.5.encoder.layers.0.feed_forward3.in_proj.bias:init', 'MatMul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== bypass_5  (3 nodes, 3 math) ===
+  Sub                  in=['Mul_1_output_0:(1, [])', 'ReduceSum_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.5.encoder.layers.0.bypass.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['ReduceSum_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== out_combiner_4  (3 nodes, 3 math) ===
+  Sub                  in=['Slice_154_output_0:(1, [])', 'Slice_130_output_0:(1, [])'] out=['Sub_output_0:(1, [])']
+  Mul                  in=['Sub_output_0:(1, [])', 'encoder.encoders.5.out_combiner.bypass_scale:init'] out=['Mul_output_0:(1, [])']
+  Add                  in=['Slice_130_output_0:(1, [])', 'Mul_output_0:(1, [])'] out=['Add_output_0:(1, [])']
+
+=== encoder_proj  (5 nodes, 1 math) ===
+  Add                  in=['encoder_proj.bias:init', 'MatMul_output_0:(1, [])'] out=["encoder_out:(1, ['N', 'Addencoder_out_dim_1', 320])"]
