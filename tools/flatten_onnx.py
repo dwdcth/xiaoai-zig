@@ -114,12 +114,16 @@ class Exec:
             Ho = (H - ((KH - 1) * dilh + 1)) // sh + 1
             Wo = (W - ((KW - 1) * dilw + 1)) // sw + 1
             out = np.zeros((N, Co, Ho, Wo), dtype=np.float32)
-            for i in range(KH):
-                for j in range(KW):
-                    hs = slice(i * dilh, i * dilh + (Ho - 1) * sh + 1, sh)
-                    ws = slice(j * dilw, j * dilw + (Wo - 1) * sw + 1, sw)
-                    patch = xp[:, :, hs, ws]
-                    out += np.einsum('nchw,oc->nohw', patch, w[:, :, i, j], optimize=True)
+            for gi_ in range(g):
+                xg = xp[:, gi_ * (Ci // g):(gi_ + 1) * (Ci // g)]
+                wg = w[gi_ * (Co // g):(gi_ + 1) * (Co // g)]
+                for i in range(KH):
+                    for j in range(KW):
+                        hs = slice(i * dilh, i * dilh + (Ho - 1) * sh + 1, sh)
+                        ws = slice(j * dilw, j * dilw + (Wo - 1) * sw + 1, sw)
+                        patch = xg[:, :, hs, ws]
+                        out[:, gi_ * (Co // g):(gi_ + 1) * (Co // g)] += np.einsum(
+                            'nchw,oc->nohw', patch, wg[:, :, i, j], optimize=True)
             if b is not None: out += b.reshape(1, -1, 1, 1)
             out = out.astype(np.float32)
         elif op == "Add": out = ins[0] + ins[1]
@@ -138,7 +142,11 @@ class Exec:
             ax = A("axis", -1)
             e = np.exp(ins[0] - ins[0].max(axis=ax, keepdims=True))
             out = e / e.sum(axis=ax, keepdims=True)
-        elif op == "Max": out = np.maximum(np.maximum(ins[0], ins[1]), ins[2] if len(ins) > 2 else ins[0])
+        elif op == "Max":
+            vs = [i for i in ins if i is not None]
+            out = vs[0]
+            for v in vs[1:]:
+                out = np.maximum(out, v)
         elif op == "Min": out = np.minimum(ins[0], ins[1])
         elif op == "Clip":
             x = ins[0]; lo = ins[1] if len(ins) > 1 and ins[1] is not None else A("min")
@@ -170,9 +178,10 @@ class Exec:
                 raise RuntimeError(f"Concat node {n.name} axis={ax} shapes={[list(i.shape) for i in ins if i is not None]} inputs={list(n.input)}")
         elif op == "Slice":
             x = ins[0]
-            starts, ends = ins[1].tolist(), ins[2].tolist()
-            axes = ins[3].tolist() if len(ins) > 3 and ins[3] is not None else list(range(len(starts)))
-            steps = ins[4].tolist() if len(ins) > 4 and ins[4] is not None else [1]*len(starts)
+            starts = [int(v) for v in np.atleast_1d(ins[1])]
+            ends = [int(v) for v in np.atleast_1d(ins[2])]
+            axes = [int(v) for v in np.atleast_1d(ins[3])] if len(ins) > 3 and ins[3] is not None else list(range(len(starts)))
+            steps = [int(v) for v in np.atleast_1d(ins[4])] if len(ins) > 4 and ins[4] is not None else [1]*len(starts)
             sl = [slice(None)] * x.ndim
             for s, e, a, st in zip(starts, ends, axes, steps):
                 sl[a] = slice(s, e, st)
@@ -186,17 +195,7 @@ class Exec:
             out = np.take_along_axis(ins[0], idx, axis=ax)
         elif op == "Expand":
             target = [int(v) for v in ins[1]]
-            src = list(ins[0].shape)
-            # ONNX 语义：目标维为 1 时沿用输入维（右对齐广播）
-            out_shape = []
-            for d in reversed(range(len(target))):
-                td = target[d]
-                sd = src[d] if d < len(src) else 1
-                out_shape.append(td if td != 1 else sd)
-            out_shape = list(reversed(out_shape))
-            # 对齐长度：目标可能比输入短/长
-            if len(out_shape) < len(src):
-                out_shape = [1] * (len(src) - len(out_shape)) + out_shape
+            out_shape = np.broadcast_shapes(ins[0].shape, tuple(target))
             out = np.broadcast_to(ins[0], out_shape)
         elif op == "Tile":
             out = np.tile(ins[0], [int(v) for v in ins[1]])
@@ -307,9 +306,9 @@ def flatten():
                 if i == "" or i in xz_names or i in graph_inputs: continue
                 if i in inline: continue
                 if i in ex.consts:
-                    arr = ex.consts[i]
-                elif i in ex.outputs:
-                    arr = ex.outputs[i]  # 常量子图的值
+                    arr = exe.consts[i]
+                elif i in exe.outputs:
+                    arr = exe.outputs[i]  # 常量子图的值
                 else:
                     continue
                 inline[i] = {"dtype": str(arr.dtype), "shape": list(arr.shape),
