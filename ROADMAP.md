@@ -3,14 +3,38 @@
 LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契约审计见
 `docs/audit/open-xiaoai-protocol.md` 与 `docs/audit/lx06-dsp-protocol.md`。
 
-## 现状（Phase 1 完成）
+## 现状（Phase 1 完成；Phase 2 进行中）
 
 - [x] `.gitignore`（`.refs/`、权重、构建产物全部隔离）
-- [x] 参考仓库克隆至 `.refs/`（open-xiaoai、lx06-xiaomi-doubao）
+- [x] 参考仓库克隆至 `.refs/`（open-xiaoai、lx06-xiaomi-doubao、sherpa-onnx v1.12.25、
+      kaldi-native-fbank v1.24.0、模型包）
 - [x] 双协议/DSP 审计文档（含 7 处「任务描述 vs 代码实际」勘误，全部以实码为准回填骨架）
-- [x] Zig 0.17.1 工程骨架 + 双 target 构建（见下）+ 21 项 host 单测全绿
+- [x] Zig 0.17.1 工程骨架 + 双 target 构建（见下）+ 27 项 host 单测全绿
 - [x] `RingBuffer`（SPSC 无锁，SPSC 多线程 1MiB 回绕锤击测试）
 - [x] `simd_kernels.dotI8`（int8 点积：i8→i16 加宽乘 → i32 归约，防窄域回绕）
+- [x] ONNX 图审计 `docs/audit/zipformer-onnx-graph.md`：encoder 4388 节点
+      （110 MatMulInteger + 104 DynamicQuantizeLinear 动态量化，per-tensor scale/zp，
+      91% int8）、decoder fp32 17 节点、joiner int8 8 节点；量化权重经图拓扑
+      （MatMulInteger→Cast→Mul→Add(bias) 链）恢复模块归属
+- [x] `tools/export_kws_weights.py`：XZW1 平铺打包 563 张量 → 4.46MB 原始 /
+      **3.74MB zst**（/data 总预算 4MB 内）+ `src/kws/model_meta.zig` comptime 清单
+- [x] 黄金向量链路：knf fbank → ORT encoder（45 帧/步，状态滚动，出 8 帧×320 维）
+      → decoder（上下文 [−1,0]）→ joiner（词表 263）
+- [x] `fft.zig`：512 点迭代 radix-2，朴素 DFT 对照
+- [x] `fbank.zig`：**与 knf 黄金全对齐**（2335 帧 < 5e-4，max 4.03e-4）
+- [x] `weights.zig`：XZW1 零拷贝加载器，与 comptime 清单 563 张量逐项互验
+
+### Phase 2 剩余（下一步）
+
+1. 逐模块黄金展开：ORT 图手术导出中间激活（embed 输出、每 stack 输出、
+   attention/conv 模块级），驱动 TDD。
+2. `simd_kernels.zig`：tiled int8 GEMM（权重 per-tensor 反量化 → 需与
+   MatMulInteger 语义一致：(x_q−x_zp)·(w_q−w_zp)·x_scale·w_scale）、
+   DepthwiseConv1d、BiasNorm、SwooshL/R、Softmax、down/upsample。
+3. `zipformer.zig`：6 stack 流式结构（左上下文 64/32/16/8/16/32，
+   维度 128/128/128/256/128/128，每层 7 缓存 + embed_states[1,128,3,19]）。
+4. `decoder.zig`：RNN-T greedy/紧凑 beam + Aho-Corasick 音素 trie
+   （keywords.txt 14 行多变体、score 2.6 / threshold 0.10 / max_active_paths 8）。
 
 ## 构建命令（Zig 0.17.1：`/Users/mac/.local/share/mise/installs/zig/0.17.1/bin/zig`）
 
