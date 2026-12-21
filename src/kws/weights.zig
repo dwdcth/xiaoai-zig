@@ -76,8 +76,9 @@ pub const Weights = struct {
         const payload_start_raw = names_start + header.names_bytes;
         const pad = (64 - (payload_start_raw % 64)) % 64;
         const payload_start = payload_start_raw + pad;
-        if (payload_start + header.payload_bytes > blob.len) return Error.Malformed;
-        w.payload = blob[payload_start .. payload_start + header.payload_bytes];
+        const payload_bytes: usize = @intCast(header.payload_bytes);
+        if (payload_start + payload_bytes > blob.len) return Error.Malformed;
+        w.payload = blob[payload_start .. payload_start + payload_bytes];
 
         w.records = try w.arena.allocator().alloc(Record, n);
         for (0..n) |i| {

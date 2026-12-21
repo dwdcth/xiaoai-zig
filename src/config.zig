@@ -1,24 +1,198 @@
-//! 运行时配置：/data/xiaoai/config.ini 解析（Phase 4 落地，对齐 lx06 config.ini 语义）。
+//! 运行时配置：`/data/xiaoai-zig/config.ini` 零分配静态缓冲解析（Phase 4）。
+//!
+//! 完整对齐 `docs/audit/lx06-dsp-protocol.md` I.1 节与 `open-xiaoai` 多服务端参数。
 
 const std = @import("std");
 
-pub const Config = struct {
-    /// arecord 设备名（LX06 asound.conf 的 8ch shm 采集插件别名）
-    alsa_device: []const u8 = "default",
-    /// s32_shift 增益档位：14=儿童/远场, 13=标准, 12=近场响亮（Phase 3 审计确认语义）
-    s32_shift: u5 = 13,
-    /// 豆包 O2 appkey / access token
-    doubao_appkey: []const u8 = "",
-    doubao_token: []const u8 = "",
-    /// open-xiaoai 服务端 URL 列表（-switch 多服务端切换）
-    open_xiaoai_servers: []const []const u8 = &.{},
-    /// 播放增益（tanh 软限幅上限 2.60）
-    playback_gain: f32 = 1.0,
+pub const MAX_SERVERS: usize = 8;
+pub const MAX_INI_BYTES: usize = 16 * 1024;
 
-    // TODO(Phase 4): ini 解析器（零分配、启动时一次性读入静态缓冲）。
+pub const Config = struct {
+    /// arecord 设备名（LX06 asound.conf 共享录音别名 noop）
+    alsa_device: []const u8 = "noop",
+    /// s32_shift 增益档位：14=原厂, 13=+6dB 推荐（儿童/远场）, 12=极高（范围 8..16）
+    s32_shift: u5 = 13,
+    /// 播放增益（tanh 0.80 膝点软限幅，默认 2.60，合法范围 (0, 3.0]）
+    playback_gain: f32 = 2.60,
+
+    // --- KWS 唤醒 ---
+    kws_agc: bool = true,
+    kws_threshold: f32 = 0.10,
+    kws_score: f32 = 2.6,
+    exit_playback_threshold: f32 = 0.75,
+    keywords_file: []const u8 = "",
+    say_hello: []const u8 = "在呢",
+    weights_path: []const u8 = "",
+    graph_path: []const u8 = "",
+
+    // --- 豆包 O2 实时语音 ---
+    doubao_protocol: []const u8 = "o2",
+    doubao_url: []const u8 = "wss://openspeech.bytedance.com/api/v3/realtime/dialogue",
+    doubao_api_key: []const u8 = "",
+    doubao_appkey: []const u8 = "PlgvMymc7f3tQnJ6",
+    doubao_token: []const u8 = "",
+    doubao_voice: []const u8 = "zh_female_vv_jupiter_bigtts",
+    doubao_bot_name: []const u8 = "豆包",
+    doubao_system_role: []const u8 = "你是豆包，一个友善简洁的家庭语音助手。",
+    doubao_speaking_style: []const u8 = "语气温暖自然、简明清晰。",
+    doubao_end_smooth_window_ms: u32 = 2500,
+    doubao_websearch_api_key: []const u8 = "",
+    doubao_websearch_type: []const u8 = "web",
+    ca_cert_path: []const u8 = "/data/xiaoai-zig/ca-certificates.crt",
+
+    // --- 会话控制 ---
+    idle_seconds: u32 = 120,
+    smart_turn: bool = true,
+    smart_turn_complete_ms: u32 = 1200,
+
+    // --- open-xiaoai 多服务端 ---
+    open_xiaoai_servers_buf: [MAX_SERVERS][]const u8 = @splat(""),
+    open_xiaoai_server_count: usize = 0,
+    open_xiaoai_servers: []const []const u8 = &.{},
+    switch_mode: bool = false,
+    switch_keywords: []const u8 = "小智模式,对话模式",
+
+    pub fn validate(self: *const Config) !void {
+        if (self.s32_shift < 8 or self.s32_shift > 16) return error.InvalidS32Shift;
+        if (self.playback_gain <= 0.0 or self.playback_gain > 3.0) return error.InvalidPlaybackGain;
+        if (self.kws_threshold <= 0.0 or self.kws_threshold > 1.0) return error.InvalidKwsThreshold;
+        if (self.exit_playback_threshold < 0.30 or self.exit_playback_threshold > 1.0) return error.InvalidExitThreshold;
+        if (self.doubao_end_smooth_window_ms < 500 or self.doubao_end_smooth_window_ms > 50000) return error.InvalidSmoothWindow;
+        if (self.smart_turn_complete_ms < 300 or self.smart_turn_complete_ms > 10000) return error.InvalidSmartTurnMs;
+        if (self.idle_seconds < 1 or self.idle_seconds > 900) return error.InvalidIdleSeconds;
+    }
+
+    pub fn servers(self: *const Config) []const []const u8 {
+        if (self.open_xiaoai_server_count > 0) {
+            return self.open_xiaoai_servers_buf[0..self.open_xiaoai_server_count];
+        }
+        return self.open_xiaoai_servers;
+    }
+
+    /// 零分配解析 INI 文本（切片直接指向 `ini_text` 缓冲区，调用方负责保持 `ini_text` 存活）。
+    pub fn parseIni(ini_text: []const u8) !Config {
+        var cfg = Config{};
+        var section: []const u8 = "";
+
+        var lines = std.mem.splitScalar(u8, ini_text, '\n');
+        while (lines.next()) |raw_line| {
+            const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+            if (trimmed.len == 0 or trimmed[0] == '#' or trimmed[0] == ';') continue;
+
+            if (trimmed[0] == '[') {
+                if (std.mem.indexOfScalar(u8, trimmed, ']')) |end_i| {
+                    section = std.mem.trim(u8, trimmed[1..end_i], " \t");
+                }
+                continue;
+            }
+
+            const eq = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
+            const key = std.mem.trim(u8, trimmed[0..eq], " \t");
+            var val = std.mem.trim(u8, trimmed[eq + 1 ..], " \t");
+            // 剥去成对引号
+            if (val.len >= 2 and ((val[0] == '"' and val[val.len - 1] == '"') or
+                (val[0] == '\'' and val[val.len - 1] == '\'')))
+            {
+                val = val[1 .. val.len - 1];
+            }
+
+            if (std.mem.eql(u8, section, "realtime")) {
+                if (std.mem.eql(u8, key, "protocol")) cfg.doubao_protocol = val
+                else if (std.mem.eql(u8, key, "url")) cfg.doubao_url = val
+                else if (std.mem.eql(u8, key, "api_key")) cfg.doubao_api_key = val
+                else if (std.mem.eql(u8, key, "app_key")) cfg.doubao_appkey = val
+                else if (std.mem.eql(u8, key, "voice")) cfg.doubao_voice = val
+                else if (std.mem.eql(u8, key, "bot_name")) cfg.doubao_bot_name = val
+                else if (std.mem.eql(u8, key, "system_role")) cfg.doubao_system_role = val
+                else if (std.mem.eql(u8, key, "speaking_style")) cfg.doubao_speaking_style = val
+                else if (std.mem.eql(u8, key, "ca_cert")) cfg.ca_cert_path = val;
+            } else if (std.mem.eql(u8, section, "realtime.o2")) {
+                if (std.mem.eql(u8, key, "voice")) cfg.doubao_voice = val
+                else if (std.mem.eql(u8, key, "end_smooth_window_ms")) cfg.doubao_end_smooth_window_ms = try std.fmt.parseInt(u32, val, 10)
+                else if (std.mem.eql(u8, key, "websearch_api_key")) cfg.doubao_websearch_api_key = val
+                else if (std.mem.eql(u8, key, "websearch_type")) cfg.doubao_websearch_type = val;
+            } else if (std.mem.eql(u8, section, "wakeup")) {
+                if (std.mem.eql(u8, key, "kws_agc")) cfg.kws_agc = parseBool(val)
+                else if (std.mem.eql(u8, key, "say_hello")) cfg.say_hello = val
+                else if (std.mem.eql(u8, key, "keywords_file")) cfg.keywords_file = val
+                else if (std.mem.eql(u8, key, "s32_shift")) cfg.s32_shift = try std.fmt.parseInt(u5, val, 10)
+                else if (std.mem.eql(u8, key, "kws_threshold")) cfg.kws_threshold = try std.fmt.parseFloat(f32, val)
+                else if (std.mem.eql(u8, key, "kws_score")) cfg.kws_score = try std.fmt.parseFloat(f32, val)
+                else if (std.mem.eql(u8, key, "exit_playback_threshold")) cfg.exit_playback_threshold = try std.fmt.parseFloat(f32, val)
+                else if (std.mem.eql(u8, key, "weights_path")) cfg.weights_path = val
+                else if (std.mem.eql(u8, key, "graph_path")) cfg.graph_path = val;
+            } else if (std.mem.eql(u8, section, "conversation")) {
+                if (std.mem.eql(u8, key, "idle_seconds")) cfg.idle_seconds = try std.fmt.parseInt(u32, val, 10)
+                else if (std.mem.eql(u8, key, "smart_turn")) cfg.smart_turn = parseBool(val)
+                else if (std.mem.eql(u8, key, "smart_turn_complete_ms")) cfg.smart_turn_complete_ms = try std.fmt.parseInt(u32, val, 10);
+            } else if (std.mem.eql(u8, section, "audio")) {
+                if (std.mem.eql(u8, key, "alsa_device")) cfg.alsa_device = val
+                else if (std.mem.eql(u8, key, "playback_gain")) cfg.playback_gain = try std.fmt.parseFloat(f32, val);
+            } else if (std.mem.eql(u8, section, "open_xiaoai")) {
+                if (std.mem.eql(u8, key, "server") or std.mem.eql(u8, key, "servers")) {
+                    var it = std.mem.tokenizeAny(u8, val, ", ");
+                    while (it.next()) |u| {
+                        if (cfg.open_xiaoai_server_count < MAX_SERVERS) {
+                            cfg.open_xiaoai_servers_buf[cfg.open_xiaoai_server_count] = u;
+                            cfg.open_xiaoai_server_count += 1;
+                        }
+                    }
+                } else if (std.mem.eql(u8, key, "switch")) cfg.switch_mode = parseBool(val)
+                else if (std.mem.eql(u8, key, "switch_keywords")) cfg.switch_keywords = val;
+            }
+        }
+        try cfg.validate();
+        return cfg;
+    }
 };
+
+fn parseBool(v: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(v, "on") or
+        std.ascii.eqlIgnoreCase(v, "true") or
+        std.mem.eql(u8, v, "1") or
+        std.ascii.eqlIgnoreCase(v, "yes");
+}
 
 test "default config is zero-dependency constructible" {
     const c = Config{};
+    try c.validate();
     try std.testing.expectEqual(@as(u5, 13), c.s32_shift);
+    try std.testing.expectEqualStrings("noop", c.alsa_device);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.60), c.playback_gain, 1e-5);
+}
+
+test "parseIni parses sections, values, servers and enforces bounds" {
+    const sample =
+        \\# LX06 xiaoai-zig config
+        \\[realtime]
+        \\protocol = o2
+        \\api_key = test-key-123
+        \\bot_name = 豆包
+        \\[realtime.o2]
+        \\end_smooth_window_ms = 2200
+        \\websearch_api_key = ws-key-999
+        \\[wakeup]
+        \\s32_shift = 12
+        \\kws_agc = on
+        \\kws_threshold = 0.12
+        \\[audio]
+        \\playback_gain = 2.40
+        \\[open_xiaoai]
+        \\servers = ws://192.168.5.31:4399, ws://192.168.5.31:4400
+        \\switch = true
+        \\switch_keywords = 小智模式,对话模式
+    ;
+    const cfg = try Config.parseIni(sample);
+    try std.testing.expectEqualStrings("test-key-123", cfg.doubao_api_key);
+    try std.testing.expectEqual(@as(u32, 2200), cfg.doubao_end_smooth_window_ms);
+    try std.testing.expectEqualStrings("ws-key-999", cfg.doubao_websearch_api_key);
+    try std.testing.expectEqual(@as(u5, 12), cfg.s32_shift);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.40), cfg.playback_gain, 1e-5);
+    try std.testing.expect(cfg.switch_mode);
+    try std.testing.expectEqual(@as(usize, 2), cfg.servers().len);
+    try std.testing.expectEqualStrings("ws://192.168.5.31:4399", cfg.servers()[0]);
+    try std.testing.expectEqualStrings("ws://192.168.5.31:4400", cfg.servers()[1]);
+
+    // 越界参数必须拒绝
+    try std.testing.expectError(error.InvalidPlaybackGain, Config.parseIni("[audio]\nplayback_gain = 4.5\n"));
 }

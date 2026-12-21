@@ -57,8 +57,9 @@ pub const ArecordCapture = struct {
     ring: RingBuffer,
     running: std.atomic.Value(bool) = .init(false),
     overruns: std.atomic.Value(u32) = .init(0),
-    dropped_bytes: std.atomic.Value(u64) = .init(0),
-    child_pid: std.posix.pid_t = -1,
+    dropped_bytes: std.atomic.Value(usize) = .init(0),
+    child: ?std.process.Child = null,
+    io: ?std.Io = null,
     stdout_fd: std.posix.fd_t = -1,
     reader_thread: ?std.Thread = null,
 
@@ -80,92 +81,67 @@ pub const ArecordCapture = struct {
         }
     }
 
-    /// 启动 arecord 子进程与后台读线程（仅 Linux/POSIX 运行时使用）。
-    pub fn start(self: *ArecordCapture) !void {
+    /// 启动 arecord 子进程与后台读线程（Zig 0.17.1 std.process.spawn）。
+    pub fn start(self: *ArecordCapture, io: std.Io) !void {
         if (self.running.load(.acquire)) return;
-        const pipe_fds = try std.posix.pipe();
-        errdefer {
-            std.posix.close(pipe_fds[0]);
-            std.posix.close(pipe_fds[1]);
-        }
-        tryGrowPipe(pipe_fds[0], self.params.pipe_size_bytes);
+        var rate_buf: [16]u8 = undefined;
+        var ch_buf: [8]u8 = undefined;
+        var bsz_buf: [16]u8 = undefined;
+        var psz_buf: [16]u8 = undefined;
 
-        const pid = try std.posix.fork();
-        if (pid == 0) {
-            // 子进程：stdout 重定向到管道写端，exec arecord
-            std.posix.close(pipe_fds[0]);
-            std.posix.dup2(pipe_fds[1], std.posix.STDOUT_FILENO) catch std.posix.exit(127);
-            std.posix.close(pipe_fds[1]);
+        const rate_s = try std.fmt.bufPrint(&rate_buf, "{d}", .{self.params.sample_rate});
+        const ch_s = try std.fmt.bufPrint(&ch_buf, "{d}", .{self.params.channels});
+        const eff_buf = if (self.params.sample_rate >= 48000) @max(self.params.buffer_size, BUFFER_FRAMES) else self.params.buffer_size;
+        const bsz_s = try std.fmt.bufPrint(&bsz_buf, "{d}", .{eff_buf});
+        const psz_s = try std.fmt.bufPrint(&psz_buf, "{d}", .{self.params.period_size});
 
-            var dev_buf: [64]u8 = undefined;
-            var rate_buf: [16]u8 = undefined;
-            var ch_buf: [8]u8 = undefined;
-            var bsz_buf: [16]u8 = undefined;
-            var psz_buf: [16]u8 = undefined;
+        const argv = [_][]const u8{
+            "/usr/bin/arecord", "--quiet", "-t", "raw",
+            "-D",               self.params.alsa_device,
+            "-f",               "S32_LE",
+            "-r",               rate_s,
+            "-c",               ch_s,
+            "--buffer-size",    bsz_s,
+            "--period-size",    psz_s,
+        };
+        var child = try std.process.spawn(io, .{
+            .argv = &argv,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+        errdefer child.kill(io);
 
-            const dev_z = std.fmt.bufPrintZ(&dev_buf, "{s}", .{self.params.alsa_device}) catch std.posix.exit(127);
-            const rate_z = std.fmt.bufPrintZ(&rate_buf, "{d}", .{self.params.sample_rate}) catch std.posix.exit(127);
-            const ch_z = std.fmt.bufPrintZ(&ch_buf, "{d}", .{self.params.channels}) catch std.posix.exit(127);
-            const eff_buf = if (self.params.sample_rate >= 48000) @max(self.params.buffer_size, BUFFER_FRAMES) else self.params.buffer_size;
-            const bsz_z = std.fmt.bufPrintZ(&bsz_buf, "{d}", .{eff_buf}) catch std.posix.exit(127);
-            const psz_z = std.fmt.bufPrintZ(&psz_buf, "{d}", .{self.params.period_size}) catch std.posix.exit(127);
+        const fd = child.stdout.?.handle;
+        tryGrowPipe(fd, self.params.pipe_size_bytes);
 
-            const argv = [_:null]?[*:0]const u8{
-                "/usr/bin/arecord",
-                "--quiet",
-                "-t",
-                "raw",
-                "-D",
-                dev_z.ptr,
-                "-f",
-                "S32_LE",
-                "-r",
-                rate_z.ptr,
-                "-c",
-                ch_z.ptr,
-                "--buffer-size",
-                bsz_z.ptr,
-                "--period-size",
-                psz_z.ptr,
-                null,
-            };
-            const envp = [_:null]?[*:0]const u8{ "PATH=/usr/bin:/bin", null };
-            const err = std.posix.execveZ("/usr/bin/arecord", &argv, &envp);
-            _ = err;
-            std.posix.exit(127);
-        }
-
-        // 父进程：关闭写端，拉起读线程
-        std.posix.close(pipe_fds[1]);
-        self.child_pid = pid;
-        self.stdout_fd = pipe_fds[0];
+        self.io = io;
+        self.child = child;
+        self.stdout_fd = fd;
         self.running.store(true, .release);
         self.reader_thread = try std.Thread.spawn(.{}, readLoop, .{self});
     }
 
     pub fn stop(self: *ArecordCapture) void {
         self.running.store(false, .release);
-        if (self.child_pid > 0) {
-            std.posix.kill(self.child_pid, std.posix.SIG.TERM) catch {};
+        if (self.child) |*ch| {
+            if (self.io) |io| ch.kill(io);
+            self.child = null;
         }
-        if (self.stdout_fd >= 0) {
-            std.posix.close(self.stdout_fd);
-            self.stdout_fd = -1;
-        }
+        self.stdout_fd = -1;
         if (self.reader_thread) |th| {
             th.join();
             self.reader_thread = null;
         }
-        if (self.child_pid > 0) {
-            _ = std.posix.waitpid(self.child_pid, 0);
-            self.child_pid = -1;
-        }
     }
 
     fn readLoop(self: *ArecordCapture) void {
+        const io = self.io orelse return;
+        const ch = self.child orelse return;
+        const stdout_file = ch.stdout orelse return;
         var tmp: [PERIOD_BYTES]u8 = undefined;
         while (self.running.load(.acquire)) {
-            const n = std.posix.read(self.stdout_fd, &tmp) catch break;
+            const n = stdout_file.readStreaming(io, &.{&tmp}) catch break;
             if (n == 0) break;
             const wrote = self.ring.write(tmp[0..n]);
             if (wrote < n) {
@@ -177,9 +153,9 @@ pub const ArecordCapture = struct {
 
     /// 消费者从环形缓冲读取一整块 90ms（4320 帧 = 138240 B）原始 S32_LE 数据。
     /// 若尚不足一整块返回 false（非阻塞）。
-    pub fn readChunk48k(self: *ArecordCapture, out_bytes: *[CHUNK_BYTES_48K]u8) bool {
-        if (self.ring.readable() < CHUNK_BYTES_48K) return false;
-        const got = self.ring.read(out_bytes);
+    pub fn readChunk48k(self: *ArecordCapture, out_bytes: []u8) bool {
+        if (out_bytes.len < CHUNK_BYTES_48K or self.ring.readable() < CHUNK_BYTES_48K) return false;
+        const got = self.ring.read(out_bytes[0..CHUNK_BYTES_48K]);
         return got == CHUNK_BYTES_48K;
     }
 };

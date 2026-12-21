@@ -47,11 +47,12 @@ fn melScale(freq: f32) f32 {
 const NUM_FFT_BINS: usize = PADDED / 2; // 256
 
 const MelTable = struct {
-    /// 每 bin 的三角权重（补零到 NUM_FFT_BINS，物化为 .rodata 常量）
-    storage: [NUM_BINS][NUM_FFT_BINS]f32,
+    /// 稀疏扁平存储每 bin 非零三角权重（总计 ~460 个 f32 ≈ 1.8KB，较稠密 80×256 省 80KB .rodata）
+    weights: [640]f32,
+    weight_starts: [NUM_BINS]u16,
     /// 每 bin 的第一个有效 fft 槽与长度
-    offsets: [NUM_BINS]usize,
-    lens: [NUM_BINS]usize,
+    offsets: [NUM_BINS]u16,
+    lens: [NUM_BINS]u16,
 
     fn build() MelTable {
         @setEvalBranchQuota(1 << 20);
@@ -62,10 +63,12 @@ const MelTable = struct {
         const mel_delta = (mel_high - mel_low) / (NUM_BINS + 1);
 
         var t: MelTable = .{
-            .storage = @splat(@splat(0)),
+            .weights = @splat(0),
+            .weight_starts = @splat(0),
             .offsets = @splat(0),
             .lens = @splat(0),
         };
+        var cursor: usize = 0;
 
         for (0..NUM_BINS) |bin| {
             const left_mel = mel_low + @as(f32, @floatFromInt(bin)) * mel_delta;
@@ -74,6 +77,7 @@ const MelTable = struct {
 
             var first: ?usize = null;
             var last: usize = 0;
+            t.weight_starts[bin] = @intCast(cursor);
             for (0..NUM_FFT_BINS) |i| {
                 const freq = fft_bin_width * @as(f32, @floatFromInt(i));
                 const mel = melScale(freq);
@@ -82,15 +86,15 @@ const MelTable = struct {
                         (mel - left_mel) / (center_mel - left_mel)
                     else
                         (right_mel - mel) / (right_mel - center_mel);
-                    t.storage[bin][i] = weight;
+                    t.weights[cursor] = weight;
+                    cursor += 1;
                     if (first == null) first = i;
                     last = i;
                 }
             }
-            // 空三角（librosa 兼容：全零滤波器）——本配置下不发生
             if (first) |f0| {
-                t.offsets[bin] = f0;
-                t.lens[bin] = last + 1 - f0;
+                t.offsets[bin] = @intCast(f0);
+                t.lens[bin] = @intCast(last + 1 - f0);
             }
         }
         return t;
@@ -157,9 +161,10 @@ pub fn computeFrame(wave: []const f32, frame: usize, out: *[NUM_BINS]f32) void {
 
     // 7) mel 滤波 + log(max(e, FLT_EPSILON))
     for (0..NUM_BINS) |b| {
-        const off = mel_table.offsets[b];
+        const off: usize = mel_table.offsets[b];
+        const wstart: usize = mel_table.weight_starts[b];
         var e: f32 = 0;
-        for (0..mel_table.lens[b]) |k| e += mel_table.storage[b][off + k] * power[off + k];
+        for (0..mel_table.lens[b]) |k| e += mel_table.weights[wstart + k] * power[off + k];
         out[b] = @log(@max(e, EPS));
     }
 }

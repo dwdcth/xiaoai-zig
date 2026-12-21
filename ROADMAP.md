@@ -3,7 +3,7 @@
 LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契约审计见
 `docs/audit/open-xiaoai-protocol.md` 与 `docs/audit/lx06-dsp-protocol.md`。
 
-## 现状（Phase 1 ~ Phase 3 全部完成；Phase 4 进行中）
+## 现状（Phase 1 ~ Phase 4 全部完成；Phase 5 进行中）
 
 - [x] `.gitignore`（`.refs/`、权重、构建产物全部隔离）
 - [x] 参考仓库克隆至 `.refs/`（open-xiaoai、lx06-xiaomi-doubao、sherpa-onnx v1.12.25、
@@ -34,6 +34,12 @@ LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契�
       `resample.zig`（31-tap Kaiser FIR 3:1 + 51Hz HPF，12kHz 阻带 >70dB）、
       `beamformer.zig`（6 麦 +150..-150° 12 向 DSB 消 3.5kHz 零点 + 250 帧漏桶抗电视心形零点 >8dB + 10ms crossfade）、
       `aec_agc.zig`（1024 点每 4 帧高斯消元 SubbandAec >15dB + 帧内因果 KwsAgc 首字零削波 + 2.60/0.80 膝 tanh 软限幅）✓
+- [x] Phase 4 系统协同与双协议客户端：`config.zig`（完整 INI 解析与边界校验）、
+      `system/lx06.zig`（aplay 512 块播放队列/代际停播、ubus 三态 LED 及 L2/L3 原生让位保护、
+      `/tmp/log/messages` 30ms 轮询含 3s 去重/2s 重武装及 1.94.41 SpeakStream 免疫、`runShell`）、
+      `client/open_xiaoai.zig`（RFC6455 WS + Basic Auth + Binary JSON/base64 Stream + 9 RPC + `-switch`）、
+      `client/doubao_o2.zig`（`std.crypto.tls.Client` 零 OpenSSL + O2 二进制帧 + 640B/20ms S16 上行 + 24kHz 352 下行 + websearch + 取消围栏）、
+      `client/router.zig` + `main.zig` 全链路串联；全功能 aarch64 strip 二进制 **`369,328 B`**（361 KB ≤ 500 KB ✓）
 
 ### Phase 2 剩余（下一步，施工图已齐）
 

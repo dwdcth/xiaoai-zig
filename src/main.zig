@@ -1,30 +1,361 @@
-//! xiaoai-zig — LX06 音箱纯 Zig 融合客户端入口。
+//! xiaoai-zig — LX06 音箱纯 Zig 融合客户端入口（Phase 4 完整主循环）。
 //!
 //! 融合来源：
 //!   - cxjava/open-xiaoai        : 多服务端 WebSocket/RPC/音乐联动（src/client/open_xiaoai.zig）
-//!   - dudulabubu/lx06-xiaomi-doubao : 6麦波束成形 + SubbandAEC + KwsAgc + 豆包O2
+//!   - dudulabubu/lx06-xiaomi-doubao : 6 麦波束成形 + SubbandAec + KwsAgc + 豆包 O2
 //!                                   （src/audio/、src/kws/、src/client/doubao_o2.zig）
 //!
-//! 启动顺序（Phase 4 完整落地）：
-//!   1. 解析 /data/xiaoai/config.ini            (src/config.zig)
-//!   2. 解压 kws_weights.bin.zst -> /tmp 并 mmap (src/kws/model_loader.zig)
-//!   3. 拉起 arecord 子进程（48k/8ch/S32 管道）   (src/audio/capture.zig)
-//!   4. 启动 DSP 流水线（降采样/波束/AEC/AGC）     (src/audio/pipeline.zig)
-//!   5. 启动 KWS 流式推理 + 音素前缀树解码        (src/kws/)
-//!   6. 启动路由状态机（豆包O2 / open-xiaoai / 原生小爱）(src/client/router.zig)
-//!   7. 启动 /tmp/log/messages 原生唤醒监听       (src/system/lx06.zig)
+//! 启动流程：
+//!   1. 解析 CLI 与 /data/xiaoai-zig/config.ini（支持 --check-config / --kws-only / --kws-diagnostics）
+//!   2. 三级自动探测并 mmap 权重与图：
+//!        (1) /usr/share/xiaoai-zig/   (固件内置直读)
+//!        (2) /tmp/xiaoai-zig/         (/data/*.xz 开机解压或 WEIGHTS_URL 拉取)
+//!        (3) build/packed/            (宿主机调试兜底)
+//!   3. 拉起 arecord（48k/8ch/S32_LE + F_SETPIPE_SZ 1MB -> 2MiB SPSC RingBuffer）
+//!   4. DSP 流水线：Lx06Decimator48To16 -> Lx06SpatialBeamformer -> SubbandAec -> KwsAgc
+//!   5. 离线 KWS：FbankChunker -> Zipformer (XGF1+XZW1) -> KeywordDecoder (8-beam + AC)
+//!   6. 共存与路由：NativeWakeMonitor (/tmp/log/messages 30ms) + Router + AplayPlayer + LedController
 
 const std = @import("std");
+const builtin = @import("builtin");
 
-pub const version = "0.1.0-phase1";
+const config_mod = @import("config.zig");
+const capture_mod = @import("audio/capture.zig");
+const resample_mod = @import("audio/resample.zig");
+const beamformer_mod = @import("audio/beamformer.zig");
+const aec_agc_mod = @import("audio/aec_agc.zig");
+const weights_mod = @import("kws/weights.zig");
+const zipformer_mod = @import("kws/zipformer.zig");
+const decoder_mod = @import("kws/decoder.zig");
+const fbank_mod = @import("kws/fbank.zig");
+const lx06_mod = @import("system/lx06.zig");
+const open_xiaoai_mod = @import("client/open_xiaoai.zig");
+const doubao_mod = @import("client/doubao_o2.zig");
+const router_mod = @import("client/router.zig");
 
-pub fn main() !void {
-    // 本客户端运行期零堆分配：全部内存在启动期静态/一次性分配。
-    // Phase 1 仅验证骨架与构建配置。
-    // （Phase 4 切换到 std.Io 正式管道；当前用 debug 输出避免引入 Io 实例。）
-    std.debug.print("xiaoai-zig {s} — LX06 pure-Zig fusion client\n", .{version});
-    std.debug.print("build target: {s}-{s}\n", .{
-        @tagName(@import("builtin").target.cpu.arch),
-        @tagName(@import("builtin").target.abi),
+pub const version = "0.4.0";
+
+const CliOptions = struct {
+    config_path: ?[]const u8 = null,
+    keywords_override: ?[]const u8 = null,
+    s32_shift_override: ?u5 = null,
+    check_config: bool = false,
+    kws_only: bool = false,
+    kws_diagnostics: bool = false,
+    show_version: bool = false,
+    switch_mode: bool = false,
+    switch_keywords: ?[]const u8 = null,
+    ws_urls: [config_mod.MAX_SERVERS][]const u8 = @splat(""),
+    ws_url_count: usize = 0,
+};
+
+fn parseCli(args: std.process.Args) !CliOptions {
+    var opts = CliOptions{};
+    var it = std.process.Args.Iterator.init(args);
+    _ = it.next(); // argv[0]
+    while (it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V")) {
+            opts.show_version = true;
+        } else if (std.mem.eql(u8, arg, "--check-config")) {
+            opts.check_config = true;
+        } else if (std.mem.eql(u8, arg, "--kws-only")) {
+            opts.kws_only = true;
+        } else if (std.mem.eql(u8, arg, "--kws-diagnostics")) {
+            opts.kws_diagnostics = true;
+        } else if (std.mem.eql(u8, arg, "-switch")) {
+            opts.switch_mode = true;
+        } else if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--config")) {
+            opts.config_path = it.next() orelse return error.MissingConfigPath;
+        } else if (std.mem.eql(u8, arg, "--keywords-file")) {
+            opts.keywords_override = it.next() orelse return error.MissingKeywordsPath;
+        } else if (std.mem.eql(u8, arg, "--kws-s32-shift")) {
+            const v = it.next() orelse return error.MissingShiftValue;
+            opts.s32_shift_override = try std.fmt.parseInt(u5, v, 10);
+        } else if (std.mem.eql(u8, arg, "-switch-keywords")) {
+            opts.switch_keywords = it.next() orelse return error.MissingSwitchKeywords;
+        } else if (std.mem.startsWith(u8, arg, "ws://") or std.mem.startsWith(u8, arg, "wss://")) {
+            if (opts.ws_url_count < config_mod.MAX_SERVERS) {
+                opts.ws_urls[opts.ws_url_count] = arg;
+                opts.ws_url_count += 1;
+            }
+        }
+    }
+    return opts;
+}
+
+/// 三级权重/图路径自动探测（firmware -> /tmp 解压/拉取 -> 本地开发目录）。
+fn resolveModelAsset(io: std.Io, explicit: []const u8, filename: []const u8, buf: []u8) ?[]const u8 {
+    const dir = std.Io.Dir.cwd();
+    if (explicit.len > 0) {
+        if (dir.access(io, explicit, .{})) |_| return explicit else |_| {}
+    }
+    const prefixes = [_][]const u8{
+        "/usr/share/xiaoai-zig",
+        "/tmp/xiaoai-zig",
+        "build/packed",
+    };
+    for (prefixes) |pref| {
+        const cand = std.fmt.bufPrint(buf, "{s}/{s}", .{ pref, filename }) catch continue;
+        if (dir.access(io, cand, .{})) |_| return cand else |_| {}
+    }
+    return null;
+}
+
+fn mmapReadOnly(io: std.Io, path: []const u8) ![]align(std.heap.page_size_min) const u8 {
+    const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
+    const sz: usize = @intCast((try f.stat(io)).size);
+    return std.posix.mmap(null, sz, std.posix.PROT{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
+}
+
+fn nowMs(io: std.Io) u64 {
+    const ts = std.Io.Clock.awake.now(io);
+    const ms = ts.toMilliseconds();
+    return if (ms < 0) 0 else @intCast(ms);
+}
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+    const cli = try parseCli(init.minimal.args);
+
+    if (cli.show_version) {
+        std.debug.print("xiaoai-zig {s} ({s}-{s})\n", .{
+            version,
+            @tagName(builtin.target.cpu.arch),
+            @tagName(builtin.target.abi),
+        });
+        return;
+    }
+
+    // 1. 加载并校验配置
+    var ini_storage: ?[]u8 = null;
+    defer if (ini_storage) |b| gpa.free(b);
+
+    var cfg = config_mod.Config{};
+    if (cli.config_path) |p| {
+        ini_storage = try std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(config_mod.MAX_INI_BYTES));
+        cfg = try config_mod.Config.parseIni(ini_storage.?);
+    }
+    if (cli.s32_shift_override) |sh| cfg.s32_shift = sh;
+    if (cli.keywords_override) |kp| cfg.keywords_file = kp;
+    if (cli.switch_mode) cfg.switch_mode = true;
+    if (cli.switch_keywords) |sk| cfg.switch_keywords = sk;
+    if (cli.ws_url_count > 0) {
+        for (0..cli.ws_url_count) |i| cfg.open_xiaoai_servers_buf[i] = cli.ws_urls[i];
+        cfg.open_xiaoai_server_count = cli.ws_url_count;
+    }
+    try cfg.validate();
+
+    if (cli.check_config) {
+        std.debug.print("config ok: alsa={s} s32_shift={d} gain={d:.2} servers={d}\n", .{
+            cfg.alsa_device, cfg.s32_shift, cfg.playback_gain, cfg.servers().len,
+        });
+        return;
+    }
+
+    std.debug.print("xiaoai-zig {s} starting ({s}-{s}, alsa={s}, shift={d})\n", .{
+        version,
+        @tagName(builtin.target.cpu.arch),
+        @tagName(builtin.target.abi),
+        cfg.alsa_device,
+        cfg.s32_shift,
     });
+
+    // 2. 三级自动探测并 mmap XZW1 权重与 XGF1 平坦图
+    var wpath_buf: [256]u8 = undefined;
+    var gpath_buf: [256]u8 = undefined;
+    const wpath = resolveModelAsset(io, cfg.weights_path, "kws_weights.bin", &wpath_buf) orelse {
+        std.debug.print("ERROR: kws_weights.bin not found in /usr/share/xiaoai-zig, /tmp/xiaoai-zig, or build/packed\n", .{});
+        return error.ModelNotFound;
+    };
+    const gpath = resolveModelAsset(io, cfg.graph_path, "kws_graph.flat.bin", &gpath_buf) orelse {
+        std.debug.print("ERROR: kws_graph.flat.bin not found\n", .{});
+        return error.ModelNotFound;
+    };
+    std.debug.print("loading KWS model: weights={s}, graph={s}\n", .{ wpath, gpath });
+
+    const wmap = try mmapReadOnly(io, wpath);
+    defer std.posix.munmap(wmap);
+    var wz = try weights_mod.Weights.parse(wmap, gpa);
+    defer wz.deinit();
+
+    const gmap = try mmapReadOnly(io, gpath);
+    defer std.posix.munmap(gmap);
+    var zf = try zipformer_mod.Zipformer.init(gmap, &wz, gpa);
+    defer zf.deinit();
+
+    // 加载唤醒词表（优先外部 keywords_file，否则内嵌 14 行 LX06 词表）
+    var kw_owned: ?[]u8 = null;
+    defer if (kw_owned) |b| gpa.free(b);
+    const kw_text: []const u8 = if (cfg.keywords_file.len > 0) blk: {
+        kw_owned = try std.Io.Dir.cwd().readFileAlloc(io, cfg.keywords_file, gpa, .limited(64 << 10));
+        break :blk kw_owned.?;
+    } else decoder_mod.DEFAULT_KEYWORDS_TXT;
+
+    var cg = try decoder_mod.ContextGraph.init(gpa, cfg.kws_score, cfg.kws_threshold);
+    defer cg.deinit(gpa);
+    try cg.buildFromText(gpa, kw_text);
+    var kws_dec = decoder_mod.KeywordDecoder.init();
+    var chunker = zipformer_mod.FbankChunker{};
+
+    // 3. 初始化 DSP 流水线（启动期一次性分配，热路径零分配）
+    const ring_backing = try gpa.alloc(u8, 2 << 20); // 2 MiB SPSC 环形缓冲
+    defer gpa.free(ring_backing);
+    var cap = try capture_mod.ArecordCapture.init(.{
+        .alsa_device = cfg.alsa_device,
+        .s32_shift = cfg.s32_shift,
+    }, ring_backing);
+
+    var decim = try gpa.create(resample_mod.Lx06Decimator48To16);
+    defer gpa.destroy(decim);
+    decim.* = resample_mod.Lx06Decimator48To16.init(cfg.s32_shift);
+
+    var bf = try gpa.create(beamformer_mod.Lx06SpatialBeamformer);
+    defer gpa.destroy(bf);
+    bf.* = beamformer_mod.Lx06SpatialBeamformer.init();
+
+    var kws_aec = try aec_agc_mod.SubbandAec.init(gpa);
+    defer kws_aec.deinit(gpa);
+    var kws_agc = aec_agc_mod.KwsAgc{};
+
+    // 4. 初始化 LX06 系统控制、路由与双协议会话状态
+    var native_mon = lx06_mod.NativeWakeMonitor{};
+    var led = lx06_mod.LedController{};
+    var aplay = lx06_mod.AplayPlayer.init(.{ .playback_gain = cfg.playback_gain });
+    defer aplay.stop();
+
+    var router = router_mod.Router{
+        .exit_playback_threshold = cfg.exit_playback_threshold,
+        .default_backend = if (cfg.doubao_api_key.len > 0) .doubao_o2 else .open_xiaoai_chat,
+    };
+    var o2_sess = doubao_mod.Session.init(.{
+        .api_key = cfg.doubao_api_key,
+        .app_key = cfg.doubao_appkey,
+        .voice = cfg.doubao_voice,
+        .bot_name = cfg.doubao_bot_name,
+        .system_role = cfg.doubao_system_role,
+        .speaking_style = cfg.doubao_speaking_style,
+        .end_smooth_window_ms = cfg.doubao_end_smooth_window_ms,
+        .websearch_api_key = cfg.doubao_websearch_api_key,
+        .websearch_type = cfg.doubao_websearch_type,
+    }, nowMs(io));
+    var ox_client = open_xiaoai_mod.Client{
+        .servers = cfg.servers(),
+        .switch_mode = cfg.switch_mode,
+        .switch_keywords = cfg.switch_keywords,
+    };
+
+    // 5. 拉起 arecord 子进程进入实时 90ms 主循环
+    try cap.start(io);
+    defer cap.stop();
+
+    const raw_chunk_s32 = try gpa.alloc(i32, capture_mod.CHUNK_FRAMES_48K * capture_mod.NATIVE_CHANNELS);
+    defer gpa.free(raw_chunk_s32);
+    const raw_chunk = std.mem.sliceAsBytes(raw_chunk_s32);
+    var pcm16_8ch: [1440 * 8]i16 = undefined;
+    var kws_mono: [1440]i16 = undefined;
+    var lag0_mic: [1440]i16 = undefined;
+    var ref_ch7: [1440]i16 = undefined;
+    var aec_out: [1440]i16 = undefined;
+    var fb_chunk: [zipformer_mod.CHUNK_SIZE * fbank_mod.NUM_BINS]f32 = undefined;
+
+    var aec_cooldown_chunks: u8 = 0;
+    var last_poll_ms: u64 = 0;
+    var last_diag_ms: u64 = nowMs(io);
+    var chunks_processed: u64 = 0;
+
+    std.debug.print("xiaoai-zig ready (keywords={d}, kws_only={any}, ox_servers={d})\n", .{
+        cg.num_keywords, cli.kws_only, ox_client.servers.len,
+    });
+
+    while (true) {
+        const t_now = nowMs(io);
+
+        // 每 30ms 轮询一次 /tmp/log/messages 监听原生「小爱同学」唤醒
+        if (t_now -| last_poll_ms >= lx06_mod.NATIVE_POLL_MS) {
+            last_poll_ms = t_now;
+            if (native_mon.pollFile(io, t_now) == .wake) {
+                const eff = router.onNativeXiaoAiWake(t_now);
+                if (eff.interrupt_playback) _ = aplay.interrupt();
+                if (eff.cancel_cloud_response) o2_sess.cancelResponse();
+                if (eff.native_led_takeover) _ = led.nativeTakeover(io);
+                zf.reset();
+                kws_dec.reset();
+                chunker.reset();
+                std.debug.print("[native] xiaoai wake detected -> yielded for 2s\n", .{});
+            }
+            router.tick(t_now);
+        }
+
+        if (!cap.readChunk48k(raw_chunk)) {
+            std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+            continue;
+        }
+        chunks_processed += 1;
+
+        // 48k/8ch/S32 -> 16k/8ch/S16（ch7 取高 16 位 >>16）
+        const out_frames = decim.process(raw_chunk_s32, &pcm16_8ch);
+        if (out_frames == 0) continue;
+
+        const ref_playing = aec_agc_mod.extractKwsAecPair(
+            pcm16_8ch[0 .. out_frames * 8],
+            lag0_mic[0..out_frames],
+            ref_ch7[0..out_frames],
+        );
+        if (ref_playing) {
+            aec_cooldown_chunks = 8; // 停播后继续消尾 ~720ms（audit D.2）
+        } else if (aec_cooldown_chunks > 0) {
+            aec_cooldown_chunks -= 1;
+        }
+
+        // 12 向波束成形（自播报期间冻结 TV 方向追踪）
+        _ = bf.process(pcm16_8ch[0 .. out_frames * 8], 8, ref_playing, kws_mono[0..out_frames]);
+
+        // 播放中启用 SubbandAec（lag-0 六麦平均 vs ch7 回采）覆写 KWS 通路
+        if (ref_playing or aec_cooldown_chunks > 0) {
+            kws_aec.process(lag0_mic[0..out_frames], ref_ch7[0..out_frames], aec_out[0..out_frames]);
+            @memcpy(kws_mono[0..out_frames], aec_out[0..out_frames]);
+        }
+
+        // KWS 专用因果 AGC（首字零削波）
+        if (cfg.kws_agc) {
+            kws_agc.process(kws_mono[0..out_frames]);
+        }
+
+        // 原生让位 2s 窗内不喂 KWS
+        if (!native_mon.isBlocked(t_now)) {
+            var fed: usize = 0;
+            while (fed < out_frames) {
+                fed += chunker.acceptPcmS16(kws_mono[fed..out_frames]);
+                while (chunker.popChunk(&fb_chunk)) {
+                    const enc_out = try zf.runEncoderChunk(&fb_chunk);
+                    if (try kws_dec.decodeFrames(&zf, enc_out, &cg)) |hit| {
+                        std.debug.print("[kws] HIT @{s} score={d:.3} frame={d}\n", .{
+                            hit.phrase, hit.score, hit.frame_offset,
+                        });
+                        if (!cli.kws_only) {
+                            const eff = router.onKwsHit(hit, t_now);
+                            if (eff.interrupt_playback) _ = aplay.interrupt();
+                            if (eff.cancel_cloud_response) o2_sess.cancelResponse();
+                            if (eff.led_mode) |lm| led.setMode(io, lm);
+                            if (eff.switch_open_xiaoai) _ = ox_client.activeUrl();
+                        }
+                    }
+                }
+            }
+        }
+
+        if (cli.kws_diagnostics and t_now -| last_diag_ms >= 5000) {
+            last_diag_ms = t_now;
+            std.debug.print("[diag] chunks={d} overruns={d} tv_mode={any} dir={d} aec_db={d:.1} agc_gain={d:.2}\n", .{
+                chunks_processed,
+                cap.overruns.load(.monotonic),
+                bf.tv_mode,
+                bf.active_dir,
+                kws_aec.reductionDb(),
+                kws_agc.gain,
+            });
+        }
+    }
 }

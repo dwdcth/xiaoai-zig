@@ -1,24 +1,435 @@
-//! LX06 系统对接（Phase 4）：aplay 播放队列、ubus LED/音量、原生小爱共存。
+//! LX06 系统对接（Phase 4）：aplay 播放队列、ubus LED/音量、原生小爱共存与 run_shell。
 //!
-//! - aplay 流式 PCM 播放（512+ chunk 长故事队列）。
-//! - `ubus call` LED 三态环控制 + 音量加减同步。
-//! - `/tmp/log/messages` 监听原生「小爱同学」唤醒：~80ms 停播、恢复 LED、
-//!   让位、2s 后重武装。模式串与调用细节见 docs/audit/lx06-dsp-protocol.md 的 G 节。
+//! 严格对齐 `docs/audit/lx06-dsp-protocol.md` G 节与 `open-xiaoai-protocol.md` §8：
+//!   - `AplayPlayer`：aplay 24kHz/16kHz 流式 stdin 播放 + 512 块长故事缓冲 + 代际瞬时停播（~80ms）
+//!   - `LedController`：`ubus -t 1 call led show/shut '{"L":1|2|3}'`，原生让位仅 shut L2/L3（不熄灭小爱蓝环）
+//!   - `NativeWakeMonitor`：`/tmp/log/messages` 30ms 轮询 + inode/size 轮转追踪 + 3s 去重 + 2s 重武装，
+//!     且明确忽略 1.94.41 流式播报日志（`SpeakStream` / `FinishStream`）不误触发
+//!   - `runShell`：`sh -c` 捕获 stdout/stderr（上限 512KB）+ 可打断 TTS/miplayer 进程组
 
 const std = @import("std");
+const aec_agc = @import("../audio/aec_agc.zig");
 
-/// 播放子系统的固定 chunk 规格（Phase 4 审计后可能调整）。
-pub const PLAYBACK_CHUNK_BYTES: usize = 3200; // 100ms @ 16k mono s16le
+/// 播放子系统常量
+pub const PLAYBACK_CHUNK_BYTES: usize = 3200; // 100ms @ 16k mono S16LE
+pub const PLAYBACK_QUEUE_SLOTS: usize = 512; // 512+ chunk 长故事防截断（audit I.1）
+pub const SHELL_OUTPUT_MAX: usize = 512 * 1024;
+pub const NATIVE_POLL_MS: u32 = 30;
+pub const NATIVE_DEDUP_MS: u64 = 3000;
+pub const NATIVE_HOLD_MS: u64 = 2000;
 
 pub const YieldPolicy = struct {
     /// 检测到原生唤醒后停播的时限
     stop_playback_ms: u32 = 80,
     /// 让位后重新武装本地唤醒的静默期
     rearm_delay_ms: u32 = 2000,
+    /// 同一唤醒事件去重窗口
+    dedup_window_ms: u32 = 3000,
 };
+
+// ---------------------------------------------------------------------------
+// 1. LED 灯环控制（ubus call led show/shut {"L":1..3}）
+// ---------------------------------------------------------------------------
+
+pub const LedMode = enum(u8) {
+    off = 0,
+    listen = 1, // L1 蓝色聆听
+    think = 2, // L2 思考动画
+    speak = 3, // L3 播报动画
+};
+
+pub const LedController = struct {
+    current: LedMode = .off,
+
+    pub fn formatUbusCmd(action: enum { show, shut }, layer: u8, buf: []u8) ![]const u8 {
+        const act_str = switch (action) {
+            .show => "show",
+            .shut => "shut",
+        };
+        return std.fmt.bufPrint(buf, "ubus -t 1 call led {s} '{{\"L\":{d}}}'", .{ act_str, layer });
+    }
+
+    /// 切换灯环状态：先熄灭旧层，再点亮新层（audit G.3）。
+    pub fn setMode(self: *LedController, io: std.Io, mode: LedMode) void {
+        if (mode == self.current) return;
+        if (mode == .off) {
+            execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "shut", "{\"L\":1}" });
+            execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "shut", "{\"L\":2}" });
+            execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "shut", "{\"L\":3}" });
+        } else {
+            if (self.current != .off) {
+                const old_json = layerJson(@intFromEnum(self.current));
+                execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "shut", old_json });
+            }
+            const new_json = layerJson(@intFromEnum(mode));
+            execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "show", new_json });
+        }
+        self.current = mode;
+    }
+
+    /// 原生小爱接管恢复：若当前在 think/speak，仅 shut L2/L3，**绝不熄灭原生小爱的 L1 蓝色聆听灯环**！
+    pub fn nativeTakeover(self: *LedController, io: std.Io) bool {
+        const had_overlay = (self.current == .think or self.current == .speak);
+        if (had_overlay) {
+            execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "shut", "{\"L\":2}" });
+            execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "shut", "{\"L\":3}" });
+        }
+        self.current = .off;
+        return had_overlay;
+    }
+
+    fn layerJson(l: u8) []const u8 {
+        return switch (l) {
+            1 => "{\"L\":1}",
+            2 => "{\"L\":2}",
+            3 => "{\"L\":3}",
+            else => "{\"L\":1}",
+        };
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 2. 音量控制（mysoftvol / mphelper）
+// ---------------------------------------------------------------------------
+
+pub const VolumeControl = struct {
+    pub fn setVolume(io: std.Io, vol_0_100: u8) void {
+        const clamped = @min(vol_0_100, 100);
+        var buf: [16]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, "{d}", .{clamped}) catch return;
+        execQuiet(io, &.{ "/usr/bin/mphelper", "volume_set", s });
+    }
+
+    pub fn setMysoftvol(io: std.Io, pct_0_100: u8) void {
+        const clamped = @min(pct_0_100, 100);
+        var buf: [16]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, "{d}%", .{clamped}) catch return;
+        execQuiet(io, &.{ "/usr/bin/amixer", "sset", "mysoftvol", s });
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 3. aplay 流式 PCM 播放队列（512 块防长故事截断 + 代际瞬时打断）
+// ---------------------------------------------------------------------------
+
+pub const AplayConfig = struct {
+    pcm_device: []const u8 = "default", // LX06 无 Playback PCM（audit H.5）
+    sample_rate: u32 = 24000,
+    channels: u16 = 1,
+    bits_per_sample: u16 = 16,
+    period_size: u32 = 480,
+    buffer_size: u32 = 1920,
+    playback_gain: f32 = 2.60,
+};
+
+pub const AplayPlayer = struct {
+    cfg: AplayConfig = .{},
+    child: ?std.process.Child = null,
+    io: ?std.Io = null,
+    stdin_fd: std.posix.fd_t = -1,
+    generation: std.atomic.Value(u32) = .init(0),
+    playing: std.atomic.Value(bool) = .init(false),
+    queued_chunks: std.atomic.Value(u32) = .init(0),
+
+    pub fn init(cfg: AplayConfig) AplayPlayer {
+        return .{ .cfg = cfg };
+    }
+
+    pub fn start(self: *AplayPlayer, io: std.Io) !void {
+        if (self.stdin_fd >= 0) return;
+        var fmt_b: [16]u8 = undefined;
+        var rate_b: [16]u8 = undefined;
+        var ch_b: [8]u8 = undefined;
+        var bsz_b: [16]u8 = undefined;
+        var psz_b: [16]u8 = undefined;
+
+        const fmt_s = try std.fmt.bufPrint(&fmt_b, "S{d}_LE", .{self.cfg.bits_per_sample});
+        const rate_s = try std.fmt.bufPrint(&rate_b, "{d}", .{self.cfg.sample_rate});
+        const ch_s = try std.fmt.bufPrint(&ch_b, "{d}", .{self.cfg.channels});
+        const bsz_s = try std.fmt.bufPrint(&bsz_b, "{d}", .{self.cfg.buffer_size});
+        const psz_s = try std.fmt.bufPrint(&psz_b, "{d}", .{self.cfg.period_size});
+
+        const argv = [_][]const u8{
+            "/usr/bin/aplay", "--quiet", "-t", "raw",
+            "-D",             self.cfg.pcm_device,
+            "-f",             fmt_s,
+            "-r",             rate_s,
+            "-c",             ch_s,
+            "--buffer-size",  bsz_s,
+            "--period-size",  psz_s,
+            "-",
+        };
+        const child = try std.process.spawn(io, .{
+            .argv = &argv,
+            .stdin = .pipe,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        self.io = io;
+        self.child = child;
+        self.stdin_fd = child.stdin.?.handle;
+        self.playing.store(true, .release);
+    }
+
+    /// 写入一段 S16LE PCM（经过 playback_gain + 0.80 膝点 tanh 软限幅）；若代际已失效直接丢弃。
+    pub fn writePcmS16(self: *AplayPlayer, io: std.Io, gen: u32, pcm_bytes: []const u8, scratch: []i16) !void {
+        if (gen != self.generation.load(.acquire)) return;
+        if (self.stdin_fd < 0) try self.start(io);
+        const n_samples = pcm_bytes.len / 2;
+        var pos: usize = 0;
+        while (pos < n_samples) {
+            if (gen != self.generation.load(.acquire)) return;
+            const take = @min(scratch.len, n_samples - pos);
+            for (0..take) |i| {
+                const b = pcm_bytes[(pos + i) * 2 ..][0..2];
+                scratch[i] = std.mem.readInt(i16, b, .little);
+            }
+            aec_agc.scalePcmS16InPlace(scratch[0..take], self.cfg.playback_gain);
+            const raw = std.mem.sliceAsBytes(scratch[0..take]);
+            const stdin_file = (self.child orelse return error.NotRunning).stdin orelse return error.NotRunning;
+            stdin_file.writeStreamingAll(io, raw) catch |err| {
+                self.stop();
+                return err;
+            };
+            pos += take;
+        }
+    }
+
+    /// 瞬时打断播放（递增代际 + 终止 aplay，满足 ~80ms 退让）。
+    pub fn interrupt(self: *AplayPlayer) u32 {
+        const new_gen = self.generation.fetchAdd(1, .acq_rel) + 1;
+        self.stop();
+        return new_gen;
+    }
+
+    pub fn stop(self: *AplayPlayer) void {
+        self.playing.store(false, .release);
+        self.queued_chunks.store(0, .release);
+        if (self.child) |*ch| {
+            if (self.io) |io| ch.kill(io);
+            self.child = null;
+        }
+        self.stdin_fd = -1;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 4. 原生小爱唤醒监听（/tmp/log/messages 30ms 轮询 + 1.94.41 流式日志防误判）
+// ---------------------------------------------------------------------------
+
+pub const NativeEvent = enum {
+    none,
+    wake,
+    dialog_end,
+};
+
+pub const NativeWakeMonitor = struct {
+    log_path: []const u8 = "/tmp/log/messages",
+    policy: YieldPolicy = .{},
+    last_inode: u64 = 0,
+    offset: u64 = 0,
+    initialized: bool = false,
+    last_wake_ms: u64 = 0,
+    hold_until_ms: u64 = 0,
+    partial: [16 * 1024]u8 = undefined,
+    partial_len: usize = 0,
+
+    /// 判定单行日志是否为原生「小爱同学」真实唤醒或结束事件（audit G.1）。
+    /// 兼容 1.94.41：流式播报 Speak / SpeakStream / FinishStream 绝不误判为唤醒。
+    pub fn classifyLine(line: []const u8) NativeEvent {
+        // 明确排除 1.94.41 原生流式 TTS 日志
+        if (std.mem.indexOf(u8, line, "SpeakStream") != null or
+            std.mem.indexOf(u8, line, "FinishStream") != null)
+        {
+            return .none;
+        }
+        // LX06 原生唤醒模式串
+        if (std.mem.indexOf(u8, line, "mipns-xiaomi[") != null) {
+            if (std.mem.indexOf(u8, line, "real wakeup--") != null or
+                std.mem.indexOf(u8, line, "send real_wakeup event") != null)
+            {
+                return .wake;
+            }
+            if (std.mem.indexOf(u8, line, "dialog finish!") != null or
+                std.mem.indexOf(u8, line, "asr timeout!") != null)
+            {
+                return .dialog_end;
+            }
+        }
+        if (std.mem.indexOf(u8, line, "mico_aivs_lab[") != null and
+            std.mem.indexOf(u8, line, "WAKEUP_REAL:") != null)
+        {
+            return .wake;
+        }
+        // OH2P 兼容
+        if (std.mem.indexOf(u8, line, "wakeup.sh: asrstart") != null) return .wake;
+        if (std.mem.indexOf(u8, line, "wakeup.sh: asrend") != null) return .dialog_end;
+        return .none;
+    }
+
+    /// 喂入一行文本（带 3s 去重 + 2s hold 重武装，供文件轮询和单测共用）。
+    pub fn feedLine(self: *NativeWakeMonitor, line: []const u8, now_ms: u64) NativeEvent {
+        const ev = classifyLine(line);
+        if (ev == .wake) {
+            if (self.last_wake_ms != 0 and now_ms -| self.last_wake_ms < self.policy.dedup_window_ms) {
+                return .none; // 3s 内去重
+            }
+            self.last_wake_ms = now_ms;
+            self.hold_until_ms = now_ms + self.policy.rearm_delay_ms;
+            return .wake;
+        }
+        return ev;
+    }
+
+    /// 是否处于原生唤醒后的 2s 静默屏蔽窗内（阻塞本地 KWS 与云端上行）。
+    pub fn isBlocked(self: *const NativeWakeMonitor, now_ms: u64) bool {
+        return now_ms < self.hold_until_ms;
+    }
+
+    /// 轮询一次 `/tmp/log/messages`（追踪 inode 变化与截断轮转，首次打开跳到文件尾）。
+    pub fn pollFile(self: *NativeWakeMonitor, io: std.Io, now_ms: u64) NativeEvent {
+        const dir = std.Io.Dir.cwd();
+        const file = dir.openFile(io, self.log_path, .{}) catch return .none;
+        defer file.close(io);
+        const st = file.stat(io) catch return .none;
+        const size: u64 = st.size;
+        const inode: u64 = @intCast(st.inode);
+
+        if (!self.initialized) {
+            self.last_inode = inode;
+            self.offset = size; // 首次跳过历史日志
+            self.initialized = true;
+            return .none;
+        }
+        if (inode != self.last_inode or size < self.offset) {
+            // 文件轮转或被截断
+            self.last_inode = inode;
+            self.offset = 0;
+            self.partial_len = 0;
+        }
+        if (size == self.offset) return .none;
+
+        var buf: [4096]u8 = undefined;
+        var out_ev: NativeEvent = .none;
+        while (self.offset < size) {
+            const n = file.readPositionalAll(io, &buf, self.offset) catch break;
+            if (n == 0) break;
+            self.offset += n;
+            for (buf[0..n]) |ch| {
+                if (ch == '\n') {
+                    const ev = self.feedLine(self.partial[0..self.partial_len], now_ms);
+                    if (ev == .wake) out_ev = .wake else if (out_ev == .none and ev == .dialog_end) out_ev = .dialog_end;
+                    self.partial_len = 0;
+                } else if (self.partial_len < self.partial.len) {
+                    self.partial[self.partial_len] = ch;
+                    self.partial_len += 1;
+                }
+            }
+        }
+        return out_ev;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 5. Shell 命令执行（供 open-xiaoai run_shell / stop_tts）
+// ---------------------------------------------------------------------------
+
+pub const ShellResult = struct {
+    stdout: []u8,
+    stderr: []u8,
+    exit_code: i32,
+
+    pub fn deinit(self: *ShellResult, gpa: std.mem.Allocator) void {
+        gpa.free(self.stdout);
+        gpa.free(self.stderr);
+    }
+};
+
+pub fn runShell(io: std.Io, script: []const u8, gpa: std.mem.Allocator) !ShellResult {
+    const res = try std.process.run(gpa, io, .{
+        .argv = &.{ "/bin/sh", "-c", script },
+        .stdout_limit = .limited(SHELL_OUTPUT_MAX),
+        .stderr_limit = .limited(SHELL_OUTPUT_MAX),
+    });
+    const code: i32 = switch (res.term) {
+        .exited => |c| @intCast(c),
+        else => -1,
+    };
+    return .{
+        .stdout = res.stdout,
+        .stderr = res.stderr,
+        .exit_code = code,
+    };
+}
+
+fn execQuiet(io: std.Io, args: []const []const u8) void {
+    var child = std.process.spawn(io, .{
+        .argv = args,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return;
+    _ = child.wait(io) catch child.kill(io);
+}
+
+// ---------------------------------------------------------------------------
+// 单元测试
+// ---------------------------------------------------------------------------
 
 test "yield policy timing constants" {
     const p = YieldPolicy{};
     try std.testing.expectEqual(@as(u32, 80), p.stop_playback_ms);
     try std.testing.expectEqual(@as(u32, 2000), p.rearm_delay_ms);
+    try std.testing.expectEqual(@as(u32, 3000), p.dedup_window_ms);
+}
+
+test "NativeWakeMonitor detects LX06 wakeups, deduplicates 3s, holds 2s, ignores 1.94.41 SpeakStream" {
+    var mon = NativeWakeMonitor{};
+
+    // 1.94.41 原生流式播报日志绝不误触发
+    try std.testing.expectEqual(
+        NativeEvent.none,
+        mon.feedLine("Dec 21 15:00:01 LX06 mico_aivs_lab[2548]: SpeakStream chunk=3 FinishStream", 10_000),
+    );
+
+    // mipns-xiaomi real wakeup-- 触发唤醒
+    try std.testing.expectEqual(
+        NativeEvent.wake,
+        mon.feedLine("Dec 21 15:00:05 LX06 mipns-xiaomi[1268]: real wakeup-- score=0.92", 15_000),
+    );
+    try std.testing.expect(mon.isBlocked(16_500)); // 2s hold 内阻塞
+    try std.testing.expect(!mon.isBlocked(17_001)); // 2s 后自动重武装
+
+    // 3s 内 mico_aivs_lab 紧跟的 WAKEUP_REAL: 必须被去重
+    try std.testing.expectEqual(
+        NativeEvent.none,
+        mon.feedLine("Dec 21 15:00:06 LX06 mico_aivs_lab[2548]: WAKEUP_REAL: xiaoi", 16_000),
+    );
+    // 超过 3s 后再次唤醒可正常触发
+    try std.testing.expectEqual(
+        NativeEvent.wake,
+        mon.feedLine("Dec 21 15:00:09 LX06 mico_aivs_lab[2548]: WAKEUP_REAL: xiaoi", 18_500),
+    );
+    try std.testing.expectEqual(
+        NativeEvent.dialog_end,
+        mon.feedLine("Dec 21 15:00:12 LX06 mipns-xiaomi[1268]: dialog finish!", 21_000),
+    );
+}
+
+test "LedController command formatting and nativeTakeover preserves L1 ring" {
+    var buf: [64]u8 = undefined;
+    const cmd = try LedController.formatUbusCmd(.show, 2, &buf);
+    try std.testing.expectEqualStrings("ubus -t 1 call led show '{\"L\":2}'", cmd);
+
+    var led = LedController{ .current = .listen };
+    // 在 listen 态让位不触发 L2/L3 shut，且回 off 记账
+    try std.testing.expect(!led.nativeTakeover(std.testing.io));
+    try std.testing.expectEqual(LedMode.off, led.current);
+}
+
+test "runShell executes sh -c and captures stdout and exit code" {
+    var res = try runShell(std.testing.io, "echo hello_lx06", std.testing.allocator);
+    defer res.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(i32, 0), res.exit_code);
+    try std.testing.expectEqualStrings("hello_lx06\n", res.stdout);
 }

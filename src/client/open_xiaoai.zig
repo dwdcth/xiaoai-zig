@@ -1,19 +1,556 @@
 //! open-xiaoai 服务端 WebSocket 客户端（Phase 4）。
 //!
-//! 协议契约见 docs/audit/open-xiaoai-protocol.md：
-//! 音频上行/下行帧格式、RPC 信封、播放状态上报、音乐联动、-switch 多服务端。
-//! Phase 4 用 std.Io.net + std.crypto.Tls 实现，零 OpenSSL。
+//! 严格对齐 `docs/audit/open-xiaoai-protocol.md` 与勘误 #7：
+//!   - 根路径 WebSocket（默认 `:4399`），URL query `?u=&p=` / `?username=&password=` 提取 HTTP Basic Auth
+//!   - 单键顶层信封：`{"Request":...}` / `{"Response":...}` / `{"Event":...}` / `{"Stream":...}`
+//!   - **勘误 #7**：`Stream` 走 WebSocket **Binary 帧**，但载荷仍是 **JSON 文本，音频 base64 在 `bytes` 字段**！
+//!   - 完整支持 9 个客户端 RPC command（`get_version`/`run_shell`/`stop_tts`/`start_play`/`stop_play`/
+//!     `start_recording`/`stop_recording`/`continue_dialog`/`finish_dialog`）
+//!   - 完整支持 `-switch` 多服务端语音切换（默认切换词 `小智模式,对话模式`）与 1s→30s 指数退避
 
 const std = @import("std");
+const lx06 = @import("../system/lx06.zig");
 
-pub const Client = struct {
-    server_url: []const u8,
+pub const CLIENT_VERSION = "1.0.0";
+pub const DEFAULT_PORT: u16 = 4399;
+pub const BACKOFF_MIN_MS: u32 = 1000;
+pub const BACKOFF_MAX_MS: u32 = 30000;
 
-    // TODO(Phase 4): connect/handshake、RPC 信封收发、音频上下行、
-    //                播放状态上报、音乐指令集、多服务端热切换。
+// ---------------------------------------------------------------------------
+// 1. URL 解析与 HTTP Basic Auth 提取
+// ---------------------------------------------------------------------------
+
+pub const ParsedWsUrl = struct {
+    tls: bool,
+    host: []const u8,
+    port: u16,
+    path: []const u8,
+    username: []const u8 = "",
+    password: []const u8 = "",
 };
 
+pub fn parseWsUrl(url: []const u8) !ParsedWsUrl {
+    var tls = false;
+    var rest = url;
+    if (std.mem.startsWith(u8, rest, "ws://")) {
+        rest = rest[5..];
+    } else if (std.mem.startsWith(u8, rest, "wss://")) {
+        tls = true;
+        rest = rest[6..];
+    } else return error.InvalidScheme;
+
+    // 拆分 query（本地提取凭据，不发给服务端）
+    var query: []const u8 = "";
+    if (std.mem.indexOfScalar(u8, rest, '?')) |qi| {
+        query = rest[qi + 1 ..];
+        rest = rest[0..qi];
+    }
+
+    var path: []const u8 = "/";
+    if (std.mem.indexOfScalar(u8, rest, '/')) |si| {
+        path = rest[si..];
+        rest = rest[0..si];
+    }
+
+    var host = rest;
+    var port: u16 = if (tls) 443 else DEFAULT_PORT;
+    if (std.mem.lastIndexOfScalar(u8, rest, ':')) |ci| {
+        host = rest[0..ci];
+        port = try std.fmt.parseInt(u16, rest[ci + 1 ..], 10);
+    }
+    if (host.len == 0) return error.MissingHost;
+
+    var user: []const u8 = "";
+    var pass: []const u8 = "";
+    var qit = std.mem.splitScalar(u8, query, '&');
+    while (qit.next()) |kv| {
+        const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+        const k = kv[0..eq];
+        const v = kv[eq + 1 ..];
+        if (std.mem.eql(u8, k, "u") or std.mem.eql(u8, k, "username")) user = v
+        else if (std.mem.eql(u8, k, "p") or std.mem.eql(u8, k, "password")) pass = v;
+    }
+
+    return .{
+        .tls = tls,
+        .host = host,
+        .port = port,
+        .path = path,
+        .username = user,
+        .password = pass,
+    };
+}
+
+/// 生成 `Basic <base64(user:pass)>`（若无凭据返回 null）。
+pub fn formatBasicAuth(user: []const u8, pass: []const u8, out_buf: []u8) !?[]const u8 {
+    if (user.len == 0 or pass.len == 0) return null;
+    var raw_buf: [256]u8 = undefined;
+    const raw = try std.fmt.bufPrint(&raw_buf, "{s}:{s}", .{ user, pass });
+    const enc_len = std.base64.standard.Encoder.calcSize(raw.len);
+    if (6 + enc_len > out_buf.len) return error.NoSpaceLeft;
+    @memcpy(out_buf[0..6], "Basic ");
+    _ = std.base64.standard.Encoder.encode(out_buf[6 .. 6 + enc_len], raw);
+    return out_buf[0 .. 6 + enc_len];
+}
+
+// ---------------------------------------------------------------------------
+// 2. RFC 6455 轻量 WebSocket 帧编解码（供 open-xiaoai 与 doubao_o2 复用）
+// ---------------------------------------------------------------------------
+
+pub const WsOpcode = enum(u4) {
+    cont = 0x0,
+    text = 0x1,
+    binary = 0x2,
+    close = 0x8,
+    ping = 0x9,
+    pong = 0xA,
+    _,
+};
+
+pub const WsFrame = struct {
+    fin: bool,
+    opcode: WsOpcode,
+    payload: []u8,
+};
+
+/// 编码客户端发送帧（RFC 6455 强制 MASK=1）。返回写入 `out` 的总字节数。
+pub fn encodeWsClientFrame(
+    opcode: WsOpcode,
+    payload: []const u8,
+    mask_key: [4]u8,
+    out: []u8,
+) !usize {
+    var pos: usize = 0;
+    const hdr_len: usize = 2 + (if (payload.len < 126) @as(usize, 0) else if (payload.len <= 0xFFFF) @as(usize, 2) else @as(usize, 8)) + 4;
+    if (hdr_len + payload.len > out.len) return error.NoSpaceLeft;
+
+    out[pos] = 0x80 | @as(u8, @intFromEnum(opcode));
+    pos += 1;
+    if (payload.len < 126) {
+        out[pos] = 0x80 | @as(u8, @intCast(payload.len));
+        pos += 1;
+    } else if (payload.len <= 0xFFFF) {
+        out[pos] = 0x80 | 126;
+        pos += 1;
+        std.mem.writeInt(u16, out[pos..][0..2], @intCast(payload.len), .big);
+        pos += 2;
+    } else {
+        out[pos] = 0x80 | 127;
+        pos += 1;
+        std.mem.writeInt(u64, out[pos..][0..8], @intCast(payload.len), .big);
+        pos += 8;
+    }
+    @memcpy(out[pos..][0..4], &mask_key);
+    pos += 4;
+    for (payload, 0..) |b, i| out[pos + i] = b ^ mask_key[i & 3];
+    return pos + payload.len;
+}
+
+/// 解码完整单帧（返回消耗字节数与帧视图；若带 mask 就地解掩码）。
+pub fn decodeWsFrame(buf: []u8) !struct { frame: WsFrame, consumed: usize } {
+    if (buf.len < 2) return error.IncompleteFrame;
+    const fin = (buf[0] & 0x80) != 0;
+    const opcode: WsOpcode = @enumFromInt(@as(u4, @truncate(buf[0] & 0x0F)));
+    const masked = (buf[1] & 0x80) != 0;
+    var plen: u64 = buf[1] & 0x7F;
+    var pos: usize = 2;
+    if (plen == 126) {
+        if (buf.len < pos + 2) return error.IncompleteFrame;
+        plen = std.mem.readInt(u16, buf[pos..][0..2], .big);
+        pos += 2;
+    } else if (plen == 127) {
+        if (buf.len < pos + 8) return error.IncompleteFrame;
+        plen = std.mem.readInt(u64, buf[pos..][0..8], .big);
+        pos += 8;
+    }
+    var mask_key: [4]u8 = .{ 0, 0, 0, 0 };
+    if (masked) {
+        if (buf.len < pos + 4) return error.IncompleteFrame;
+        @memcpy(&mask_key, buf[pos..][0..4]);
+        pos += 4;
+    }
+    const len_u: usize = @intCast(plen);
+    if (buf.len < pos + len_u) return error.IncompleteFrame;
+    const payload = buf[pos .. pos + len_u];
+    if (masked) {
+        for (payload, 0..) |*b, i| b.* ^= mask_key[i & 3];
+    }
+    return .{
+        .frame = .{ .fin = fin, .opcode = opcode, .payload = payload },
+        .consumed = pos + len_u,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 3. 单键 JSON 信封 + Binary JSON/base64 Stream 编解码（勘误 #7）
+// ---------------------------------------------------------------------------
+
+pub const PlayingState = enum {
+    Playing,
+    Paused,
+    Idle,
+};
+
+pub fn formatUuidV4(seed: u64, out: *[36]u8) []const u8 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    var b: [16]u8 = undefined;
+    prng.random().bytes(&b);
+    b[6] = (b[6] & 0x0F) | 0x40;
+    b[8] = (b[8] & 0x3F) | 0x80;
+    const hex = "0123456789abcdef";
+    const groups = [_]usize{ 4, 2, 2, 2, 6 };
+    var p: usize = 0;
+    var bi: usize = 0;
+    for (groups, 0..) |g, gi| {
+        if (gi > 0) {
+            out[p] = '-';
+            p += 1;
+        }
+        for (0..g) |_| {
+            out[p] = hex[b[bi] >> 4];
+            out[p + 1] = hex[b[bi] & 0x0F];
+            p += 2;
+            bi += 1;
+        }
+    }
+    return out[0..36];
+}
+
+pub fn encodeResponseOk(id: []const u8, out: []u8) ![]const u8 {
+    return std.fmt.bufPrint(out, "{{\"Response\":{{\"id\":\"{s}\",\"code\":0,\"msg\":\"success\"}}}}", .{id});
+}
+
+pub fn encodeResponseErr(id: []const u8, msg: []const u8, out: []u8) ![]const u8 {
+    return std.fmt.bufPrint(out, "{{\"Response\":{{\"id\":\"{s}\",\"code\":-1,\"msg\":\"{s}\"}}}}", .{ id, msg });
+}
+
+pub fn encodeResponseDataRaw(id: []const u8, raw_json_data: []const u8, out: []u8) ![]const u8 {
+    return std.fmt.bufPrint(out, "{{\"Response\":{{\"id\":\"{s}\",\"data\":{s}}}}}", .{ id, raw_json_data });
+}
+
+pub fn encodeEventKws(id: []const u8, keyword: []const u8, out: []u8) ![]const u8 {
+    return std.fmt.bufPrint(
+        out,
+        "{{\"Event\":{{\"id\":\"{s}\",\"event\":\"kws\",\"data\":{{\"Type\":\"Keyword\",\"Keyword\":\"{s}\"}}}}}}",
+        .{ id, keyword },
+    );
+}
+
+pub fn encodeEventPlaying(id: []const u8, st: PlayingState, out: []u8) ![]const u8 {
+    return std.fmt.bufPrint(
+        out,
+        "{{\"Event\":{{\"id\":\"{s}\",\"event\":\"playing\",\"data\":\"{s}\"}}}}",
+        .{ id, @tagName(st) },
+    );
+}
+
+/// 编码 Stream（用于 WebSocket **Binary 帧**，内容仍是 JSON + base64 `bytes`，勘误 #7）。
+pub fn encodeStreamJson(id: []const u8, tag: []const u8, raw_bytes: []const u8, gpa: std.mem.Allocator) ![]u8 {
+    const b64_len = std.base64.standard.Encoder.calcSize(raw_bytes.len);
+    const b64 = try gpa.alloc(u8, b64_len);
+    defer gpa.free(b64);
+    _ = std.base64.standard.Encoder.encode(b64, raw_bytes);
+    return std.fmt.allocPrint(
+        gpa,
+        "{{\"Stream\":{{\"id\":\"{s}\",\"tag\":\"{s}\",\"bytes\":\"{s}\"}}}}",
+        .{ id, tag, b64 },
+    );
+}
+
+pub const DecodedStream = struct {
+    tag: []u8,
+    bytes: []u8,
+
+    pub fn deinit(self: *DecodedStream, gpa: std.mem.Allocator) void {
+        gpa.free(self.tag);
+        gpa.free(self.bytes);
+    }
+};
+
+/// 解码 Binary 帧中的 Stream JSON 并把 base64 `bytes` 还原为裸 PCM。
+pub fn decodeStreamJson(json_bytes: []const u8, gpa: std.mem.Allocator) !DecodedStream {
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_bytes, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const st_val = root.get("Stream") orelse return error.MissingStreamKey;
+    const st_obj = st_val.object;
+    const tag_str = (st_obj.get("tag") orelse return error.MissingTag).string;
+    const b64_str = (st_obj.get("bytes") orelse return error.MissingBytes).string;
+
+    const dec_len = try std.base64.standard.Decoder.calcSizeForSlice(b64_str);
+    const pcm = try gpa.alloc(u8, dec_len);
+    errdefer gpa.free(pcm);
+    try std.base64.standard.Decoder.decode(pcm, b64_str);
+
+    const tag_copy = try gpa.dupe(u8, tag_str);
+    return .{ .tag = tag_copy, .bytes = pcm };
+}
+
+// ---------------------------------------------------------------------------
+// 4. 9 个客户端 RPC Command 全集分发器 + `-switch` 端点轮换
+// ---------------------------------------------------------------------------
+
+pub const AudioConfig = struct {
+    pcm: []const u8 = "noop",
+    channels: u16 = 1,
+    bits_per_sample: u16 = 16,
+    sample_rate: u32 = 16000,
+    period_size: u32 = 320,
+    buffer_size: u32 = 1280,
+};
+
+pub const RpcAction = union(enum) {
+    none,
+    start_play: AudioConfig,
+    stop_play,
+    start_recording: AudioConfig,
+    stop_recording,
+    stop_tts,
+    continue_dialog,
+    finish_dialog,
+};
+
+pub const RpcDispatchResult = struct {
+    response_json: []u8,
+    action: RpcAction = .none,
+
+    pub fn deinit(self: *RpcDispatchResult, gpa: std.mem.Allocator) void {
+        gpa.free(self.response_json);
+    }
+};
+
+/// 完整实现 open-xiaoai 9 个 command（audit §2.5）。
+/// `exec_shell`: 单测时可传 false 避免外部子进程副作用，真机传 true 走 `lx06.runShell`。
+pub fn dispatchRequest(io: ?std.Io, req_json: []const u8, gpa: std.mem.Allocator) !RpcDispatchResult {
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, req_json, .{});
+    defer parsed.deinit();
+    const req = (parsed.value.object.get("Request") orelse return error.NotARequest).object;
+    const id = (req.get("id") orelse return error.MissingId).string;
+    const cmd = (req.get("command") orelse return error.MissingCommand).string;
+
+    var buf: [512]u8 = undefined;
+    if (std.mem.eql(u8, cmd, "get_version")) {
+        const s = try encodeResponseDataRaw(id, "\"" ++ CLIENT_VERSION ++ "\"", &buf);
+        return .{ .response_json = try gpa.dupe(u8, s) };
+    }
+    if (std.mem.eql(u8, cmd, "run_shell")) {
+        const script = if (req.get("payload")) |pv| switch (pv) {
+            .string => |st| st,
+            else => "",
+        } else "";
+        if (io == null) {
+            const s = try encodeResponseDataRaw(id, "{\"stdout\":\"\",\"stderr\":\"\",\"exit_code\":0}", &buf);
+            return .{ .response_json = try gpa.dupe(u8, s) };
+        }
+        var sr = try lx06.runShell(io.?, script, gpa);
+        defer sr.deinit(gpa);
+        var out_json: std.ArrayList(u8) = .empty;
+        errdefer out_json.deinit(gpa);
+        try out_json.appendSlice(gpa, "{\"Response\":{\"id\":\"");
+        try out_json.appendSlice(gpa, id);
+        try out_json.appendSlice(gpa, "\",\"data\":{\"stdout\":");
+        try appendJsonEscaped(&out_json, gpa, sr.stdout);
+        try out_json.appendSlice(gpa, ",\"stderr\":");
+        try appendJsonEscaped(&out_json, gpa, sr.stderr);
+        try out_json.print(gpa, ",\"exit_code\":{d}}}}}", .{sr.exit_code});
+        return .{ .response_json = try out_json.toOwnedSlice(gpa) };
+    }
+    if (std.mem.eql(u8, cmd, "stop_tts")) {
+        const s = try encodeResponseOk(id, &buf);
+        return .{ .response_json = try gpa.dupe(u8, s), .action = .stop_tts };
+    }
+    if (std.mem.eql(u8, cmd, "start_play")) {
+        const ac = parseAudioConfig(req.get("payload"), 24000);
+        const s = try encodeResponseOk(id, &buf);
+        return .{ .response_json = try gpa.dupe(u8, s), .action = .{ .start_play = ac } };
+    }
+    if (std.mem.eql(u8, cmd, "stop_play")) {
+        const s = try encodeResponseOk(id, &buf);
+        return .{ .response_json = try gpa.dupe(u8, s), .action = .stop_play };
+    }
+    if (std.mem.eql(u8, cmd, "start_recording")) {
+        const ac = parseAudioConfig(req.get("payload"), 16000);
+        const s = try encodeResponseOk(id, &buf);
+        return .{ .response_json = try gpa.dupe(u8, s), .action = .{ .start_recording = ac } };
+    }
+    if (std.mem.eql(u8, cmd, "stop_recording")) {
+        const s = try encodeResponseOk(id, &buf);
+        return .{ .response_json = try gpa.dupe(u8, s), .action = .stop_recording };
+    }
+    if (std.mem.eql(u8, cmd, "continue_dialog")) {
+        const s = try encodeResponseOk(id, &buf);
+        return .{ .response_json = try gpa.dupe(u8, s), .action = .continue_dialog };
+    }
+    if (std.mem.eql(u8, cmd, "finish_dialog")) {
+        const s = try encodeResponseOk(id, &buf);
+        return .{ .response_json = try gpa.dupe(u8, s), .action = .finish_dialog };
+    }
+
+    var msg_buf: [128]u8 = undefined;
+    const msg = std.fmt.bufPrint(&msg_buf, "command not found: {s}", .{cmd}) catch "command not found";
+    const s = try encodeResponseErr(id, msg, &buf);
+    return .{ .response_json = try gpa.dupe(u8, s) };
+}
+
+fn parseAudioConfig(val_opt: ?std.json.Value, default_rate: u32) AudioConfig {
+    var ac = AudioConfig{ .sample_rate = default_rate };
+    const v = val_opt orelse return ac;
+    if (v != .object) return ac;
+    const o = v.object;
+    if (o.get("channels")) |x| if (x == .integer and x.integer > 0) {
+        ac.channels = @intCast(x.integer);
+    };
+    if (o.get("bits_per_sample")) |x| if (x == .integer and x.integer > 0) {
+        ac.bits_per_sample = @intCast(x.integer);
+    };
+    if (o.get("sample_rate")) |x| if (x == .integer and x.integer > 0) {
+        ac.sample_rate = @intCast(x.integer);
+    };
+    if (o.get("period_size")) |x| if (x == .integer and x.integer > 0) {
+        ac.period_size = @intCast(x.integer);
+    };
+    if (o.get("buffer_size")) |x| if (x == .integer and x.integer > 0) {
+        ac.buffer_size = @intCast(x.integer);
+    };
+    return ac;
+}
+
+fn appendJsonEscaped(list: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+    try list.append(gpa, '"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try list.appendSlice(gpa, "\\\""),
+            '\\' => try list.appendSlice(gpa, "\\\\"),
+            '\n' => try list.appendSlice(gpa, "\\n"),
+            '\r' => try list.appendSlice(gpa, "\\r"),
+            '\t' => try list.appendSlice(gpa, "\\t"),
+            else => if (c < 0x20) try list.print(gpa, "\\u{x:0>4}", .{c}) else try list.append(gpa, c),
+        }
+    }
+    try list.append(gpa, '"');
+}
+
+/// 客户端管理器（支持 `-switch` 多端点切换与 1s→30s 重连退避）。
+pub const Client = struct {
+    server_url: []const u8 = "",
+    servers: []const []const u8 = &.{},
+    current_index: usize = 0,
+    switch_mode: bool = false,
+    switch_keywords: []const u8 = "小智模式,对话模式",
+    backoff_ms: u32 = BACKOFF_MIN_MS,
+    connected: bool = false,
+    recording: bool = false,
+    playing: bool = false,
+
+    pub fn activeUrl(self: *const Client) []const u8 {
+        if (self.servers.len > 0) return self.servers[self.current_index % self.servers.len];
+        return self.server_url;
+    }
+
+    /// 本地匹配 `-switch-keywords`（默认「小智模式,对话模式」）；命中返回 true 并切到下一个服务端。
+    pub fn checkSwitchInstruction(self: *Client, user_text: []const u8) bool {
+        if (!self.switch_mode or self.servers.len <= 1) return false;
+        var it = std.mem.tokenizeAny(u8, self.switch_keywords, ",，");
+        while (it.next()) |kw| {
+            const k = std.mem.trim(u8, kw, " \t");
+            if (k.len > 0 and std.mem.indexOf(u8, user_text, k) != null) {
+                self.current_index = (self.current_index + 1) % self.servers.len;
+                self.connected = false;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn onConnectSuccess(self: *Client) void {
+        self.connected = true;
+        self.backoff_ms = BACKOFF_MIN_MS;
+    }
+
+    pub fn nextBackoffMs(self: *Client) u32 {
+        const cur = self.backoff_ms;
+        self.backoff_ms = @min(BACKOFF_MAX_MS, self.backoff_ms * 2);
+        return cur;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 单元测试
+// ---------------------------------------------------------------------------
+
 test "client carries server url" {
-    const c = Client{ .server_url = "ws://192.168.1.10:8000/xiaoai" };
+    const c = Client{ .server_url = "ws://192.168.1.10:4399" };
     try std.testing.expect(c.server_url.len > 0);
+}
+
+test "parseWsUrl extracts Basic Auth from query and strips credentials" {
+    const u = try parseWsUrl("ws://192.168.5.31:4399/?u=admin&p=secret123");
+    try std.testing.expect(!u.tls);
+    try std.testing.expectEqualStrings("192.168.5.31", u.host);
+    try std.testing.expectEqual(@as(u16, 4399), u.port);
+    try std.testing.expectEqualStrings("/", u.path);
+    try std.testing.expectEqualStrings("admin", u.username);
+    try std.testing.expectEqualStrings("secret123", u.password);
+
+    var abuf: [128]u8 = undefined;
+    const hdr = (try formatBasicAuth(u.username, u.password, &abuf)).?;
+    try std.testing.expectEqualStrings("Basic YWRtaW46c2VjcmV0MTIz", hdr);
+}
+
+test "WebSocket Binary Stream encodes JSON with base64 bytes (Erratum #7)" {
+    const gpa = std.testing.allocator;
+    const sample_pcm = [_]u8{ 0x01, 0x02, 0xFE, 0x7F, 0x00, 0x80 };
+    var uuid_buf: [36]u8 = undefined;
+    const id = formatUuidV4(0x1234, &uuid_buf);
+
+    const json_payload = try encodeStreamJson(id, "record", &sample_pcm, gpa);
+    defer gpa.free(json_payload);
+
+    // 封装成 RFC 6455 Binary 帧并回环解码
+    var wire: [512]u8 = undefined;
+    const n = try encodeWsClientFrame(.binary, json_payload, .{ 0x12, 0x34, 0x56, 0x78 }, &wire);
+    const dec_frame = try decodeWsFrame(wire[0..n]);
+    try std.testing.expectEqual(WsOpcode.binary, dec_frame.frame.opcode);
+
+    var st = try decodeStreamJson(dec_frame.frame.payload, gpa);
+    defer st.deinit(gpa);
+    try std.testing.expectEqualStrings("record", st.tag);
+    try std.testing.expectEqualSlices(u8, &sample_pcm, st.bytes);
+}
+
+test "dispatchRequest handles all 9 RPC commands and rejects unknown command" {
+    const gpa = std.testing.allocator;
+    const cmds = [_]struct { req: []const u8, expect_substr: []const u8 }{
+        .{ .req = "{\"Request\":{\"id\":\"1\",\"command\":\"get_version\"}}", .expect_substr = "\"1.0.0\"" },
+        .{ .req = "{\"Request\":{\"id\":\"2\",\"command\":\"run_shell\",\"payload\":\"echo hi\"}}", .expect_substr = "\"exit_code\":0" },
+        .{ .req = "{\"Request\":{\"id\":\"3\",\"command\":\"stop_tts\"}}", .expect_substr = "\"code\":0" },
+        .{ .req = "{\"Request\":{\"id\":\"4\",\"command\":\"start_play\",\"payload\":{\"sample_rate\":24000}}}", .expect_substr = "\"code\":0" },
+        .{ .req = "{\"Request\":{\"id\":\"5\",\"command\":\"stop_play\"}}", .expect_substr = "\"code\":0" },
+        .{ .req = "{\"Request\":{\"id\":\"6\",\"command\":\"start_recording\",\"payload\":{\"sample_rate\":16000}}}", .expect_substr = "\"code\":0" },
+        .{ .req = "{\"Request\":{\"id\":\"7\",\"command\":\"stop_recording\"}}", .expect_substr = "\"code\":0" },
+        .{ .req = "{\"Request\":{\"id\":\"8\",\"command\":\"continue_dialog\"}}", .expect_substr = "\"code\":0" },
+        .{ .req = "{\"Request\":{\"id\":\"9\",\"command\":\"finish_dialog\"}}", .expect_substr = "\"code\":0" },
+        .{ .req = "{\"Request\":{\"id\":\"10\",\"command\":\"bogus_cmd\"}}", .expect_substr = "\"code\":-1" },
+    };
+    for (cmds) |c| {
+        var r = try dispatchRequest(null, c.req, gpa);
+        defer r.deinit(gpa);
+        try std.testing.expect(std.mem.indexOf(u8, r.response_json, c.expect_substr) != null);
+    }
+}
+
+test "Client -switch rotates endpoints on keyword and applies exponential backoff" {
+    const urls = [_][]const u8{ "ws://192.168.5.31:4399", "ws://192.168.5.31:4400" };
+    var c = Client{ .servers = &urls, .switch_mode = true };
+    try std.testing.expectEqualStrings("ws://192.168.5.31:4399", c.activeUrl());
+    try std.testing.expect(!c.checkSwitchInstruction("今天天气怎么样"));
+    try std.testing.expect(c.checkSwitchInstruction("帮我切换到小智模式"));
+    try std.testing.expectEqualStrings("ws://192.168.5.31:4400", c.activeUrl());
+    try std.testing.expect(c.checkSwitchInstruction("进入对话模式"));
+    try std.testing.expectEqualStrings("ws://192.168.5.31:4399", c.activeUrl());
+
+    try std.testing.expectEqual(@as(u32, 1000), c.nextBackoffMs());
+    try std.testing.expectEqual(@as(u32, 2000), c.nextBackoffMs());
+    c.onConnectSuccess();
+    try std.testing.expectEqual(@as(u32, 1000), c.nextBackoffMs());
 }

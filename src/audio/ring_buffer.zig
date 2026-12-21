@@ -14,10 +14,10 @@ pub const Error = error{NotPowerOfTwo};
 pub const RingBuffer = struct {
     buf: []u8,
     mask: usize,
-    /// 消费者游标（只被消费者推进）
-    head: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
+    /// 消费者游标（只被消费者推进；用 usize + 无符号回绕差 tail -% head，兼顾 aarch64 与 32 位 arm 原子宽度）
+    head: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(0),
     /// 生产者游标（只被生产者推进）
-    tail: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
+    tail: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(0),
 
     /// `backing.len` 必须是 2 的幂。
     pub fn init(backing: []u8) Error!RingBuffer {
@@ -29,31 +29,30 @@ pub const RingBuffer = struct {
 
     /// 当前可写字节数（消费者视角之外的空闲空间；两侧皆可调，各自用松弛读）。
     pub fn writable(self: *const RingBuffer) usize {
-        const free = self.buf.len - (self.tail.raw - self.head.raw);
-        return free;
+        return self.buf.len - (self.tail.raw -% self.head.raw);
     }
 
     /// 当前可读字节数。
     pub fn readable(self: *const RingBuffer) usize {
-        return @intCast(self.tail.raw - self.head.raw);
+        return self.tail.raw -% self.head.raw;
     }
 
     /// 生产者写入：拷贝 `src` 中尽量多的字节，返回实际写入数。
     /// 单写者调用；发布用 release 保证消费者看到数据后才看到新 tail。
     pub fn write(self: *RingBuffer, src: []const u8) usize {
         const head = self.head.load(.acquire); // 最新消费者进度
-        const used: u64 = self.tail.raw - head;
-        const free = self.buf.len - @as(usize, @intCast(used));
+        const used = self.tail.raw -% head;
+        const free = self.buf.len - used;
         const n = @min(src.len, free);
         if (n == 0) return 0;
 
-        const start: usize = @intCast(self.tail.raw & self.mask);
+        const start: usize = self.tail.raw & self.mask;
         const first = @min(n, self.buf.len - start);
         @memcpy(self.buf[start .. start + first], src[0..first]);
         if (n > first) {
             @memcpy(self.buf[0 .. n - first], src[first..n]);
         }
-        self.tail.store(self.tail.raw + n, .release);
+        self.tail.store(self.tail.raw +% n, .release);
         return n;
     }
 
@@ -61,17 +60,17 @@ pub const RingBuffer = struct {
     /// 单读者调用；release 保证读完数据后才公布新 head（生产者据此复用空间）。
     pub fn read(self: *RingBuffer, dst: []u8) usize {
         const tail = self.tail.load(.acquire); // 最新生产者进度
-        const avail: usize = @intCast(tail - self.head.raw);
+        const avail = tail -% self.head.raw;
         const n = @min(dst.len, avail);
         if (n == 0) return 0;
 
-        const start: usize = @intCast(self.head.raw & self.mask);
+        const start: usize = self.head.raw & self.mask;
         const first = @min(n, self.buf.len - start);
         @memcpy(dst[0..first], self.buf[start .. start + first]);
         if (n > first) {
             @memcpy(dst[first..n], self.buf[0 .. n - first]);
         }
-        self.head.store(self.head.raw + n, .release);
+        self.head.store(self.head.raw +% n, .release);
         return n;
     }
 };
