@@ -1,0 +1,97 @@
+# xiaoai-zig 模块路线图
+
+LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契约审计见
+`docs/audit/open-xiaoai-protocol.md` 与 `docs/audit/lx06-dsp-protocol.md`。
+
+## 现状（Phase 1 完成）
+
+- [x] `.gitignore`（`.refs/`、权重、构建产物全部隔离）
+- [x] 参考仓库克隆至 `.refs/`（open-xiaoai、lx06-xiaomi-doubao）
+- [x] 双协议/DSP 审计文档（含 7 处「任务描述 vs 代码实际」勘误，全部以实码为准回填骨架）
+- [x] Zig 0.17.1 工程骨架 + 双 target 构建（见下）+ 21 项 host 单测全绿
+- [x] `RingBuffer`（SPSC 无锁，SPSC 多线程 1MiB 回绕锤击测试）
+- [x] `simd_kernels.dotI8`（int8 点积：i8→i16 加宽乘 → i32 归约，防窄域回绕）
+
+## 构建命令（Zig 0.17.1：`/Users/mac/.local/share/mise/installs/zig/0.17.1/bin/zig`）
+
+```bash
+zig build test                        # host 单测（native，永远可跑）
+zig build                             # 主力：aarch64-linux-musl + cortex_a53，ReleaseSmall，strip
+zig build size-check                  # 500KB 预算审计（当前 131,936B / 512,000B）
+zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a53 -p zig-out-arm32   # 32 位回退
+zig build -Doptimize=Debug            # 本地调试构建
+```
+
+0.17.1 API 要点（已踩坑验证）：`addExecutable(.{ .name, .root_module })`；
+`Target.Query.cpu_model = .{ .explicit = &std.Target.aarch64.cpu.cortex_a53 }`；
+`std.Io` 新接口体系（`std.Io.File.stdout().writer(io, buf)` 需 Io 实例，骨架暂用
+`std.debug.print`）；`preferred_optimize_mode` 语义是 `-Drelease` 才生效，故改用
+手动 `-Doptimize` 选项实现「裸 build 默认 ReleaseSmall」。
+
+## 审计勘误要点（实现时一律以此为准，勿信 SPEC 原文）
+
+| # | SPEC 原文 | 实码（审计文档） |
+|---|-----------|------------------|
+| 1 | ch7 回采取低 16 位/简单移位 | ch7 取**高 16 位（>>16）**；ch3 bug 根因是 OH2P 把 4 号麦当回采 |
+| 2 | SubbandAec 是 NLMS 类 | n_fft=1024/hop=256/taps=8/τ=3s，**每 4 帧高斯消元**求解 |
+| 3 | KwsAgc 有 10ms lookahead | **帧内因果无 lookahead**，attack α=0.50，目标 -22.5dBFS |
+| 4 | 抗电视心形零点「噪声持续>=2.5s」 | 漏桶 250 帧(2.5s) + 三段 ratio 门限(4.0e-5/2.2/1.5e-5/1.8) |
+| 5 | 波束延迟表从 0° 均分计算 | 六麦角度 +150/+90/+30/-30/-90/-150°，`d=2.0+proj·(16000/343)` |
+| 6 | 豆包 O2 上行 opus | **640B/20ms S16 PCM**（16k 单声道）；TTS 下行 24kHz S16 PCM（352 事件） |
+| 7 | open-xiaoai Stream 是二进制音频帧 | Binary 帧但**内容仍是 JSON，音频 base64 在 `bytes` 字段** |
+
+## Phase 2：离线权重打包 + 纯 Zig Zipformer KWS（当前阶段）
+
+1. 下载 `sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2`（chunk-16 left-64 int8；
+   URL 见审计文档 F 节），ONNX 图逐算子审计 → `docs/audit/zipformer-onnx-graph.md`
+   （算子/张量形状/量化方案/流式缓存状态）。
+2. `tools/export_kws_weights.py`：剥 ONNX 元数据 → 64B 对齐平铺二进制 +
+   `.zst` 压缩 + 生成 `src/kws/model_meta.zig` + 逐层黄金测试向量（PCM→Fbank→
+   Encoder 状态→Decoder→Joiner logits，Python onnxruntime 导出）。
+3. `src/kws/fbank.zig`：25ms/10ms Povey 窗、预加重 0.97、512 点实 FFT、80 维 Kaldi mel。
+4. `src/kws/simd_kernels.zig`：tiled int8 GEMM、DepthwiseConv1d、BiasNorm、
+   SwooshL/R、Softmax、多尺度 down/upsample（`@Vector` 泛型，aarch64 NEON /
+   armv7 NEON 后端由编译器选）。
+5. `src/kws/zipformer.zig`：`StreamingState` 显式持有 chunk-16/left-64 全部
+   KV 与卷积缓存，推理路径零分配。
+6. `src/kws/decoder.zig`：流式 RNN-T greedy/紧凑 beam + Aho-Corasick 音素
+   前缀 trie（keywords.txt 多变体：标准/儿童软轻声/老人慢速方音/退出短语，
+   score 2.6 / threshold 0.10 / max_active_paths 8）。
+7. `zig build test` 对照黄金向量：数值漂移有界 + 唤醒打分平价。
+
+## Phase 3：六麦 DSP 流水线 `src/audio/`
+
+- `capture.zig`：arecord 子进程（`-D noop -f S32_LE -r 48000 -c 8
+  --buffer-size 6144 --period-size 768`，F_SETPIPE_SZ 1MB）→ RingBuffer。
+- `resample.zig`：31-tap Kaiser FIR（beta=6.0, fc=7kHz，半表系数抄审计 B.1）+
+  3:1 抽取 + 51Hz HPF；`s32_shift` 8..16 档。
+- `beamformer.zig`：12 方向分数延迟 DSB + TV 漏桶判定 + 心形零点 + 10ms crossfade。
+- `aec_agc.zig`：SubbandAec（高斯消元版）+ KwsAgc + 播放 tanh 限幅（2.60/0.80 膝）。
+- 合成多通道信号单测：DOA 指向增益、TV 角度零点深度、AEC 对消 dB、首字零削波。
+
+## Phase 4：统一客户端 + LX06 系统集成
+
+- `system/lx06.zig`：aplay 流式队列、`ubus call led show/shut {"L":1..3}`、
+  `/tmp/log/messages` 30ms 轮询（`mipns-xiaomi[`+`real wakeup--`、
+  `mico_aivs_lab[`+`WAKEUP_REAL:`，3s 去重 / 2s hold 重武装）。
+- `client/open_xiaoai.zig`：WS 根路径:4399 + HTTP Basic（URL query 取凭据）、
+  单键信封 `{Request|Response|Event|Stream}`、Stream=Binary帧+JSON+base64 音频、
+  9 个 command 全集、playing 事件、-switch 切换词「小智模式，对话模式」。
+- `client/doubao_o2.zig`：`wss://openspeech.bytedance.com/api/v3/realtime/dialogue`、
+  X-Api-Key 头组、640B/20ms S16 上行、事件表全量映射、websearch、双模式唤醒。
+- `client/router.zig`：唤醒词 A/B → open-xiaoai / 豆包；原生「小爱同学」→ 让位态。
+
+## Phase 5：打包与部署
+
+- `scripts/build_release.sh`（双 target + size-check + zst 权重打包）
+- `scripts/init_lx06.sh`（/data 安装、开机解压权重到 /tmp、mmap、guardian 看护）
+- 预算门禁：二进制 <=500KB，/data 总量 <=4MB。
+
+## 风险与待决
+
+- **Zipformer ONNX 算子覆盖面**：zh-en-3M 是否含 SimplifiedLinear/RelPositionShareWeight
+  等非平凡算子，Phase 2 图审计后才能锁死工作量；若存在 zig 难以等价实现的量化算子，
+  备选：Python 侧做算子等价改写后再导出权重（仍是纯 Zig 推理）。
+- **TLS**：豆包 wss 用 std.crypto.Tls —— 0.17.1 的 TLS 客户端对非标证书链的兼容性
+  需真机验证；失败则退回 nginx 本地反代 http。
+- **32 位回退目标**仅保构建绿灯；真机验证以 aarch64 为主力。
