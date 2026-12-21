@@ -45,20 +45,21 @@ LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契�
 - 体积：kws_weights.bin.xz = 3,415,424B；/data 总 3,562,720B ≤ 4MiB ✓。
   encoder 任何 fp32→fp16 都被实测否决（3σ 漂移），fp16 仅 decoder 三件套。
 
-**剩余工作**：
-1. `zipformer.zig`：StreamingState 显式持全部缓存（6 栈 × 7 缓存 +
-   embed_states[1,128,3,19] + processed_lens），权重绑定用初始化期
-   comptime 偏移查表（推理期零字符串查找零分配）；按上表模块顺序组装，
-   逐模块对 golden extras 验收（先 embed → stack0 → 逐栈推进）。
-2. attention 数据流精确化：从 extra_outputs.json + 图节点邻域提取
-   pos_emb 投影/分数缩放/缓存滚动语义（self_attn_weights 输出切分
-   272 = key(128)+key(128)+4×num_heads 每头 scale）。
-3. `decoder.zig`：RNN-T greedy/紧凑 beam（max_active_paths=8）+
-   Aho-Corasick trie（keywords.txt 14 行多变体，score 2.6/threshold 0.10）；
-   e2e 测试用 test_wavs（en 语音，先用模型 greedy 转写提取音素序列构造
-   自洽关键词）验证端到端命中。
-4. Swoosh/卷积常数：从 enc.CONST.* 提取激活簇常数（图回溯法见
-   tools/dump_encoder_graph.py 输出），黄金对齐定值。
+**剩余工作（续作指南，两条路线已实测评估）**：
+
+- **路线 A（推荐）——平坦图迷你解释器**：`tools/flatten_onnx.py` 的 numpy
+  逐算子执行器 + 常量折叠（已写至 ~90% 可用，修好 Conv 膨胀/Expand 广播/
+  get(inputs) 三处后，卡在注意力 mask 的动态 shape 链 `/Concat_4`）。
+  续作步骤：(1) 调通执行器对齐 ORT encoder_out；(2) ORT `optimized_model_filepath`
+  导出优化图可作交叉参考（注意关 Nchwc 硬件变换）；(3) 折叠产物
+  kws_model.flat.json + Zig 固定形状解释器（~700 行，复用已验证算子层）。
+  优点：公式风险为零（图即真相）；缺点：解释器要覆盖残余 ~30 种算子。
+- **路线 B——结构化移植**：按上面模块清单手工移植（需从图邻域提取
+  attention 数据流与 mask 语义，工作量前置但运行时代码更精简）。
+- `decoder.zig`：RNN-T greedy/紧凑 beam（max_active_paths=8）+ Aho-Corasick
+  trie（keywords.txt 多变体，score 2.6/threshold 0.10）；e2e 用 test_wavs
+  greedy 转写构造自洽关键词。
+- Swoosh/卷积常数：enc.CONST.* 提取（图回溯法）。
 
 ## 构建命令（Zig 0.17.1：`/Users/mac/.local/share/mise/installs/zig/0.17.1/bin/zig`）
 
