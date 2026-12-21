@@ -10,7 +10,8 @@
 const std = @import("std");
 const t = @import("tensor_ops.zig");
 const weights_mod = @import("weights.zig");
-const kernels = @import("simd_kernels.zig");
+const kernels = @import("hot_kernels");
+const log = @import("../log.zig");
 
 pub const Error = error{ BadMagic, Malformed, WeightNotFound, Unsupported, OutOfMemory };
 
@@ -75,10 +76,11 @@ pub const Section = struct {
     defs: []TensorDef,
     nodes: []Node,
     bufs: []Val,
-    arena: std.heap.ArenaAllocator,
+    slab: []align(16) u8,
+    gpa: std.mem.Allocator,
 
     pub fn deinit(self: *Section) void {
-        self.arena.deinit();
+        if (self.slab.len > 0) self.gpa.free(self.slab);
     }
 
     pub fn inputIndex(self: *const Section, name: []const u8) ?usize {
@@ -98,6 +100,16 @@ pub const Section = struct {
     /// 运行整节。输入槽位需调用方预先写入。
     pub fn run(self: *Section) Error!void {
         for (self.nodes) |*nd| try execNode(self, nd);
+    }
+
+    /// 离线性能画像（仅 `--kws-bench` 调用）：按算子类型累加纳秒耗时。
+    pub fn runProfiled(self: *Section, io: std.Io, ns_by_op: *[46]u64) Error!void {
+        for (self.nodes) |*nd| {
+            const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+            try execNode(self, nd);
+            const t1 = std.Io.Clock.awake.now(io).nanoseconds;
+            if (t1 > t0) ns_by_op[@intFromEnum(nd.op)] += @intCast(t1 - t0);
+        }
     }
 };
 
@@ -206,16 +218,18 @@ pub const Graph = struct {
         g.strings = blob[strings_start .. strings_start + strings_bytes];
         g.payload = blob[strings_start + strings_bytes .. strings_start + strings_bytes + payload_bytes];
 
+        var init_sections: usize = 0;
+        errdefer for (0..init_sections) |k| g.sections[k].deinit();
+
         for (0..3) |si| {
             var s = Section{
                 .name = sec_names[si],
                 .defs = defs_by_sec[si],
                 .nodes = nodes_by_sec[si],
                 .bufs = &.{},
-                .arena = std.heap.ArenaAllocator.init(gpa),
+                .slab = &.{},
+                .gpa = gpa,
             };
-            const sa = s.arena.allocator();
-            s.bufs = try sa.alloc(Val, s.defs.len);
 
             // 1) 计算每个张量的最后使用节点索引，为 .runtime 中间张量启用生命周期缓冲复用池
             const PINNED: usize = std.math.maxInt(usize);
@@ -229,32 +243,36 @@ pub const Graph = struct {
                     if (ti < s.defs.len) last_use[ti] = ni;
                 }
             }
-            // 绑定名称、固定输入/权重/内联常量，并钉住所有外部可见输出与汇点张量
+
+            // 2) 第一遍精确规划：计算 pool 槽位与整节单块定额字节数（彻底消除 ArenaAllocator 倍增尾页浪费）
+            var exact_bytes: usize = 0;
+            addAlignedBytes(&exact_bytes, s.defs.len * @sizeOf(Val));
+
             for (s.defs, 0..) |*d, ti| {
                 d.name = g.strings[d.name_off .. d.name_off + d.name_len];
                 const n = t.numel(d.dims);
                 switch (d.src) {
                     .input => {
-                        s.bufs[ti] = try allocVal(sa, d.dtype, n);
+                        addAlignedBytes(&exact_bytes, n * dtypeSize(d.dtype));
                         last_use[ti] = PINNED;
                     },
                     .inline_data => {
                         if (d.offset + d.size > g.payload.len) return Error.Malformed;
                         const bytes = g.payload[@intCast(d.offset)..][0..@intCast(d.size)];
-                        s.bufs[ti] = try borrowOrCopyVal(sa, d.dtype, bytes, n);
+                        if (!canBorrowAligned(d.dtype, bytes)) {
+                            addAlignedBytes(&exact_bytes, n * dtypeSize(d.dtype));
+                        }
                         last_use[ti] = PINNED;
                     },
                     .xz => {
                         const rec = wz.find(d.name) orelse {
-                            std.debug.print("weight not in XZW1: {s}\n", .{d.name});
+                            log.print("weight not in XZW1: {s}\n", .{d.name});
                             return Error.WeightNotFound;
                         };
-                        if (d.dtype == .f32 and rec.dtype == .fp16) {
-                            // decoder 三大件在 XZW1 中为 fp16 存储：加载期升回 f32
-                            s.bufs[ti] = try upF16ToF32(sa, wz.bytes(rec), n);
-                        } else {
-                            // XZW1 权重 64B 对齐，直接零拷贝引用只读 mmap（省 ~4.3 MiB 匿名 RSS）
-                            s.bufs[ti] = try borrowOrCopyVal(sa, d.dtype, wz.bytes(rec), n);
+                        if (d.dtype == .f32 and (rec.dtype == .fp16 or rec.dtype == .pc_i8)) {
+                            addAlignedBytes(&exact_bytes, n * @sizeOf(f32));
+                        } else if (!canBorrowAligned(d.dtype, wz.bytes(rec))) {
+                            addAlignedBytes(&exact_bytes, n * dtypeSize(d.dtype));
                         }
                         last_use[ti] = PINNED;
                     },
@@ -266,64 +284,118 @@ pub const Graph = struct {
                 }
             }
 
-            // 2) 按拓扑序为 .runtime 张量分配/复用池化槽位（严格 free_at < ni 避免同节点读写别名）
-            const PoolSlot = struct {
+            const PoolPlan = struct {
                 dtype: DType,
                 cap: usize,
                 free_at: usize,
-                val: Val,
             };
-            var pool: std.ArrayListUnmanaged(PoolSlot) = .empty;
-            defer pool.deinit(gpa);
-            const assigned = try gpa.alloc(bool, s.defs.len);
-            defer gpa.free(assigned);
-            @memset(assigned, false);
+            var pool_plan: std.ArrayListUnmanaged(PoolPlan) = .empty;
+            defer pool_plan.deinit(gpa);
+            const rt_slot = try gpa.alloc(usize, s.defs.len);
+            defer gpa.free(rt_slot);
+            @memset(rt_slot, NO_USE);
 
             for (s.nodes, 0..) |nd, ni| {
                 for (nd.outs) |ti| {
-                    if (ti >= s.defs.len or assigned[ti]) continue;
+                    if (ti >= s.defs.len or rt_slot[ti] != NO_USE) continue;
                     const d = &s.defs[ti];
                     if (d.src != .runtime) continue;
                     const n = t.numel(d.dims);
                     if (last_use[ti] == PINNED) {
-                        s.bufs[ti] = try allocVal(sa, d.dtype, n);
-                        assigned[ti] = true;
+                        addAlignedBytes(&exact_bytes, n * dtypeSize(d.dtype));
+                        rt_slot[ti] = PINNED;
                         continue;
                     }
-                    // 最佳适配查找已释放槽位（free_at < ni 保证绝不与当前节点任何输入别名）
                     var best: ?usize = null;
-                    for (pool.items, 0..) |slot, pi| {
+                    for (pool_plan.items, 0..) |slot, pi| {
                         if (slot.dtype == d.dtype and slot.free_at < ni and slot.cap >= n) {
-                            if (best == null or slot.cap < pool.items[best.?].cap) best = pi;
+                            if (best == null or slot.cap < pool_plan.items[best.?].cap) best = pi;
                         }
                     }
                     if (best) |pi| {
-                        pool.items[pi].free_at = last_use[ti];
-                        s.bufs[ti] = sliceVal(pool.items[pi].val, n);
+                        pool_plan.items[pi].free_at = last_use[ti];
+                        rt_slot[ti] = pi;
                     } else {
-                        const v = try allocVal(sa, d.dtype, n);
-                        try pool.append(gpa, .{
+                        const pi = pool_plan.items.len;
+                        try pool_plan.append(gpa, .{
                             .dtype = d.dtype,
                             .cap = n,
                             .free_at = last_use[ti],
-                            .val = v,
                         });
-                        s.bufs[ti] = v;
+                        addAlignedBytes(&exact_bytes, n * dtypeSize(d.dtype));
+                        rt_slot[ti] = pi;
                     }
-                    assigned[ti] = true;
                 }
             }
-            // 兜底未被任何节点写出的 .runtime 张量
             for (s.defs, 0..) |*d, ti| {
-                if (d.src == .runtime and !assigned[ti]) {
-                    s.bufs[ti] = try allocVal(sa, d.dtype, t.numel(d.dims));
+                if (d.src == .runtime and rt_slot[ti] == NO_USE) {
+                    addAlignedBytes(&exact_bytes, t.numel(d.dims) * dtypeSize(d.dtype));
+                    rt_slot[ti] = PINNED;
                 }
             }
+
+            // 3) 单块定额 16B 对齐分配 + FixedBufferAllocator 精确切分（零尾页浪费）
+            s.slab = try gpa.alignedAlloc(u8, .@"16", exact_bytes);
+            errdefer gpa.free(s.slab);
+            var fba = std.heap.FixedBufferAllocator.init(s.slab);
+            const sa = fba.allocator();
+
+            s.bufs = try sa.alloc(Val, s.defs.len);
+            const pool_vals = try gpa.alloc(Val, pool_plan.items.len);
+            defer gpa.free(pool_vals);
+            for (pool_plan.items, 0..) |slot, pi| {
+                pool_vals[pi] = try allocVal(sa, slot.dtype, slot.cap);
+            }
+
+            for (s.defs, 0..) |*d, ti| {
+                const n = t.numel(d.dims);
+                switch (d.src) {
+                    .input => s.bufs[ti] = try allocVal(sa, d.dtype, n),
+                    .inline_data => {
+                        const bytes = g.payload[@intCast(d.offset)..][0..@intCast(d.size)];
+                        s.bufs[ti] = try borrowOrCopyVal(sa, d.dtype, bytes, n);
+                    },
+                    .xz => {
+                        const rec = wz.find(d.name).?;
+                        if (d.dtype == .f32 and rec.dtype == .fp16) {
+                            s.bufs[ti] = try upF16ToF32(sa, wz.bytes(rec), n);
+                        } else if (d.dtype == .f32 and rec.dtype == .pc_i8) {
+                            const co: usize = if (rec.dims[0] > 0) @intCast(rec.dims[0]) else return Error.Malformed;
+                            s.bufs[ti] = try upPcI8ToF32(sa, wz.bytes(rec), co, n);
+                        } else {
+                            s.bufs[ti] = try borrowOrCopyVal(sa, d.dtype, wz.bytes(rec), n);
+                        }
+                    },
+                    .runtime => {
+                        if (rt_slot[ti] == PINNED) {
+                            s.bufs[ti] = try allocVal(sa, d.dtype, n);
+                        } else {
+                            s.bufs[ti] = sliceVal(pool_vals[rt_slot[ti]], n);
+                        }
+                    },
+                }
+            }
+
             g.sections[si] = s;
+            init_sections += 1;
         }
         return g;
     }
 };
+
+fn addAlignedBytes(total: *usize, n_bytes: usize) void {
+    total.* = std.mem.alignForward(usize, total.*, 16) + std.mem.alignForward(usize, n_bytes, 16);
+}
+
+fn canBorrowAligned(dt: DType, bytes: []const u8) bool {
+    const addr = @intFromPtr(bytes.ptr);
+    return switch (dt) {
+        .u8, .i8, .bool => true,
+        .f32 => addr % @alignOf(f32) == 0,
+        .i32 => addr % @alignOf(i32) == 0,
+        .i64 => addr % @alignOf(i64) == 0,
+    };
+}
 
 fn isSectionOutputName(name: []const u8) bool {
     return std.mem.startsWith(u8, name, "new_") or
@@ -426,6 +498,22 @@ fn upF16ToF32(a: std.mem.Allocator, bytes: []const u8, n: usize) Error!Val {
     return .{ .f = dst };
 }
 
+fn upPcI8ToF32(a: std.mem.Allocator, bytes: []const u8, co: usize, n: usize) Error!Val {
+    if (co == 0 or n % co != 0 or bytes.len < co * 4 + n) return Error.Malformed;
+    const dst = try a.alloc(f32, n);
+    const scales = @as([*]align(1) const f32, @ptrCast(bytes.ptr))[0..co];
+    const qs = @as([*]const i8, @ptrCast(bytes.ptr + co * 4))[0..n];
+    const inner = n / co;
+    for (0..co) |oc| {
+        const sc = scales[oc];
+        const base = oc * inner;
+        for (0..inner) |k| {
+            dst[base + k] = @as(f32, @floatFromInt(qs[base + k])) * sc;
+        }
+    }
+    return .{ .f = dst };
+}
+
 fn dtypeSize(dt: DType) usize {
     return switch (dt) {
         .f32 => 4, .u8 => 1, .i8 => 1, .i32 => 4, .i64 => 8, .bool => 1,
@@ -484,98 +572,21 @@ fn execNode(s: *Section, nd: *Node) Error!void {
             const C = out(s, nd, 0).i32v;
             const da = dimsOf(s, ins[0]);
             const db = dimsOf(s, ins[1]);
-            const m = da[2];
             const k = da[3];
             const n = db[3];
+            const b_batches = db[0] * db[1];
+            // P1 优化：Zipformer 全部 110 个 MMI 激活都是 3D [T,1,K] (pad4={1,T,1,K})、权重 B 为 2D。
+            // 折叠前导连续维使 m = T (4/8/16)，彻底激活下方 4×16 分块 NEON 内核（权重 DRAM 带宽降 4×）！
+            const batch: usize = if (b_batches == 1) 1 else da[0] * da[1];
+            const m: usize = if (b_batches == 1) (da[0] * da[1] * da[2]) else da[2];
             const azp: i32 = if (ins.len > 2) (if (get(s, ins[2])) |z| @as(i32, z.u8v[0]) else 0) else 0;
             const bzp: i32 = if (ins.len > 3) (if (get(s, ins[3])) |z| @as(i32, z.i8v[0]) else 0) else 0;
-            const batch = da[0] * da[1];
             const Vec16I8 = @Vector(16, i8);
-            const Vec16I16 = @Vector(16, i16);
             const Vec16I32 = @Vector(16, i32);
-            var b: usize = 0;
             if (bzp == 0) {
-                // 对称 int8 权重快路径：4 行 × 16 列无分支寄存器分块，消除分支误预测并降 B 带宽 4×
-                while (b < batch) : (b += 1) {
-                    const ab = a[b * m * k ..][0 .. m * k];
-                    const Cb = C[b * m * n ..][0 .. m * n];
-                    var i: usize = 0;
-                    while (i + 4 <= m) : (i += 4) {
-                        const ar0 = ab[i * k ..][0..k];
-                        const ar1 = ab[(i + 1) * k ..][0..k];
-                        const ar2 = ab[(i + 2) * k ..][0..k];
-                        const ar3 = ab[(i + 3) * k ..][0..k];
-                        const cr0 = Cb[i * n ..][0..n];
-                        const cr1 = Cb[(i + 1) * n ..][0..n];
-                        const cr2 = Cb[(i + 2) * n ..][0..n];
-                        const cr3 = Cb[(i + 3) * n ..][0..n];
-                        var j: usize = 0;
-                        while (j + 16 <= n) : (j += 16) {
-                            var acc0: Vec16I32 = @splat(0);
-                            var acc1: Vec16I32 = @splat(0);
-                            var acc2: Vec16I32 = @splat(0);
-                            var acc3: Vec16I32 = @splat(0);
-                            for (0..k) |kk| {
-                                const vb16: Vec16I16 = @as(Vec16I8, B[kk * n + j ..][0..16].*);
-                                const av0: i16 = @intCast(@as(i32, ar0[kk]) - azp);
-                                const av1: i16 = @intCast(@as(i32, ar1[kk]) - azp);
-                                const av2: i16 = @intCast(@as(i32, ar2[kk]) - azp);
-                                const av3: i16 = @intCast(@as(i32, ar3[kk]) - azp);
-                                acc0 += @as(Vec16I32, @as(Vec16I16, @splat(av0)) * vb16);
-                                acc1 += @as(Vec16I32, @as(Vec16I16, @splat(av1)) * vb16);
-                                acc2 += @as(Vec16I32, @as(Vec16I16, @splat(av2)) * vb16);
-                                acc3 += @as(Vec16I32, @as(Vec16I16, @splat(av3)) * vb16);
-                            }
-                            cr0[j..][0..16].* = acc0;
-                            cr1[j..][0..16].* = acc1;
-                            cr2[j..][0..16].* = acc2;
-                            cr3[j..][0..16].* = acc3;
-                        }
-                        if (j < n) {
-                            @memset(cr0[j..n], 0);
-                            @memset(cr1[j..n], 0);
-                            @memset(cr2[j..n], 0);
-                            @memset(cr3[j..n], 0);
-                            for (0..k) |kk| {
-                                const av0: i32 = @as(i32, ar0[kk]) - azp;
-                                const av1: i32 = @as(i32, ar1[kk]) - azp;
-                                const av2: i32 = @as(i32, ar2[kk]) - azp;
-                                const av3: i32 = @as(i32, ar3[kk]) - azp;
-                                const br = B[kk * n ..][0..n];
-                                for (j..n) |jj| {
-                                    const bv: i32 = br[jj];
-                                    cr0[jj] += av0 * bv;
-                                    cr1[jj] += av1 * bv;
-                                    cr2[jj] += av2 * bv;
-                                    cr3[jj] += av3 * bv;
-                                }
-                            }
-                        }
-                    }
-                    while (i < m) : (i += 1) {
-                        const ar = ab[i * k ..][0..k];
-                        const cr = Cb[i * n ..][0..n];
-                        var j: usize = 0;
-                        while (j + 16 <= n) : (j += 16) {
-                            var acc: Vec16I32 = @splat(0);
-                            for (0..k) |kk| {
-                                const vb16: Vec16I16 = @as(Vec16I8, B[kk * n + j ..][0..16].*);
-                                const av: i16 = @intCast(@as(i32, ar[kk]) - azp);
-                                acc += @as(Vec16I32, @as(Vec16I16, @splat(av)) * vb16);
-                            }
-                            cr[j..][0..16].* = acc;
-                        }
-                        if (j < n) {
-                            @memset(cr[j..n], 0);
-                            for (0..k) |kk| {
-                                const av: i32 = @as(i32, ar[kk]) - azp;
-                                const br = B[kk * n ..][0..n];
-                                for (j..n) |jj| cr[jj] += av * @as(i32, br[jj]);
-                            }
-                        }
-                    }
-                }
+                kernels.matMulIntegerSym(a, azp, B, C, batch, m, k, n);
             } else {
+                var b: usize = 0;
                 @memset(C, 0);
                 const v_bzp: Vec16I32 = @splat(bzp);
                 while (b < batch) : (b += 1) {
@@ -707,36 +718,67 @@ fn execNode(s: *Section, nd: *Node) Error!void {
             const y = out(s, nd, 0).f;
             const d = dimsOf(s, ins[0]);
             const axu = adjAxis(s.defs[ins[0]].ndim, ax);
-            const st = t.strides(d);
-            // 归约沿 axu，其余维保持
-            var od = d;
-            od[axu] = 1;
-            const ost = t.strides(od);
-            const total = t.numel(od);
-            var i: usize = 0;
-            while (i < total) : (i += 1) {
-                const idx2 = decompose(i, ost, od);
-                const base = t.linearIdx(idx2, st);
-                var mx: f32 = x[base];
-                for (1..d[axu]) |q| {
-                    var iq = idx2;
-                    iq[axu] = q;
-                    const v = x[t.linearIdx(iq, st)];
-                    mx = @max(mx, v);
+            // P3 快路径：末轴连续 Softmax（覆盖全部注意力权重，4-lane NEON + fastExp4，零 udiv）
+            if (axu == 3) {
+                const dim = d[3];
+                const rows = x.len / dim;
+                const V4 = @Vector(4, f32);
+                for (0..rows) |r| {
+                    const xr = x[r * dim ..][0..dim];
+                    const yr = y[r * dim ..][0..dim];
+                    var mx = xr[0];
+                    for (xr[1..]) |v| mx = @max(mx, v);
+                    const v_mx: V4 = @splat(mx);
+                    var sum4: V4 = @splat(0.0);
+                    var j: usize = 0;
+                    while (j + 4 <= dim) : (j += 4) {
+                        const e4 = fastExp4(@as(V4, xr[j..][0..4].*) - v_mx);
+                        yr[j..][0..4].* = e4;
+                        sum4 += e4;
+                    }
+                    var sum: f32 = @reduce(.Add, sum4);
+                    while (j < dim) : (j += 1) {
+                        const e = @exp(xr[j] - mx);
+                        yr[j] = e;
+                        sum += e;
+                    }
+                    const inv_sum: f32 = 1.0 / sum;
+                    const v_inv: V4 = @splat(inv_sum);
+                    j = 0;
+                    while (j + 4 <= dim) : (j += 4) yr[j..][0..4].* = @as(V4, yr[j..][0..4].*) * v_inv;
+                    while (j < dim) : (j += 1) yr[j] *= inv_sum;
                 }
-                var sum: f32 = 0;
-                for (0..d[axu]) |q| {
-                    var iq = idx2;
-                    iq[axu] = q;
-                    const p = t.linearIdx(iq, st);
-                    const e = @exp(x[p] - mx);
-                    y[p] = e;
-                    sum += e;
-                }
-                for (0..d[axu]) |q| {
-                    var iq = idx2;
-                    iq[axu] = q;
-                    y[t.linearIdx(iq, st)] /= sum;
+            } else {
+                const st = t.strides(d);
+                var od = d;
+                od[axu] = 1;
+                const ost = t.strides(od);
+                const total = t.numel(od);
+                var i: usize = 0;
+                while (i < total) : (i += 1) {
+                    const idx2 = decompose(i, ost, od);
+                    const base = t.linearIdx(idx2, st);
+                    var mx: f32 = x[base];
+                    for (1..d[axu]) |q| {
+                        var iq = idx2;
+                        iq[axu] = q;
+                        mx = @max(mx, x[t.linearIdx(iq, st)]);
+                    }
+                    var sum: f32 = 0;
+                    for (0..d[axu]) |q| {
+                        var iq = idx2;
+                        iq[axu] = q;
+                        const p = t.linearIdx(iq, st);
+                        const e = @exp(x[p] - mx);
+                        y[p] = e;
+                        sum += e;
+                    }
+                    const inv_s = 1.0 / sum;
+                    for (0..d[axu]) |q| {
+                        var iq = idx2;
+                        iq[axu] = q;
+                        y[t.linearIdx(iq, st)] *= inv_s;
+                    }
                 }
             }
         },
@@ -898,74 +940,7 @@ fn fastLog4(x: @Vector(4, f32)) @Vector(4, f32) {
 }
 
 fn matmul2(A: []const f32, B: []const f32, C: []f32, m: usize, k: usize, n: usize) void {
-    // 4 行 × 8 列寄存器分块 GEMM：4 条独立 NEON FMA 链，内层 k 零读写 C、B 带宽降 4×
-    const Vec8F = @Vector(8, f32);
-    var i: usize = 0;
-    while (i + 4 <= m) : (i += 4) {
-        const a0 = A[i * k ..][0..k];
-        const a1 = A[(i + 1) * k ..][0..k];
-        const a2 = A[(i + 2) * k ..][0..k];
-        const a3 = A[(i + 3) * k ..][0..k];
-        const c0 = C[i * n ..][0..n];
-        const c1 = C[(i + 1) * n ..][0..n];
-        const c2 = C[(i + 2) * n ..][0..n];
-        const c3 = C[(i + 3) * n ..][0..n];
-        var j: usize = 0;
-        while (j + 8 <= n) : (j += 8) {
-            var acc0: Vec8F = @splat(0);
-            var acc1: Vec8F = @splat(0);
-            var acc2: Vec8F = @splat(0);
-            var acc3: Vec8F = @splat(0);
-            for (0..k) |q| {
-                const vb: Vec8F = B[q * n + j ..][0..8].*;
-                acc0 = @mulAdd(Vec8F, @splat(a0[q]), vb, acc0);
-                acc1 = @mulAdd(Vec8F, @splat(a1[q]), vb, acc1);
-                acc2 = @mulAdd(Vec8F, @splat(a2[q]), vb, acc2);
-                acc3 = @mulAdd(Vec8F, @splat(a3[q]), vb, acc3);
-            }
-            c0[j..][0..8].* = acc0;
-            c1[j..][0..8].* = acc1;
-            c2[j..][0..8].* = acc2;
-            c3[j..][0..8].* = acc3;
-        }
-        if (j < n) {
-            @memset(c0[j..n], 0);
-            @memset(c1[j..n], 0);
-            @memset(c2[j..n], 0);
-            @memset(c3[j..n], 0);
-            for (0..k) |q| {
-                const br = B[q * n ..][0..n];
-                for (j..n) |jj| {
-                    const bv = br[jj];
-                    c0[jj] += a0[q] * bv;
-                    c1[jj] += a1[q] * bv;
-                    c2[jj] += a2[q] * bv;
-                    c3[jj] += a3[q] * bv;
-                }
-            }
-        }
-    }
-    while (i < m) : (i += 1) {
-        const ar = A[i * k ..][0..k];
-        const cr = C[i * n ..][0..n];
-        var j: usize = 0;
-        while (j + 8 <= n) : (j += 8) {
-            var acc: Vec8F = @splat(0);
-            for (0..k) |q| {
-                const vb: Vec8F = B[q * n + j ..][0..8].*;
-                acc = @mulAdd(Vec8F, @splat(ar[q]), vb, acc);
-            }
-            cr[j..][0..8].* = acc;
-        }
-        if (j < n) {
-            @memset(cr[j..n], 0);
-            for (0..k) |q| {
-                const av = ar[q];
-                const br = B[q * n ..][0..n];
-                for (j..n) |jj| cr[jj] += av * br[jj];
-            }
-        }
-    }
+    kernels.matmulF32(A, B, C, m, k, n);
 }
 
 fn binArith(s: *Section, nd: *Node) Error!void {
@@ -1328,23 +1303,51 @@ fn execWhere(s: *Section, nd: *Node) Error!void {
     const db = dimsOf(s, nd.ins[2]);
 
     const o = t.bcastOut(t.bcastOut(da, db), dc);
-    const stz = t.strides(o);
     const stc = t.bcastStrides(dc, o);
     const sta = t.bcastStrides(da, o);
     const stb = t.bcastStrides(db, o);
 
-    var i: usize = 0;
-    const n = t.numel(o);
-    while (i < n) : (i += 1) {
-        const idx = decompose(i, stz, o);
-        const cv = cond[t.linearIdx(idx, stc)];
-        if (yv == .f) {
-            yv.f[i] = if (cv) av.f[t.linearIdx(idx, sta)] else bv.f[t.linearIdx(idx, stb)];
-        } else if (yv == .i64v) {
-            yv.i64v[i] = if (cv) av.i64v[t.linearIdx(idx, sta)] else bv.i64v[t.linearIdx(idx, stb)];
-        } else if (yv == .bv) {
-            yv.bv[i] = if (cv) av.bv[t.linearIdx(idx, sta)] else bv.bv[t.linearIdx(idx, stb)];
-        } else return Error.Unsupported;
+    // P3 优化：4 层嵌套零除法替代 decompose()（原 54K 元素 × 4 次 udiv）
+    var yi: usize = 0;
+    for (0..o[0]) |a0| {
+        const c0 = a0 * stc[0];
+        const x0 = a0 * sta[0];
+        const y0 = a0 * stb[0];
+        for (0..o[1]) |a1| {
+            const c1 = c0 + a1 * stc[1];
+            const x1 = x0 + a1 * sta[1];
+            const y1 = y0 + a1 * stb[1];
+            for (0..o[2]) |a2| {
+                const c2 = c1 + a2 * stc[2];
+                const x2 = x1 + a2 * sta[2];
+                const y2 = y1 + a2 * stb[2];
+                switch (yv) {
+                    .f => |yf| {
+                        const af = av.f;
+                        const bf = bv.f;
+                        for (0..o[3]) |a3| {
+                            yf[yi + a3] = if (cond[c2 + a3 * stc[3]]) af[x2 + a3 * sta[3]] else bf[y2 + a3 * stb[3]];
+                        }
+                    },
+                    .i64v => |yi64| {
+                        const ai = av.i64v;
+                        const bi = bv.i64v;
+                        for (0..o[3]) |a3| {
+                            yi64[yi + a3] = if (cond[c2 + a3 * stc[3]]) ai[x2 + a3 * sta[3]] else bi[y2 + a3 * stb[3]];
+                        }
+                    },
+                    .bv => |yb| {
+                        const ab = av.bv;
+                        const bb = bv.bv;
+                        for (0..o[3]) |a3| {
+                            yb[yi + a3] = if (cond[c2 + a3 * stc[3]]) ab[x2 + a3 * sta[3]] else bb[y2 + a3 * stb[3]];
+                        }
+                    },
+                    else => return Error.Unsupported,
+                }
+                yi += o[3];
+            }
+        }
     }
 }
 
@@ -1392,6 +1395,20 @@ fn execTranspose(s: *Section, nd: *Node) Error!void {
     }
     const st = t.strides(d);
     const ost = t.strides(od);
+    // P3 快路径：末维不动（perm[3]==3，覆盖多头注意力全部 head_dim=12/32 转置），整块连续 @memcpy
+    if (perm[3] == 3 and d[3] > 1) {
+        const blk = d[3];
+        for (0..d[0]) |ia| {
+            for (0..d[1]) |ib| {
+                for (0..d[2]) |ic| {
+                    const si: [4]usize = .{ ia, ib, ic, 0 };
+                    const oi: [4]usize = .{ si[perm[0]], si[perm[1]], si[perm[2]], 0 };
+                    @memcpy(y[t.linearIdx(oi, ost)..][0..blk], x[t.linearIdx(si, st)..][0..blk]);
+                }
+            }
+        }
+        return;
+    }
     var ia: usize = 0;
     while (ia < d[0]) : (ia += 1) {
         var ib: usize = 0;
@@ -1531,11 +1548,11 @@ fn execGather(s: *Section, nd: *Node) Error!void {
             const dst_base = (o * idx_n + q) * inner;
             const y_len = y.len();
             if (dst_base + inner > y_len) {
-                std.debug.print("GATHER DST OOB: out={s} y.len={d} idx_n={d} inner={d} data={s} ndim={d} d={any} ax={d}\n", .{ s.defs[nd.outs[0]].name, y_len, idx_n, inner, s.defs[nd.ins[0]].name, s.defs[nd.ins[0]].ndim, d, std.mem.readInt(i32, nd.attr[0..4], .little) });
+                log.print("GATHER DST OOB: out={s} y.len={d} idx_n={d} inner={d}\n", .{ s.defs[nd.outs[0]].name, y_len, idx_n, inner });
                 return Error.Malformed;
             }
             if (src_base + inner > x.len()) {
-                std.debug.print("GATHER OOB: data={s} ndim={d} axu={d} d={any} idx={d} src_base={d} inner={d}\n", .{ s.defs[nd.ins[0]].name, s.defs[nd.ins[0]].ndim, axu, d, idx[q], src_base, inner });
+                log.print("GATHER OOB: data={s} idx={d} src_base={d} inner={d}\n", .{ s.defs[nd.ins[0]].name, idx[q], src_base, inner });
                 return Error.Malformed;
             }
             copyValRange(x, y, src_base, dst_base, inner);
@@ -1563,21 +1580,28 @@ fn execGatherElements(s: *Section, nd: *Node) Error!void {
     const d = dimsOf(s, nd.ins[0]);
     const st = t.strides(d);
     const idx_d = dimsOf(s, nd.ins[1]);
-    const idx_st = t.strides(idx_d);
+    const d_ax: i64 = @intCast(d[axu]);
 
-    var i: usize = 0;
-    while (i < idx.len) : (i += 1) {
-        const yidx = decompose(i, idx_st, idx_d);
-        var xidx = yidx;
-        var src_idx = idx[i];
-        if (src_idx < 0) src_idx += @intCast(d[axu]);
-        xidx[axu] = @intCast(src_idx);
-        const src = t.linearIdx(xidx, st);
-        switch (y) {
-            .f => |v| v[i] = x.f[src],
-            .i64v => |v| v[i] = x.i64v[src],
-            .u8v => |v| v[i] = x.u8v[src],
-            else => return Error.Unsupported,
+    // P3 优化：4 层嵌套零除法替代 decompose()
+    var yi: usize = 0;
+    for (0..idx_d[0]) |a0| {
+        for (0..idx_d[1]) |a1| {
+            for (0..idx_d[2]) |a2| {
+                for (0..idx_d[3]) |a3| {
+                    var xidx: [4]usize = .{ a0, a1, a2, a3 };
+                    var src_idx = idx[yi];
+                    if (src_idx < 0) src_idx += d_ax;
+                    xidx[axu] = @intCast(src_idx);
+                    const src = t.linearIdx(xidx, st);
+                    switch (y) {
+                        .f => |v| v[yi] = x.f[src],
+                        .i64v => |v| v[yi] = x.i64v[src],
+                        .u8v => |v| v[yi] = x.u8v[src],
+                        else => return Error.Unsupported,
+                    }
+                    yi += 1;
+                }
+            }
         }
     }
 }
@@ -1588,16 +1612,24 @@ fn execExpand(s: *Section, nd: *Node) Error!void {
     const da = dimsOf(s, nd.ins[0]);
     const od = dimsOf(s, nd.outs[0]);
     const stx = t.bcastStrides(da, od);
-    const sty = t.strides(od);
-    var i: usize = 0;
-    while (i < y.len()) : (i += 1) {
-        const idx = decompose(i, sty, od);
-        const src = t.linearIdx(idx, stx);
-        switch (y) {
-            .f => |v| v[i] = x.f[src],
-            .i64v => |v| v[i] = x.i64v[src],
-            .bv => |v| v[i] = x.bv[src],
-            else => return Error.Unsupported,
+    var yi: usize = 0;
+    for (0..od[0]) |a0| {
+        const x0 = a0 * stx[0];
+        for (0..od[1]) |a1| {
+            const x1 = x0 + a1 * stx[1];
+            for (0..od[2]) |a2| {
+                const x2 = x1 + a2 * stx[2];
+                for (0..od[3]) |a3| {
+                    const src = x2 + a3 * stx[3];
+                    switch (y) {
+                        .f => |v| v[yi + a3] = x.f[src],
+                        .i64v => |v| v[yi + a3] = x.i64v[src],
+                        .bv => |v| v[yi + a3] = x.bv[src],
+                        else => return Error.Unsupported,
+                    }
+                }
+                yi += od[3];
+            }
         }
     }
 }
@@ -1646,6 +1678,24 @@ fn execReduce(s: *Section, nd: *Node) Error!void {
         }
     }
 
+    // P3 快路径：末轴连续归约（BiasNorm/LayerNorm ReduceMean，4-lane NEON，零 udiv）
+    if (axis == 3) {
+        const dim = d[3];
+        const rows = x.len / dim;
+        const inv_dim: f32 = 1.0 / @as(f32, @floatFromInt(dim));
+        const V4 = @Vector(4, f32);
+        for (0..rows) |r| {
+            const row = x[r * dim ..][0..dim];
+            var acc4: V4 = @splat(0.0);
+            var j: usize = 0;
+            while (j + 4 <= dim) : (j += 4) acc4 += row[j..][0..4].*;
+            var acc: f32 = @reduce(.Add, acc4);
+            while (j < dim) : (j += 1) acc += row[j];
+            y[r] = if (nd.op == .ReduceMean) acc * inv_dim else acc;
+        }
+        return;
+    }
+
     var od = d;
     od[axis] = 1;
     const total = t.numel(od);
@@ -1654,16 +1704,11 @@ fn execReduce(s: *Section, nd: *Node) Error!void {
     var i: usize = 0;
     while (i < total) : (i += 1) {
         const oidx = decompose(i, ost, od);
-        var acc: f32 = if (nd.op == .ReduceMean) 0 else 0;
+        var acc: f32 = 0;
         for (0..d[axis]) |q| {
             var xidx = oidx;
             xidx[axis] = q;
-            const v = x[t.linearIdx(xidx, st)];
-            if (nd.op == .ReduceMean) {
-                acc += v;
-            } else {
-                acc += v;
-            }
+            acc += x[t.linearIdx(xidx, st)];
         }
         y[i] = if (nd.op == .ReduceMean) acc / @as(f32, @floatFromInt(d[axis])) else acc;
     }
@@ -1706,8 +1751,6 @@ fn execConv(s: *Section, nd: *Node) Error!void {
     const wo = dy[3];
     const kh = dw[2];
     const kw = dw[3];
-    const ci_g = ci / group;
-    const co_g = co / group;
 
     // 快路径 1：1×1 无填充无步长标准卷积（Zipformer ConvNeXt pw1/pw2，占全部浮点 MAC 的 64%）
     // 等价于 Y[co, ho*wo] = W[co, ci] @ X[ci, ho*wo] + bias
@@ -1733,75 +1776,8 @@ fn execConv(s: *Section, nd: *Node) Error!void {
         return;
     }
 
-    // 快路径 2：外层通道+核循环、内层沿连续 wo 轴 8-lane NEON FMA 累加（覆盖 3×3 embed、7×7 dw、1D depthwise）
-    const V8 = @Vector(8, f32);
-    const hw_o = ho * wo;
-    const hw_i = hi * wi;
-    for (0..n) |b| {
-        for (0..co) |oc| {
-            const y_oc = yv[(b * co + oc) * hw_o ..][0..hw_o];
-            const bval: f32 = if (bv) |bb| bb[oc] else 0;
-            @memset(y_oc, bval);
-
-            const g_i = oc / co_g;
-            for (0..ci_g) |ic| {
-                const cic = g_i * ci_g + ic;
-                const x_ic = xv[(b * ci + cic) * hw_i ..][0..hw_i];
-                const w_base = (oc * ci_g + ic) * kh * kw;
-                for (0..kh) |ki| {
-                    const k_off_h = ki * dilh;
-                    for (0..kw) |kj| {
-                        const wval = wv[w_base + ki * kw + kj];
-                        const vw: V8 = @splat(wval);
-                        const k_off_w = kj * dilw;
-                        for (0..ho) |oi| {
-                            const ih_pad = oi * sh + k_off_h;
-                            if (ih_pad < ph0 or ih_pad >= hi + ph0) continue;
-                            const ihh = ih_pad - ph0;
-                            const x_row = x_ic[ihh * wi ..][0..wi];
-                            const y_row = y_oc[oi * wo ..][0..wo];
-                            if (sw == 1) {
-                                // 有效 oj 满足 ph/pw 边界：pw0 <= oj + k_off_w < wi + pw0
-                                const oj_start: usize = if (k_off_w < pw0) pw0 - k_off_w else 0;
-                                const max_w = wi + pw0;
-                                if (k_off_w >= max_w) continue;
-                                const oj_end: usize = @min(wo, max_w - k_off_w);
-                                if (oj_start >= oj_end) continue;
-                                const x_off = oj_start + k_off_w - pw0;
-                                var oj = oj_start;
-                                while (oj + 8 <= oj_end) : (oj += 8) {
-                                    const vx: V8 = x_row[x_off + (oj - oj_start) ..][0..8].*;
-                                    const vy: V8 = y_row[oj..][0..8].*;
-                                    y_row[oj..][0..8].* = @mulAdd(V8, vw, vx, vy);
-                                }
-                                while (oj < oj_end) : (oj += 1) {
-                                    y_row[oj] += wval * x_row[oj + k_off_w - pw0];
-                                }
-                            } else if (pw0 == 0 and sw == 2 and wo > 0 and (wo - 1) * 2 + k_off_w < wi) {
-                                // 无分支 stride=2 快路径（embed conv2/conv3: 15.2M MACs）
-                                const xr = x_row[k_off_w..];
-                                var oj: usize = 0;
-                                while (oj + 4 <= wo) : (oj += 4) {
-                                    const vx = @Vector(4, f32){ xr[oj * 2], xr[oj * 2 + 2], xr[oj * 2 + 4], xr[oj * 2 + 6] };
-                                    const vy: @Vector(4, f32) = y_row[oj..][0..4].*;
-                                    y_row[oj..][0..4].* = @mulAdd(@Vector(4, f32), @splat(wval), vx, vy);
-                                }
-                                while (oj < wo) : (oj += 1) {
-                                    y_row[oj] += wval * xr[oj * 2];
-                                }
-                            } else {
-                                for (0..wo) |oj| {
-                                    const iw_pad = oj * sw + k_off_w;
-                                    if (iw_pad < pw0 or iw_pad >= wi + pw0) continue;
-                                    y_row[oj] += wval * x_row[iw_pad - pw0];
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // 快路径 2：委派给 .ReleaseFast 独立编译的 8-lane NEON FMA 卷积内核
+    kernels.conv2dF32(xv, wv, bv, yv, n, ci, hi, wi, co, ho, wo, kh, kw, group, sh, sw, ph0, pw0, dilh, dilw);
 }
 
 // ---------------------------------------------------------------------------

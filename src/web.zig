@@ -11,6 +11,7 @@ const std = @import("std");
 const config_mod = @import("config.zig");
 const vp_mod = @import("kws/voiceprint.zig");
 const decoder_mod = @import("kws/decoder.zig");
+const log = @import("log.zig");
 
 pub const MAX_REQ_BYTES: usize = 16 * 1024;
 pub const REC_MAX_SAMPLES: usize = 16000 * 3; // 最长 3 秒 16kHz 录音
@@ -52,7 +53,7 @@ pub const LiveMetrics = struct {
 /// 主音频循环与 HTTP 后台线程共享状态（全部静态缓冲，热路径零堆分配）。
 pub const SharedState = struct {
     mu: std.Io.Mutex = .init,
-    version: []const u8 = "0.6.0",
+    version: []const u8 = "0.7.0",
     config_path_buf: [256]u8 = undefined,
     config_path_len: usize = 0,
     vp_path_buf: [256]u8 = undefined,
@@ -169,11 +170,11 @@ pub const Server = struct {
     fn serveLoop(self: *Server) void {
         const addr = std.Io.net.IpAddress.parseIp4("0.0.0.0", self.port) catch return;
         var listener = addr.listen(self.io, .{ .reuse_address = true }) catch |err| {
-            std.debug.print("[web] listen :{d} failed: {any}\n", .{ self.port, err });
+            log.print("[web] listen :{d} failed: {any}\n", .{ self.port, err });
             return;
         };
         defer listener.deinit(self.io);
-        std.debug.print("[web] UI ready at http://0.0.0.0:{d}/\n", .{self.port});
+        log.print("[web] UI ready at http://0.0.0.0:{d}/\n", .{self.port});
 
         while (self.running.load(.acquire)) {
             var stream = listener.accept(self.io) catch continue;
@@ -196,11 +197,11 @@ fn handleConnection(io: std.Io, state: *SharedState, stream: *std.Io.net.Stream)
         return;
     };
 
-    // 静态首页免鉴权（由页面内口令框携带 X-Auth-Token 访问 /api/*）
+    // 静态首页免鉴权（构建期预 gzip 压缩，音箱端零解压开销，省 ~9.3KB .rodata 与 60% Wi-Fi 流量）
     if (std.mem.eql(u8, req.method, "GET") and
         (std.mem.eql(u8, req.path, "/") or std.mem.eql(u8, req.path, "/index.html")))
     {
-        sendResponse(&writer.interface, "200 OK", "text/html; charset=utf-8", INDEX_HTML);
+        sendGzipHtml(&writer.interface);
         return;
     }
 
@@ -238,6 +239,20 @@ fn handleConnection(io: std.Io, state: *SharedState, stream: *std.Io.net.Stream)
     } else {
         sendResponse(&writer.interface, "404 Not Found", "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"not_found\"}");
     }
+}
+
+fn sendGzipHtml(w: *std.Io.Writer) void {
+    w.print(
+        "HTTP/1.1 200 OK\r\n" ++
+            "Content-Type: text/html; charset=utf-8\r\n" ++
+            "Content-Encoding: gzip\r\n" ++
+            "Vary: Accept-Encoding\r\n" ++
+            "Content-Length: {d}\r\n" ++
+            "Connection: close\r\nCache-Control: no-cache\r\n\r\n",
+        .{INDEX_HTML_GZ.len},
+    ) catch return;
+    w.writeAll(INDEX_HTML_GZ) catch return;
+    w.flush() catch {};
 }
 
 fn sendResponse(w: *std.Io.Writer, status: []const u8, ctype: []const u8, body: []const u8) void {
@@ -798,169 +813,10 @@ fn writeKvStr(w: *std.Io.Writer, key: []const u8, val: []const u8, first: bool) 
 }
 
 // ---------------------------------------------------------------------------
-// 内嵌局域网单页中文 Web UI（零外部 CDN，手机/桌面自适应）
+// 内嵌局域网单页中文 Web UI（构建期预 gzip 压缩，源码见 src/assets/index.html）
 // ---------------------------------------------------------------------------
 
-pub const INDEX_HTML =
-    \\<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-    \\<meta name="viewport" content="width=device-width,initial-scale=1">
-    \\<title>xiaoai-zig · LX06 音箱控制台</title>
-    \\<style>
-    \\:root{--bg:#0f172a;--card:#1e293b;--bd:#334155;--tx:#e2e8f0;--mut:#94a3b8;--pri:#38bdf8;--ok:#34d399;--warn:#fbbf24;--err:#f87171}
-    \\*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
-    \\.wrap{max-width:880px;margin:0 auto;padding:16px}
-    \\header{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px}
-    \\h1{margin:0;font-size:19px}small{color:var(--mut)}
-    \\.tabs{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}
-    \\.tab{padding:8px 14px;border:1px solid var(--bd);background:var(--card);color:var(--tx);border-radius:8px;cursor:pointer}
-    \\.tab.on{background:var(--pri);color:#0f172a;border-color:var(--pri);font-weight:600}
-    \\.pane{display:none}.pane.on{display:block}
-    \\.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin-bottom:14px}
-    \\.card h2{margin:0 0 12px;font-size:15px;color:#f8fafc}
-    \\.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
-    \\.stat{background:#0f172a;border:1px solid var(--bd);border-radius:8px;padding:10px}
-    \\.stat .k{font-size:12px;color:var(--mut)}.stat .v{font-size:18px;font-weight:700;margin-top:2px}
-    \\.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}@media(max-width:640px){.row{grid-template-columns:1fr}}
-    \\label{display:block;font-size:12px;color:var(--mut);margin:8px 0 4px}
-    \\input,select,textarea{width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--bd);background:#0f172a;color:var(--tx);font:inherit}
-    \\textarea{min-height:66px;resize:vertical}
-    \\.btn{padding:9px 14px;border:0;border-radius:8px;cursor:pointer;font-weight:600;background:var(--pri);color:#0f172a}
-    \\.btn.sec{background:#334155;color:var(--tx)}.btn.ok{background:var(--ok);color:#052e16}.btn.err{background:var(--err);color:#450a0a}
-    \\.btn:disabled{opacity:.5;cursor:not-allowed}
-    \\.btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
-    \\.tag{display:inline-block;padding:2px 8px;border-radius:99px;font-size:12px;background:#334155;margin-left:6px}
-    \\.tag.child{background:#f59e0b33;color:#fbbf24}.tag.elderly{background:#a78bfa33;color:#c4b5fd}
-    \\.tag.adult_female{background:#f472b633;color:#f9a8d4}.tag.adult_male{background:#38bdf833;color:#7dd3fc}
-    \\table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:8px;border-bottom:1px solid var(--bd);text-align:left}
-    \\.msg{padding:10px 12px;border-radius:8px;margin-top:10px;display:none}.msg.ok{display:block;background:#064e3b;color:#a7f3d0}.msg.err{display:block;background:#7f1d1d;color:#fecaca}
-    \\.bar{height:8px;background:#0f172a;border-radius:4px;overflow:hidden;margin-top:4px}.bar>i{display:block;height:100%;background:var(--pri)}
-    \\</style></head><body><div class="wrap">
-    \\<header><div><h1>xiaoai-zig · LX06 6麦音箱控制台</h1><small id="ver">连接中...</small></div>
-    \\<div class="btns" style="margin:0"><button class="btn sec" onclick="setToken()">口令</button><button class="btn sec" onclick="loadAll()">刷新</button></div></header>
-    \\<div class="tabs">
-    \\<button class="tab on" onclick="sw(0,this)">实时监控</button>
-    \\<button class="tab" onclick="sw(1,this)">声纹与老人/小孩识别</button>
-    \\<button class="tab" onclick="sw(2,this)">大模型与音频配置</button>
-    \\</div>
-    \\<div id="p0" class="pane on">
-    \\<div class="card"><h2>当前识别到的说话人（自动同步给大模型）</h2>
-    \\<div id="spk" style="font-size:16px;font-weight:600">等待唤醒或测试...</div>
-    \\<div id="spkPrompt" style="margin-top:6px;color:var(--mut);font-size:13px"></div></div>
-    \\<div class="card"><h2>6 麦 DSP 与 Zipformer KWS 实时遥测</h2><div class="grid">
-    \\<div class="stat"><div class="k">声源方位 (0..11)</div><div class="v" id="st_dir">-</div></div>
-    \\<div class="stat"><div class="k">抗电视心形零点</div><div class="v" id="st_tv">-</div></div>
-    \\<div class="stat"><div class="k">音频丢包 Overruns</div><div class="v" id="st_ov">-</div></div>
-    \\<div class="stat"><div class="k">AEC 抑制 / AGC</div><div class="v" id="st_aec">-</div></div>
-    \\<div class="stat"><div class="k">最近唤醒词</div><div class="v" id="st_wake">-</div></div>
-    \\<div class="stat"><div class="k">已注册家庭声纹</div><div class="v" id="st_vp">-</div></div>
-    \\</div><div class="btns">
-    \\<button class="btn sec" onclick="act('led_test')">灯环测试</button>
-    \\<button class="btn sec" onclick="act('reload')">热重载配置</button>
-    \\<button class="btn err" onclick="act('restore_native')">熄灯/让位原生小爱</button>
-    \\</div><div id="m0" class="msg"></div></div></div>
-    \\<div id="p1" class="pane">
-    \\<div class="card"><h2>录入家庭成员声纹（直接用音箱 6 麦波束录制 3 秒）</h2>
-    \\<div class="row">
-    \\<div><label>成员称呼（同名再录自动多样本融合）</label><input id="vp_name" placeholder="例如：爷爷 / 小明 / 妈妈"></div>
-    \\<div><label>人群身份（供模型自动切换老人/儿童回复风格）</label>
-    \\<select id="vp_group"><option value="unknown">自动声学识别（推荐）</option>
-    \\<option value="child">小孩 / 儿童</option><option value="elderly">老人 / 长辈</option>
-    \\<option value="adult_female">成年女性</option><option value="adult_male">成年男性</option></select></div></div>
-    \\<label>专属人设提示词（选填，大模型认出该成员后自动遵循）</label>
-    \\<input id="vp_prompt" placeholder="例如：喜欢听京剧和天气预报，说话慢一点；或：今年6岁喜欢恐龙故事">
-    \\<div class="btns">
-    \\<button class="btn ok" id="btnEnr" onclick="enroll()">🎙 开始录制 3 秒并注册</button>
-    \\<button class="btn" id="btnTst" onclick="testVp()">🧪 2 秒现场识别测试</button>
-    \\</div><div id="m1" class="msg"></div><div id="tstRes" style="margin-top:10px"></div></div>
-    \\<div class="card"><h2>已注册家庭声纹档案（最多 16 人）</h2>
-    \\<table><thead><tr><th>成员</th><th>人群</th><th>基频 F0</th><th>样本</th><th>专属提示</th><th>操作</th></tr></thead>
-    \\<tbody id="vpList"></tbody></table></div></div>
-    \\<div id="p2" class="pane"><form id="cf" onsubmit="saveCfg(event)">
-    \\<div class="card"><h2>豆包 O2 实时语音大模型</h2><div class="row">
-    \\<div><label>火山 X-Api-Key</label><input name="api_key" type="password" placeholder="填写后启用豆包实时对话"></div>
-    \\<div><label>音色 Speaker</label><input name="voice"></div>
-    \\<div><label>助手称呼</label><input name="bot_name"></div>
-    \\<div><label>联网搜索 API Key（选填）</label><input name="websearch_api_key" type="password"></div>
-    \\</div><label>基础人设 System Role</label><textarea name="system_role"></textarea>
-    \\<label>说话风格 Speaking Style</label><input name="speaking_style"></div>
-    \\<div class="card"><h2>自定义唤醒词（写入 config.ini，保存即热生效，免重启）</h2>
-    \\<small style="color:var(--mut)">每行一条或用分号 ; 分隔；留空使用默认「豆包豆包」。中文写 <b>词名=带声调拼音</b>（自动生成儿童/老人轻声变体），英文写 CMU 音素；自动保留 6 条退出指令。</small>
-    \\<div class="btns" style="margin:8px 0">
-    \\<button type="button" class="btn sec" style="padding:5px 10px;font-size:12px" onclick="addKw('豆包豆包=dou4 bao1 dou4 bao1')">+ 豆包豆包</button>
-    \\<button type="button" class="btn sec" style="padding:5px 10px;font-size:12px" onclick="addKw('小智小智=xiao3 zhi4 xiao3 zhi4')">+ 小智小智</button>
-    \\<button type="button" class="btn sec" style="padding:5px 10px;font-size:12px" onclick="addKw('你好小美=ni3 hao3 xiao3 mei3')">+ 你好小美</button>
-    \\<button type="button" class="btn sec" style="padding:5px 10px;font-size:12px" onclick="addKw('你好贾维斯=ni3 hao3 jia3 wei2 si1')">+ 你好贾维斯</button>
-    \\<button type="button" class="btn sec" style="padding:5px 10px;font-size:12px" onclick="addKw('HH EY1 S IH1 R IY0 :2.2 #0.15 @HEY_SIRI')">+ Hey Siri</button>
-    \\<button type="button" class="btn sec" style="padding:5px 10px;font-size:12px" onclick="clrKw()">恢复默认</button>
-    \\</div>
-    \\<textarea name="keywords" id="kwBox" placeholder="例如：\n小智小智=xiao3 zhi4 xiao3 zhi4\n豆包豆包=dou4 bao1 dou4 bao1"></textarea>
-    \\</div>
-    \\<div class="card"><h2>6 麦唤醒、声纹与音频增益</h2><div class="row">
-    \\<div><label>麦克风增益 s32_shift (14=原厂, 13=儿童/远场推荐, 12=极高)</label><input name="s32_shift" type="number" min="8" max="16"></div>
-    \\<div><label>播放音量增益 playback_gain (0.1~3.0)</label><input name="playback_gain" type="number" step="0.05" min="0.1" max="3.0"></div>
-    \\<div><label>唤醒阈值 kws_threshold (0.05~0.50)</label><input name="kws_threshold" type="number" step="0.01"></div>
-    \\<div><label>声纹匹配阈值 voiceprint_threshold (0.50~0.95)</label><input name="voiceprint_threshold" type="number" step="0.01"></div>
-    \\<div><label>唤醒应答词 say_hello</label><input name="say_hello"></div>
-    \\<div><label>KWS 因果 AGC / 声纹开关 / 自动注入大模型</label>
-    \\<div style="display:flex;gap:12px;padding-top:6px">
-    \\<label style="margin:0"><input type="checkbox" name="kws_agc" style="width:auto"> AGC</label>
-    \\<label style="margin:0"><input type="checkbox" name="voiceprint_enabled" style="width:auto"> 声纹</label>
-    \\<label style="margin:0"><input type="checkbox" name="voiceprint_auto_prompt" style="width:auto"> 自动注入</label>
-    \\</div></div></div></div>
-    \\<div class="card"><h2>open-xiaoai 与网页后台</h2><div class="row">
-    \\<div><label>open-xiaoai 服务端列表（逗号分隔）</label><input name="servers" placeholder="ws://192.168.1.10:4399"></div>
-    \\<div><label>多服务切换词</label><input name="switch_keywords"></div>
-    \\<div><label>网页访问口令（留空免密）</label><input name="web_password" type="password"></div>
-    \\<div><label>网页端口（重启生效）</label><input name="web_port" type="number"></div>
-    \\</div><div class="btns"><button class="btn ok" type="submit">保存配置并热生效</button></div>
-    \\<div id="m2" class="msg"></div></div></form></div></div>
-    \\<script>
-    \\const $=id=>document.getElementById(id);
-    \\const esc=s=>String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-    \\let tok=localStorage.getItem('x_tok')||'';
-    \\function sw(i,b){document.querySelectorAll('.pane').forEach((p,k)=>p.classList.toggle('on',k===i));document.querySelectorAll('.tab').forEach(t=>t.classList.remove('on'));b.classList.add('on')}
-    \\function msg(id,txt,ok){const e=$(id);e.textContent=txt;e.className='msg '+(ok?'ok':'err')}
-    \\function setToken(){const v=prompt('请输入网页访问口令（留空清除）',tok);if(v!==null){tok=v;localStorage.setItem('x_tok',v);loadAll()}}
-    \\async function api(u,body){const opt={method:body?'POST':'GET',headers:{'X-Auth-Token':tok}};if(body){opt.headers['Content-Type']='application/x-www-form-urlencoded';opt.body=new URLSearchParams(body)}
-    \\const r=await fetch(u,opt);const j=await r.json();if(r.status===401){setToken();throw 'auth'}return j}
-    \\async function loadStatus(){try{const s=await api('/api/status');$('ver').textContent='v'+s.version+(s.recording?' · 正在录音...':' · 运行正常');
-    \\$('st_dir').textContent=s.dir*30+'° (#'+s.dir+')';$('st_tv').textContent=s.tv_mode?'已开启':'静音/常规';
-    \\$('st_ov').textContent=s.overruns;$('st_aec').textContent=s.aec_db+' dB / '+s.agc_gain+'x';
-    \\$('st_wake').textContent=s.last_wake?(s.last_wake+' ('+s.last_wake_score+')'):'暂无';$('st_vp').textContent=s.voiceprint_count+' 人';
-    \\const sp=s.speaker;if(sp&&sp.f0_hz>0){$('spk').innerHTML=(sp.registered?('家庭成员：'+esc(sp.name)):'未注册访客')+'<span class="tag '+esc(sp.group)+'">'+esc(sp.group_zh)+'</span>'
-    \\+' <small style="font-weight:400">F0='+sp.f0_hz+'Hz'+(sp.registered?(' · 相似度='+sp.similarity):(' · 老龄指数='+sp.elderly_score))+'</small>';
-    \\$('spkPrompt').textContent=sp.prompt||'（未触发特定人群人设注入）'}}catch(e){}}
-    \\async function loadCfg(){try{const r=await api('/api/config');const c=r.config;const f=$('cf');
-    \\for(const k in c){const el=f.elements[k];if(!el)continue;if(el.type==='checkbox')el.checked=!!c[k];
-    \\else if(k==='keywords')el.value=(c[k]||'').split(';').map(x=>x.trim()).filter(Boolean).join('\n');
-    \\else el.value=c[k]??''}}catch(e){}}
-    \\function addKw(line){const b=$('kwBox');const cur=b.value.split(/\n|;/).map(x=>x.trim()).filter(Boolean);if(!cur.includes(line))cur.push(line);b.value=cur.join('\n')}
-    \\function clrKw(){$('kwBox').value=''}
-    \\async function saveCfg(ev){ev.preventDefault();const f=$('cf');const d={};
-    \\for(const el of f.elements){if(!el.name)continue;d[el.name]=el.type==='checkbox'?(el.checked?'true':'false'):el.value}
-    \\try{const r=await api('/api/config',d);msg('m2',r.ok?('已保存至 '+r.saved_to+' 并热生效'):('保存失败：'+r.error),r.ok);if(r.ok&&d.web_password!==undefined){tok=d.web_password;localStorage.setItem('x_tok',tok)}}catch(e){msg('m2','请求失败',false)}}
-    \\async function loadVp(){try{const r=await api('/api/voiceprints');const tb=$('vpList');tb.innerHTML='';
-    \\if(!r.profiles.length){tb.innerHTML='<tr><td colspan="6" style="color:var(--mut)">尚未录入家庭声纹（仍可自动零样本识别老人/小孩）</td></tr>';return}
-    \\for(const p of r.profiles){const tr=document.createElement('tr');
-    \\tr.innerHTML='<td><b>'+esc(p.name)+'</b></td><td><span class="tag '+esc(p.group)+'">'+esc(p.group_zh)+'</span></td><td>'+p.f0_hz+' Hz</td><td>'+p.samples+'</td><td>'+esc(p.prompt||'-')+'</td><td><button class="btn err" style="padding:4px 8px;font-size:12px" data-n="'+esc(p.name)+'">删除</button></td>';
-    \\tr.querySelector('button').onclick=e=>delVp(e.target.dataset.n);tb.appendChild(tr)}}catch(e){}}
-    \\async function enroll(){const n=$('vp_name').value.trim();if(!n){msg('m1','请先填写成员称呼',false);return}
-    \\$('btnEnr').disabled=true;msg('m1','请现在对着音箱清晰说话 3 秒（例如：豆包豆包，今天天气怎么样）...',true);
-    \\try{const r=await api('/api/voiceprints/enroll',{name:n,group:$('vp_group').value,prompt:$('vp_prompt').value.trim()});
-    \\msg('m1',r.ok?('注册成功！'+r.name+'（'+r.group_zh+'，F0='+r.f0_hz+'Hz，累计 '+r.samples+' 次样本）'):('失败：'+r.error),r.ok);loadVp();loadStatus()}catch(e){msg('m1','录制请求异常',false)}finally{$('btnEnr').disabled=false}}
-    \\async function testVp(){$('btnTst').disabled=true;msg('m1','请现在对着音箱说句话（录制 2 秒）...',true);
-    \\try{const r=await api('/api/voiceprints/test',{go:'1'});
-    \\if(!r.ok){msg('m1','测试失败：'+r.error,false);return}
-    \\msg('m1','识别完成：'+(r.registered?('命中「'+r.name+'」'):'未注册访客')+' · 人群='+r.group_zh+' (F0='+r.f0_hz+'Hz)',true);
-    \\let h='<div style="font-size:13px;color:var(--mut)">注入大模型提示：'+esc(r.prompt||'无')+'</div>';
-    \\for(const s of r.scores){const pct=Math.max(0,Math.min(100,Math.round(s.score*100)));h+='<div style="margin-top:6px">'+esc(s.name)+' ('+esc(s.group_zh)+') : <b>'+s.score+'</b><div class="bar"><i style="width:'+pct+'%"></i></div></div>'}
-    \\$('tstRes').innerHTML=h;loadStatus()}catch(e){msg('m1','测试请求异常',false)}finally{$('btnTst').disabled=false}}
-    \\async function delVp(n){if(!confirm('确定删除成员「'+n+'」？'))return;await api('/api/voiceprints/delete',{name:n});loadVp();loadStatus()}
-    \\async function act(c){const r=await api('/api/action',{cmd:c});msg('m0',r.msg||r.error,r.ok)}
-    \\function loadAll(){loadStatus();loadCfg();loadVp()}
-    \\loadAll();setInterval(loadStatus,3000);
-    \\</script></body></html>
-;
+pub const INDEX_HTML_GZ = @embedFile("assets/index.html.gz");
 
 // ---------------------------------------------------------------------------
 // 单元测试
@@ -1002,4 +858,9 @@ test "web SharedState builds valid status, config and voiceprints JSON" {
 
     const vjson = try buildVoiceprintsJson(io, &st, &buf);
     try std.testing.expectEqualStrings("{\"ok\":true,\"profiles\":[]}", vjson);
+
+    // 验证预压缩 Web UI 为合法 gzip 流且体积极小
+    try std.testing.expect(INDEX_HTML_GZ.len > 100 and INDEX_HTML_GZ.len < 8192);
+    try std.testing.expectEqual(@as(u8, 0x1f), INDEX_HTML_GZ[0]);
+    try std.testing.expectEqual(@as(u8, 0x8b), INDEX_HTML_GZ[1]);
 }

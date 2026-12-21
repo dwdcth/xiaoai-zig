@@ -90,17 +90,26 @@ test "dotI8 saturating-widening lesson regression (i8 direct reduce wraps)" {
 // Zipformer 算子层（Phase 2 后半）：ONNX 语义逐条对齐
 // ===========================================================================
 
-/// ONNX DynamicQuantizeLinear（per-tensor，u8 量化）：
+/// ONNX DynamicQuantizeLinear（per-tensor，u8 量化，P3 8-lane NEON 向量化）：
 ///   scale = (max(max_x,0) − min(min_x,0)) / 255
 ///   zp    = clamp(round(−min/scale), 0, 255)   （scale==0 时全 0）
 ///   q     = clamp(round(x/scale) + zp, 0, 255)
 pub fn dynamicQuantizeLinear(x: []const f32, out: []u8) struct { scale: f32, zp: u8 } {
     std.debug.assert(x.len == out.len);
-    var mx: f32 = 0;
-    var mn: f32 = 0;
-    for (x) |v| {
-        mx = @max(mx, v);
-        mn = @min(mn, v);
+    const V8F = @Vector(8, f32);
+    var vmax: V8F = @splat(0.0);
+    var vmin: V8F = @splat(0.0);
+    var i: usize = 0;
+    while (i + 8 <= x.len) : (i += 8) {
+        const v: V8F = x[i..][0..8].*;
+        vmax = @max(vmax, v);
+        vmin = @min(vmin, v);
+    }
+    var mx: f32 = @reduce(.Max, vmax);
+    var mn: f32 = @reduce(.Min, vmin);
+    while (i < x.len) : (i += 1) {
+        mx = @max(mx, x[i]);
+        mn = @min(mn, x[i]);
     }
     const scale = (mx - mn) / 255.0;
     if (scale == 0) {
@@ -110,11 +119,442 @@ pub fn dynamicQuantizeLinear(x: []const f32, out: []u8) struct { scale: f32, zp:
     const inv: f32 = 1.0 / scale;
     const zpf: f32 = @round(std.math.clamp(-mn * inv, 0, 255));
     const zp: u8 = @intFromFloat(zpf);
-    for (x, out) |v, *o| {
-        const q = @round(v * inv) + zpf;
-        o.* = @intFromFloat(std.math.clamp(q, 0, 255));
+    const v_inv: V8F = @splat(inv);
+    const v_zp: V8F = @splat(zpf);
+    const v_lo: V8F = @splat(0.0);
+    const v_hi: V8F = @splat(255.0);
+    i = 0;
+    while (i + 8 <= x.len) : (i += 8) {
+        const v: V8F = x[i..][0..8].*;
+        const qf = @min(@max(@round(v * v_inv) + v_zp, v_lo), v_hi);
+        const qi: @Vector(8, u32) = @intFromFloat(qf);
+        const qb: @Vector(8, u8) = @truncate(qi);
+        out[i..][0..8].* = qb;
+    }
+    while (i < x.len) : (i += 1) {
+        const q = @round(x[i] * inv) + zpf;
+        out[i] = @intFromFloat(std.math.clamp(q, 0, 255));
     }
     return .{ .scale = scale, .zp = zp };
+}
+
+/// 热路径对称 int8 MatMulInteger（bzp == 0）：4 行 × 16 列寄存器分块 + NEON smlal 扩宽乘加。
+/// 单独以 .ReleaseFast 编译，由 LLVM 自动生成无溢出的 smlal.4s / smlal2.4s 流水线。
+pub fn matMulIntegerSym(
+    a: []const u8,
+    azp: i32,
+    B: []const i8,
+    C: []i32,
+    batch: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+) void {
+    const V8I8 = @Vector(8, i8);
+    const V8I16 = @Vector(8, i16);
+    const V8I32 = @Vector(8, i32);
+    var b: usize = 0;
+    while (b < batch) : (b += 1) {
+        const ab = a[b * m * k ..][0 .. m * k];
+        const Cb = C[b * m * n ..][0 .. m * n];
+        var i: usize = 0;
+        while (i + 4 <= m) : (i += 4) {
+            const ar0 = ab[i * k ..][0..k];
+            const ar1 = ab[(i + 1) * k ..][0..k];
+            const ar2 = ab[(i + 2) * k ..][0..k];
+            const ar3 = ab[(i + 3) * k ..][0..k];
+            const cr0 = Cb[i * n ..][0..n];
+            const cr1 = Cb[(i + 1) * n ..][0..n];
+            const cr2 = Cb[(i + 2) * n ..][0..n];
+            const cr3 = Cb[(i + 3) * n ..][0..n];
+            var j: usize = 0;
+            while (j + 16 <= n) : (j += 16) {
+                var acc0_lo: V8I32 = @splat(0);
+                var acc0_hi: V8I32 = @splat(0);
+                var acc1_lo: V8I32 = @splat(0);
+                var acc1_hi: V8I32 = @splat(0);
+                var acc2_lo: V8I32 = @splat(0);
+                var acc2_hi: V8I32 = @splat(0);
+                var acc3_lo: V8I32 = @splat(0);
+                var acc3_hi: V8I32 = @splat(0);
+                for (0..k) |kk| {
+                    const br = B[kk * n + j ..];
+                    const vb_lo: V8I32 = @as(V8I16, @as(V8I8, br[0..8].*));
+                    const vb_hi: V8I32 = @as(V8I16, @as(V8I8, br[8..16].*));
+                    const av0: V8I32 = @as(V8I16, @splat(@as(i16, @intCast(@as(i32, ar0[kk]) - azp))));
+                    const av1: V8I32 = @as(V8I16, @splat(@as(i16, @intCast(@as(i32, ar1[kk]) - azp))));
+                    const av2: V8I32 = @as(V8I16, @splat(@as(i16, @intCast(@as(i32, ar2[kk]) - azp))));
+                    const av3: V8I32 = @as(V8I16, @splat(@as(i16, @intCast(@as(i32, ar3[kk]) - azp))));
+                    acc0_lo += av0 * vb_lo;
+                    acc0_hi += av0 * vb_hi;
+                    acc1_lo += av1 * vb_lo;
+                    acc1_hi += av1 * vb_hi;
+                    acc2_lo += av2 * vb_lo;
+                    acc2_hi += av2 * vb_hi;
+                    acc3_lo += av3 * vb_lo;
+                    acc3_hi += av3 * vb_hi;
+                }
+                cr0[j..][0..8].* = acc0_lo;
+                cr0[j + 8 ..][0..8].* = acc0_hi;
+                cr1[j..][0..8].* = acc1_lo;
+                cr1[j + 8 ..][0..8].* = acc1_hi;
+                cr2[j..][0..8].* = acc2_lo;
+                cr2[j + 8 ..][0..8].* = acc2_hi;
+                cr3[j..][0..8].* = acc3_lo;
+                cr3[j + 8 ..][0..8].* = acc3_hi;
+            }
+            if (j < n) {
+                @memset(cr0[j..n], 0);
+                @memset(cr1[j..n], 0);
+                @memset(cr2[j..n], 0);
+                @memset(cr3[j..n], 0);
+                for (0..k) |kk| {
+                    const av0: i32 = @as(i32, ar0[kk]) - azp;
+                    const av1: i32 = @as(i32, ar1[kk]) - azp;
+                    const av2: i32 = @as(i32, ar2[kk]) - azp;
+                    const av3: i32 = @as(i32, ar3[kk]) - azp;
+                    const br = B[kk * n ..][0..n];
+                    for (j..n) |jj| {
+                        const bv: i32 = br[jj];
+                        cr0[jj] += av0 * bv;
+                        cr1[jj] += av1 * bv;
+                        cr2[jj] += av2 * bv;
+                        cr3[jj] += av3 * bv;
+                    }
+                }
+            }
+        }
+        while (i < m) : (i += 1) {
+            const ar = ab[i * k ..][0..k];
+            const cr = Cb[i * n ..][0..n];
+            var j: usize = 0;
+            while (j + 16 <= n) : (j += 16) {
+                var acc_lo: V8I32 = @splat(0);
+                var acc_hi: V8I32 = @splat(0);
+                for (0..k) |kk| {
+                    const br = B[kk * n + j ..];
+                    const vb_lo: V8I32 = @as(V8I16, @as(V8I8, br[0..8].*));
+                    const vb_hi: V8I32 = @as(V8I16, @as(V8I8, br[8..16].*));
+                    const av: V8I32 = @as(V8I16, @splat(@as(i16, @intCast(@as(i32, ar[kk]) - azp))));
+                    acc_lo += av * vb_lo;
+                    acc_hi += av * vb_hi;
+                }
+                cr[j..][0..8].* = acc_lo;
+                cr[j + 8 ..][0..8].* = acc_hi;
+            }
+            if (j < n) {
+                @memset(cr[j..n], 0);
+                for (0..k) |kk| {
+                    const av: i32 = @as(i32, ar[kk]) - azp;
+                    const br = B[kk * n ..][0..n];
+                    for (j..n) |jj| cr[jj] += av * @as(i32, br[jj]);
+                }
+            }
+        }
+    }
+}
+
+/// 热路径 L1 面板打包 6×8 NEON FMA 浮点 GEMM（用于 MatMul、1×1 Pointwise Conv 与 im2col 卷积）。
+/// 将 B 按 KC×8 面板连续打包进 12 KB L1 常驻缓冲，消除跨步访存与 32~96× 重复 DRAM 抖动！
+pub fn matmulF32(A: []const f32, B: []const f32, C: []f32, m: usize, k: usize, n: usize) void {
+    const Vec8F = @Vector(8, f32);
+    const Vec4F = @Vector(4, f32);
+    const KC: usize = 384; // 384×8×4B = 12 KB，完整覆盖 pw1(128)/pw2(384)/conv7(288) 单遍零回读！
+    var pb: [KC * 8]f32 = undefined;
+
+    var k0: usize = 0;
+    while (k0 < k) : (k0 += KC) {
+        const kb = @min(KC, k - k0);
+        const first_k = (k0 == 0);
+
+        // 1) 主路径：每次打包 B[k0..k0+kb, j..j+8] 到 L1 连续缓冲，外层 j 内层 6 行并行 FMA
+        var j: usize = 0;
+        while (j + 8 <= n) : (j += 8) {
+            for (0..kb) |q| {
+                pb[q * 8 ..][0..8].* = B[(k0 + q) * n + j ..][0..8].*;
+            }
+
+            var i: usize = 0;
+            while (i + 6 <= m) : (i += 6) {
+                const a0 = A[i * k + k0 ..][0..kb];
+                const a1 = A[(i + 1) * k + k0 ..][0..kb];
+                const a2 = A[(i + 2) * k + k0 ..][0..kb];
+                const a3 = A[(i + 3) * k + k0 ..][0..kb];
+                const a4 = A[(i + 4) * k + k0 ..][0..kb];
+                const a5 = A[(i + 5) * k + k0 ..][0..kb];
+                const c0 = C[i * n + j ..][0..8];
+                const c1 = C[(i + 1) * n + j ..][0..8];
+                const c2 = C[(i + 2) * n + j ..][0..8];
+                const c3 = C[(i + 3) * n + j ..][0..8];
+                const c4 = C[(i + 4) * n + j ..][0..8];
+                const c5 = C[(i + 5) * n + j ..][0..8];
+                var acc0: Vec8F = if (first_k) @splat(0) else c0.*;
+                var acc1: Vec8F = if (first_k) @splat(0) else c1.*;
+                var acc2: Vec8F = if (first_k) @splat(0) else c2.*;
+                var acc3: Vec8F = if (first_k) @splat(0) else c3.*;
+                var acc4: Vec8F = if (first_k) @splat(0) else c4.*;
+                var acc5: Vec8F = if (first_k) @splat(0) else c5.*;
+                for (0..kb) |q| {
+                    const vb: Vec8F = pb[q * 8 ..][0..8].*;
+                    acc0 = @mulAdd(Vec8F, @splat(a0[q]), vb, acc0);
+                    acc1 = @mulAdd(Vec8F, @splat(a1[q]), vb, acc1);
+                    acc2 = @mulAdd(Vec8F, @splat(a2[q]), vb, acc2);
+                    acc3 = @mulAdd(Vec8F, @splat(a3[q]), vb, acc3);
+                    acc4 = @mulAdd(Vec8F, @splat(a4[q]), vb, acc4);
+                    acc5 = @mulAdd(Vec8F, @splat(a5[q]), vb, acc5);
+                }
+                c0.* = acc0;
+                c1.* = acc1;
+                c2.* = acc2;
+                c3.* = acc3;
+                c4.* = acc4;
+                c5.* = acc5;
+            }
+            while (i + 2 <= m) : (i += 2) {
+                const a0 = A[i * k + k0 ..][0..kb];
+                const a1 = A[(i + 1) * k + k0 ..][0..kb];
+                const c0 = C[i * n + j ..][0..8];
+                const c1 = C[(i + 1) * n + j ..][0..8];
+                var acc0: Vec8F = if (first_k) @splat(0) else c0.*;
+                var acc1: Vec8F = if (first_k) @splat(0) else c1.*;
+                for (0..kb) |q| {
+                    const vb: Vec8F = pb[q * 8 ..][0..8].*;
+                    acc0 = @mulAdd(Vec8F, @splat(a0[q]), vb, acc0);
+                    acc1 = @mulAdd(Vec8F, @splat(a1[q]), vb, acc1);
+                }
+                c0.* = acc0;
+                c1.* = acc1;
+            }
+            if (i < m) {
+                const ar = A[i * k + k0 ..][0..kb];
+                const cr = C[i * n + j ..][0..8];
+                var acc: Vec8F = if (first_k) @splat(0) else cr.*;
+                for (0..kb) |q| {
+                    const vb: Vec8F = pb[q * 8 ..][0..8].*;
+                    acc = @mulAdd(Vec8F, @splat(ar[q]), vb, acc);
+                }
+                cr.* = acc;
+            }
+        }
+
+        // 2) 4 列向量尾部
+        if (j + 4 <= n) {
+            for (0..kb) |q| {
+                pb[q * 4 ..][0..4].* = B[(k0 + q) * n + j ..][0..4].*;
+            }
+            var i: usize = 0;
+            while (i + 4 <= m) : (i += 4) {
+                const a0 = A[i * k + k0 ..][0..kb];
+                const a1 = A[(i + 1) * k + k0 ..][0..kb];
+                const a2 = A[(i + 2) * k + k0 ..][0..kb];
+                const a3 = A[(i + 3) * k + k0 ..][0..kb];
+                const c0 = C[i * n + j ..][0..4];
+                const c1 = C[(i + 1) * n + j ..][0..4];
+                const c2 = C[(i + 2) * n + j ..][0..4];
+                const c3 = C[(i + 3) * n + j ..][0..4];
+                var acc0: Vec4F = if (first_k) @splat(0) else c0.*;
+                var acc1: Vec4F = if (first_k) @splat(0) else c1.*;
+                var acc2: Vec4F = if (first_k) @splat(0) else c2.*;
+                var acc3: Vec4F = if (first_k) @splat(0) else c3.*;
+                for (0..kb) |q| {
+                    const vb: Vec4F = pb[q * 4 ..][0..4].*;
+                    acc0 = @mulAdd(Vec4F, @splat(a0[q]), vb, acc0);
+                    acc1 = @mulAdd(Vec4F, @splat(a1[q]), vb, acc1);
+                    acc2 = @mulAdd(Vec4F, @splat(a2[q]), vb, acc2);
+                    acc3 = @mulAdd(Vec4F, @splat(a3[q]), vb, acc3);
+                }
+                c0.* = acc0;
+                c1.* = acc1;
+                c2.* = acc2;
+                c3.* = acc3;
+            }
+            while (i < m) : (i += 1) {
+                const ar = A[i * k + k0 ..][0..kb];
+                const cr = C[i * n + j ..][0..4];
+                var acc: Vec4F = if (first_k) @splat(0) else cr.*;
+                for (0..kb) |q| {
+                    const vb: Vec4F = pb[q * 4 ..][0..4].*;
+                    acc = @mulAdd(Vec4F, @splat(ar[q]), vb, acc);
+                }
+                cr.* = acc;
+            }
+            j += 4;
+        }
+
+        // 3) 0..3 列标量尾部
+        if (j < n) {
+            for (0..m) |i| {
+                const ar = A[i * k + k0 ..][0..kb];
+                const cr = C[i * n ..][0..n];
+                if (first_k) @memset(cr[j..n], 0);
+                for (0..kb) |q| {
+                    const av = ar[q];
+                    const br = B[(k0 + q) * n ..][0..n];
+                    for (j..n) |jj| cr[jj] += av * br[jj];
+                }
+            }
+        }
+    }
+}
+
+/// 热路径 8-lane NEON FMA 卷积内核（覆盖 Embedder 3×3、7×7 dw 与 1D depthwise）。
+pub fn conv2dF32(
+    xv: []const f32,
+    wv: []const f32,
+    bv: ?[]const f32,
+    yv: []f32,
+    n: usize,
+    ci: usize,
+    hi: usize,
+    wi: usize,
+    co: usize,
+    ho: usize,
+    wo: usize,
+    kh: usize,
+    kw: usize,
+    group: usize,
+    sh: usize,
+    sw: usize,
+    ph0: usize,
+    pw0: usize,
+    dilh: usize,
+    dilw: usize,
+) void {
+    const V8 = @Vector(8, f32);
+    const ci_g = ci / group;
+    const co_g = co / group;
+    const hw_o = ho * wo;
+    const hw_i = hi * wi;
+
+    // 快路径：标准非分组 2D 卷积 (conv.7: 13.3M MACs, conv.4: 1.9M MACs)
+    // 按单输出行 oi 做 L1 常驻 8 对齐 im2col -> 6×8 NEON FMA GEMM，消除全部标量尾列与 128× 重复读输入！
+    const k_dim = ci * kh * kw;
+    const wo_pad = (wo + 7) & ~@as(usize, 7);
+    if (group == 1 and ci >= 8 and co >= 16 and kh * kw > 1 and
+        k_dim * wo_pad <= 7168 and co * wo_pad <= 4096)
+    {
+        var col_buf: [7168]f32 = undefined;
+        var out_buf: [4096]f32 = undefined;
+        const col = col_buf[0 .. k_dim * wo_pad];
+        const out_row = out_buf[0 .. co * wo_pad];
+
+        for (0..n) |b| {
+            for (0..ho) |oi| {
+                // 1) 将本输出行所需的 [ci*kh*kw, wo_pad] 感受野一次性打包进 L1 缓冲（尾部补 0 对齐 8 列）
+                var kr: usize = 0;
+                for (0..ci) |ic| {
+                    const x_ic = xv[(b * ci + ic) * hw_i ..][0..hw_i];
+                    for (0..kh) |ki| {
+                        const ih_pad = oi * sh + ki * dilh;
+                        const h_ok = ih_pad >= ph0 and ih_pad < hi + ph0;
+                        const x_row = if (h_ok) x_ic[(ih_pad - ph0) * wi ..][0..wi] else x_ic[0..wi];
+                        for (0..kw) |kj| {
+                            const dst_k = col[kr * wo_pad ..][0..wo_pad];
+                            kr += 1;
+                            if (!h_ok) {
+                                @memset(dst_k, 0);
+                                continue;
+                            }
+                            const k_off_w = kj * dilw;
+                            if (pw0 == 0 and sw == 1 and (wo - 1) + k_off_w < wi) {
+                                @memcpy(dst_k[0..wo], x_row[k_off_w..][0..wo]);
+                            } else if (pw0 == 0 and sw == 2 and (wo - 1) * 2 + k_off_w < wi) {
+                                const xr = x_row[k_off_w..];
+                                for (0..wo) |oj| dst_k[oj] = xr[oj * 2];
+                            } else {
+                                for (0..wo) |oj| {
+                                    const iw_pad = oj * sw + k_off_w;
+                                    dst_k[oj] = if (iw_pad >= pw0 and iw_pad < wi + pw0) x_row[iw_pad - pw0] else 0;
+                                }
+                            }
+                            if (wo_pad > wo) @memset(dst_k[wo..wo_pad], 0);
+                        }
+                    }
+                }
+                // 2) W[co, k_dim] @ col[k_dim, wo_pad] -> out_row[co, wo_pad]（零标量尾列 6×8 NEON FMA）
+                matmulF32(wv[0 .. co * k_dim], col, out_row, co, k_dim, wo_pad);
+                // 3) 加偏置并写回 NCHW 输出行（仅取前 wo 有效列）
+                for (0..co) |oc| {
+                    const dst_y = yv[(b * co + oc) * hw_o + oi * wo ..][0..wo];
+                    const src_y = out_row[oc * wo_pad ..][0..wo];
+                    if (bv) |bb| {
+                        const bval = bb[oc];
+                        const vb: V8 = @splat(bval);
+                        var oj: usize = 0;
+                        while (oj + 8 <= wo) : (oj += 8) dst_y[oj..][0..8].* = @as(V8, src_y[oj..][0..8].*) + vb;
+                        while (oj < wo) : (oj += 1) dst_y[oj] = src_y[oj] + bval;
+                    } else {
+                        @memcpy(dst_y, src_y);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    for (0..n) |b| {
+        for (0..co) |oc| {
+            const y_oc = yv[(b * co + oc) * hw_o ..][0..hw_o];
+            const bval: f32 = if (bv) |bb| bb[oc] else 0;
+            @memset(y_oc, bval);
+
+            const g_i = oc / co_g;
+            for (0..ci_g) |ic| {
+                const cic = g_i * ci_g + ic;
+                const x_ic = xv[(b * ci + cic) * hw_i ..][0..hw_i];
+                const w_base = (oc * ci_g + ic) * kh * kw;
+                for (0..kh) |ki| {
+                    const k_off_h = ki * dilh;
+                    for (0..kw) |kj| {
+                        const wval = wv[w_base + ki * kw + kj];
+                        const vw: V8 = @splat(wval);
+                        const k_off_w = kj * dilw;
+                        for (0..ho) |oi| {
+                            const ih_pad = oi * sh + k_off_h;
+                            if (ih_pad < ph0 or ih_pad >= hi + ph0) continue;
+                            const ihh = ih_pad - ph0;
+                            const x_row = x_ic[ihh * wi ..][0..wi];
+                            const y_row = y_oc[oi * wo ..][0..wo];
+                            if (sw == 1) {
+                                const oj_start: usize = if (k_off_w < pw0) pw0 - k_off_w else 0;
+                                const max_w = wi + pw0;
+                                if (k_off_w >= max_w) continue;
+                                const oj_end: usize = @min(wo, max_w - k_off_w);
+                                if (oj_start >= oj_end) continue;
+                                const x_off = oj_start + k_off_w - pw0;
+                                var oj = oj_start;
+                                while (oj + 8 <= oj_end) : (oj += 8) {
+                                    const vx: V8 = x_row[x_off + (oj - oj_start) ..][0..8].*;
+                                    const vy: V8 = y_row[oj..][0..8].*;
+                                    y_row[oj..][0..8].* = @mulAdd(V8, vw, vx, vy);
+                                }
+                                while (oj < oj_end) : (oj += 1) {
+                                    y_row[oj] += wval * x_row[oj + k_off_w - pw0];
+                                }
+                            } else if (pw0 == 0 and sw == 2 and wo > 0 and (wo - 1) * 2 + k_off_w < wi) {
+                                const xr = x_row[k_off_w..];
+                                var oj: usize = 0;
+                                while (oj + 4 <= wo) : (oj += 4) {
+                                    const vx = @Vector(4, f32){ xr[oj * 2], xr[oj * 2 + 2], xr[oj * 2 + 4], xr[oj * 2 + 6] };
+                                    const vy: @Vector(4, f32) = y_row[oj..][0..4].*;
+                                    y_row[oj..][0..4].* = @mulAdd(@Vector(4, f32), @splat(wval), vx, vy);
+                                }
+                                while (oj < wo) : (oj += 1) {
+                                    y_row[oj] += wval * xr[oj * 2];
+                                }
+                            } else {
+                                for (0..wo) |oj| {
+                                    const iw_pad = oj * sw + k_off_w;
+                                    if (iw_pad < pw0 or iw_pad >= wi + pw0) continue;
+                                    y_row[oj] += wval * x_row[iw_pad - pw0];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// MatMulInteger（u8 激活 × i8 权重 + 双零点补偿）：

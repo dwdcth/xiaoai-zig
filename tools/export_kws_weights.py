@@ -27,8 +27,15 @@ from onnx import numpy_helper, shape_inference
 
 MAGIC = b"XZW1"
 REC_SIZE = 64
-DT_FP32, DT_INT8, DT_FP16 = 0, 1, 2
+DT_FP32, DT_INT8, DT_FP16, DT_PC_I8 = 0, 1, 2, 3
 ALIGN = 64
+
+# V6 白名单：经严格 golden 门禁（max_mean < 0.09, min_cos > 0.998）与 WAV 唤醒验证，
+# 仅对两个 1×1 Pointwise 卷积核启用逐输出通道对称 int8 存储（conv.7 保持 fp32 保精度）。
+PC_I8_WHITELIST = {
+    "enc.encoder_embed.convnext.pointwise_conv1.weight",
+    "enc.encoder_embed.convnext.pointwise_conv2.weight",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -93,11 +100,47 @@ def recover_module_map(g):
 # 2. XZW1 打包
 # ---------------------------------------------------------------------------
 
-def collect_tensors(model_dir, fp16_min_elems=0):
+def pack_pc_i8(arr32):
+    """逐输出通道（axis 0）对称 int8 量化，布局：[Co]f32 scales || [numel]i8 weights。"""
+    co = arr32.shape[0]
+    flat = arr32.reshape(co, -1)
+    amax = np.max(np.abs(flat), axis=1)
+    scale = np.where(amax > 0, amax / 127.0, 1.0).astype(np.float32)
+    q = np.clip(np.round(flat / scale[:, None]), -127, 127).astype(np.int8)
+    return np.frombuffer(scale.tobytes() + q.tobytes(), dtype=np.uint8)
+
+
+def referenced_xz_names(xgf_path):
+    """从 XGF1 二进制提取全部实际被图引用的 XZW1 权重名（用于剔除死常量/折叠权重）。"""
+    if not xgf_path or not os.path.exists(xgf_path):
+        return None
+    with open(xgf_path, "rb") as f:
+        gb = f.read()
+    _, _, nsec, _, _, str_bytes, _ = struct.unpack_from("<4sHBBIQQ", gb, 0)
+    p = 32
+    refs = []
+    for _ in range(nsec):
+        p += 6
+        nt, nn, _ = struct.unpack_from("<HII", gb, p)
+        p += 10
+        for _ in range(nt):
+            no, nl, src = struct.unpack_from("<IIB", gb, p)
+            if src == 1:
+                refs.append((no, nl))
+            p += 43
+        for _ in range(nn):
+            _, nin, nout, alen = struct.unpack_from("<BBBB", gb, p)
+            p += 4 + (nin + nout) * 4 + alen
+    strings = gb[p : p + str_bytes]
+    return {strings[no : no + nl].decode() for no, nl in refs}
+
+
+def collect_tensors(model_dir, fp16_min_elems=0, pc_i8_embed=True, referenced_set=None):
     """返回 [(final_name, dtype, dims, np_array)]，final_name 全局唯一。
 
     fp16_min_elems > 0 时，元素数达标的 fp32 张量以 fp16 存储（打包体积优化；
     Zig 加载期无损升回 f32）。bias/log_scale/bypass_scale 等小张量保持 fp32。
+    pc_i8_embed=True 时，对 PC_I8_WHITELIST 内的 Embedder 大卷积核启用逐通道对称 int8 存储。
     """
     files = pick_models(model_dir)
     mapping_cache = {}
@@ -114,11 +157,15 @@ def collect_tensors(model_dir, fp16_min_elems=0):
         fp16_ok = k in ("decoder", "joiner")
 
         def emit(name, arr):
+            if referenced_set is not None and name not in referenced_set:
+                return
             if arr.dtype == np.int8:
                 out.append((name, DT_INT8, list(arr.shape), arr))
             elif arr.dtype in (np.float32, np.float64):
                 a32 = arr.astype(np.float32)
-                if fp16_min_elems > 0 and fp16_ok and a32.size >= fp16_min_elems:
+                if pc_i8_embed and name in PC_I8_WHITELIST:
+                    out.append((name, DT_PC_I8, list(a32.shape), pack_pc_i8(a32)))
+                elif fp16_min_elems > 0 and fp16_ok and a32.size >= fp16_min_elems:
                     out.append((name, DT_FP16, list(a32.shape), a32.astype(np.float16)))
                 else:
                     out.append((name, DT_FP32, list(a32.shape), a32))
@@ -203,7 +250,7 @@ def emit_zig(records, out_path, bin_size):
         "pub const blob_size: usize = %d;" % bin_size,
         "pub const tensor_count: usize = %d;" % len(records),
         "",
-        "pub const DType = enum(u8) { fp32 = 0, int8 = 1, fp16 = 2 };",
+        "pub const DType = enum(u8) { fp32 = 0, int8 = 1, fp16 = 2, pc_i8 = 3 };",
         "",
         "pub const Tensor = struct {",
         "    name: []const u8,",
@@ -219,7 +266,7 @@ def emit_zig(records, out_path, bin_size):
     for noff, nlen, dt, ndim, d4, off, size, name in records:
         lines.append(
             '    .{ .name = "%s", .dtype = .%s, .ndim = %d, .dims = .{ %s }, .offset = %d, .size = %d },'
-            % (name, {DT_FP32: "fp32", DT_INT8: "int8", DT_FP16: "fp16"}[dt], ndim,
+            % (name, {DT_FP32: "fp32", DT_INT8: "int8", DT_FP16: "fp16", DT_PC_I8: "pc_i8"}[dt], ndim,
                ", ".join(str(d) for d in (d4[:ndim] + [0] * (4 - ndim))), off, size)
         )
     lines += ["};", ""]
@@ -485,17 +532,27 @@ def main():
     ap.add_argument("--gold-steps", type=int, default=6)
     ap.add_argument("--fp16-min-elems", type=int, default=2048,
                     help="fp32 张量元素数达到该值即以 fp16 存储（0=关闭）")
+    ap.add_argument("--pc-i8-embed", action="store_true",
+                    help="实验选项：对 Embedder 1×1 卷积核启用逐通道 int8 存储（默认关闭以保持黄金零漂移）")
+    ap.add_argument("--prune-xgf", default="build/packed/kws_graph.flat.bin",
+                    help="按 XGF1 实际引用剔除死权重（传空串禁用）")
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
-    tensors, files, mapping = collect_tensors(args.model_dir, args.fp16_min_elems)
+    refs = referenced_xz_names(args.prune_xgf) if args.prune_xgf else None
+    tensors, files, mapping = collect_tensors(
+        args.model_dir, args.fp16_min_elems,
+        pc_i8_embed=args.pc_i8_embed,
+        referenced_set=refs,
+    )
     bin_path = os.path.join(args.out_dir, "kws_weights.bin")
     size, records = pack_xzw1(tensors, bin_path)
     print(f"packed {len(tensors)} tensors -> {bin_path} ({size:,} B)")
     n_int8 = sum(1 for r in records if r[2] == DT_INT8)
     n_fp16 = sum(1 for r in records if r[2] == DT_FP16)
-    n_fp32 = len(records) - n_int8 - n_fp16
-    print(f"  int8 tensors: {n_int8}, fp16 tensors: {n_fp16}, fp32 tensors: {n_fp32}")
+    n_pci8 = sum(1 for r in records if r[2] == DT_PC_I8)
+    n_fp32 = len(records) - n_int8 - n_fp16 - n_pci8
+    print(f"  int8: {n_int8}, fp16: {n_fp16}, pc_i8: {n_pci8}, fp32: {n_fp32}")
     unmapped = [t[0] for t in tensors if ".ANON." in t[0]]
     print(f"  未归属模块的量化权重: {len(unmapped)}")
     for u in unmapped[:10]:

@@ -235,6 +235,18 @@ pub const NativeWakeMonitor = struct {
     partial: [16 * 1024]u8 = undefined,
     partial_len: usize = 0,
 
+    /// 就地初始化（消除 16.5 KB .rodata 静态零模板拷贝）。
+    pub fn initInPlace(self: *NativeWakeMonitor) void {
+        self.log_path = "/tmp/log/messages";
+        self.policy = .{};
+        self.last_inode = 0;
+        self.offset = 0;
+        self.initialized = false;
+        self.last_wake_ms = 0;
+        self.hold_until_ms = 0;
+        self.partial_len = 0;
+    }
+
     /// 判定单行日志是否为原生「小爱同学」真实唤醒或结束事件（audit G.1）。
     /// 兼容 1.94.41：流式播报 Speak / SpeakStream / FinishStream 绝不误判为唤醒。
     pub fn classifyLine(line: []const u8) NativeEvent {

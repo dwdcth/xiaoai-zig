@@ -47,10 +47,10 @@ pub const Lx06SpatialBeamformer = struct {
     card_d_int: [NUM_DIRECTIONS]usize = undefined,
     card_frac: [NUM_DIRECTIONS]f32 = undefined,
 
-    hist: [HIST][NUM_MICS]f32 = @splat(@splat(0)),
-    work: [HIST + MAX_CHUNK_FRAMES][NUM_MICS]f32 = @splat(@splat(0)),
-    short_e: [NUM_DIRECTIONS]f64 = @splat(1e-6),
-    card_floor: [NUM_DIRECTIONS]f64 = @splat(1e-6),
+    hist: [HIST][NUM_MICS]f32 = undefined,
+    work: [HIST + MAX_CHUNK_FRAMES][NUM_MICS]f32 = undefined,
+    short_e: [NUM_DIRECTIONS]f64 = undefined,
+    card_floor: [NUM_DIRECTIONS]f64 = undefined,
 
     tv_mode: bool = false,
     tv_bucket: i32 = 0,
@@ -63,8 +63,8 @@ pub const Lx06SpatialBeamformer = struct {
     prev_dir: usize = 0,
     last_floor_ratio: f64 = 1.0,
 
-    pub fn init() Lx06SpatialBeamformer {
-        var bf = Lx06SpatialBeamformer{};
+    /// 就地初始化（V2 优化：消除 40.6 KB .rodata 零模板与栈大块拷贝）。
+    pub fn initInPlace(bf: *Lx06SpatialBeamformer) void {
         const fs_over_c: f64 = 16000.0 / 343.0;
 
         for (0..NUM_DIRECTIONS) |k| {
@@ -101,6 +101,11 @@ pub const Lx06SpatialBeamformer = struct {
             bf.card_frac[k] = @floatCast(d_rear - @as(f64, @floatFromInt(di_r)));
         }
         bf.reset();
+    }
+
+    pub fn init() Lx06SpatialBeamformer {
+        var bf: Lx06SpatialBeamformer = undefined;
+        bf.initInPlace();
         return bf;
     }
 

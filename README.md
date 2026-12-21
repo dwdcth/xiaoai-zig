@@ -1,26 +1,28 @@
 # xiaoai-zig
 
-**小米小爱音箱 Pro（LX06）纯 Zig 零依赖融合客户端**：单二进制 **`466 KB`**，在 **115 MiB 内存 / 13.4 MiB `/data` 闪存 / Linux 4.9.61** 的嵌入式音箱上，零外部运行时库（无 ONNX Runtime、无 sherpa-onnx、无 OpenSSL、无 Python、无 Node.js）完整实现：
+**小米小爱音箱 Pro（LX06）纯 Zig 零依赖融合客户端**：单二进制 **`332 KB`**，在 **115 MiB 内存 / 13.4 MiB `/data` 闪存 / Linux 4.9.61** 的嵌入式音箱上，零外部运行时库（无 ONNX Runtime、无 sherpa-onnx、无 OpenSSL、无 Python、无 Node.js）完整实现：
 
 - **与原厂「小爱同学」无损共存**：通过 ALSA `dsnoop` 共享 6 麦采集 + 30ms 日志监听主动让路，米家控制与原厂能力丝毫不损；
-- **LX06 专属 6 麦 DSP 流水线**：48k/8ch 31-tap Kaiser FIR 降采样 + 12 向分数延迟波束成形 + 抗电视心形零点 + 1024 点每 4 帧高斯消元 `SubbandAec`（真回采 `ch7`）+ 首字零削波因果 `KwsAgc`；
-- **纯 Zig 离线 Zipformer KWS 唤醒引擎**：NEON SIMD 向量化 XGF1/XZW1 推理（`288 ms / 320 ms` 单核稳态实时，连续运行 **`overruns = 0`**），支持**网页自定义中英文唤醒词**（自动拼音转 263 音素 + 热重载）；
+- **LX06 专属 6 麦 DSP 流水线**：48k/8ch 跨通道 8-lane NEON 31-tap Kaiser FIR 降采样 + 12 向分数延迟波束成形 + 抗电视心形零点 + 1024 点双实数合并 FFT 混合精度 `SubbandAec`（真回采 `ch7`）+ 首字零削波因果 `KwsAgc`；
+- **纯 Zig 离线 Zipformer KWS 唤醒引擎**：静态 Shape 折叠（`1,679` 运行时节点）+ `.ReleaseFast` 热内核（L1 面板打包 `6×8` NEON FMA + `4×16` `smlal` + 行级 im2col），实测 **`132.5 ms / 320 ms`**（单核负载仅 ~41%，**`overruns = 0`**），支持**网页自定义中英文唤醒词**（自动拼音转 263 音素 + 热重载）；
 - **零额外权重家庭声纹 + 老人/小孩零样本识别**：唤醒瞬间 `< 2 ms` 识别家庭成员与老人/小孩/成年男女，并自动把说话人身份与沟通风格注入豆包大模型 `system_role`；
 - **双云端协议支持**：豆包 O2 实时语音大模型（纯 Zig `std.crypto.tls.Client` 直连 `wss`）+ `open-xiaoai` 多服务端 WebSocket/RPC（兼容小智等服务端）；
 - **内置局域网网页控制台（`:8080`）**：手机/电脑浏览器直接录声纹、改唤醒词、调增益、填 API Key 并持久化写入 `/data/xiaoai-zig/config.ini`，保存即热生效。
 
 ---
 
-## 一、实机实测指标（LX06 · Amlogic A113X 4×Cortex-A53 · 固件 1.94.41）
+## 一、实机实测指标（LX06 · Amlogic A113X 4×Cortex-A53 · 固件 1.94.41 · `v0.7.0`）
 
-| 指标 | 实测数据 | 硬件/预算红线 |
+| 指标 | 实测数据 (`v0.7.0`) | 硬件/预算红线 |
 |---|---:|---:|
-| `xiaoai-zig` 单二进制（`aarch64-linux-musl`, strip） | **466,424 B (455.5 KiB)** | ≤ 500 KiB |
-| `arm32` 回退二进制（`arm-linux-musleabihf`） | **470,936 B (459.9 KiB)** | 构建绿灯 |
-| `/data` 持久化总占用（二进制 + 双 `.xz` 模型 + 脚本 + 配置） | **3.88 MiB** | ≤ 4.00 MiB |
-| 真机运行常驻内存 (`VmRSS`) | **14.7 MiB**（3 线程） | 可用内存 ~51 MiB |
-| 6 麦 DSP 延迟（90 ms / 块） | **2.8 ms** | 90 ms |
-| Zipformer Encoder + RNN-T Beam（320 ms / 步） | **288 ms + 8 ms** | 320 ms（`overruns = 0`） |
+| `xiaoai-zig` 单二进制（`aarch64-linux-musl`, strip） | **332,200 B (324.4 KiB)** | ≤ 500 KiB |
+| `arm32` 回退二进制（`arm-linux-musleabihf`） | **380,100 B (371.2 KiB)** | 构建绿灯 |
+| `/data` 持久化总占用（二进制 + 双 `.xz` 模型 + 脚本 + 配置） | **3.37 MiB** | ≤ 4.00 MiB |
+| 真机运行常驻内存 (`VmRSS`) | **11.7 MiB**（3 线程） | 可用内存 ~51 MiB |
+| `/tmp` 运行时解压模型（`tmpfs` 物理内存） | **4.10 MiB** | 零丢包低占 |
+| 6 麦 DSP 延迟（90 ms / 块） | **1.67 ms** | 90 ms |
+| Zipformer Encoder + RNN-T Beam（320 ms / 步） | **132.5 ms + 5.9 ms** | 320 ms（`overruns = 0`） |
+| 声纹 + 老人/小孩提取（2 秒语音） | **39.3 ms**（2 KB 栈帧） | 唤醒瞬间异步零感 |
 | 内置 `--unxz` 解压两份模型（纯 Zig LZMA2） | **2 秒** | 固件默认无 `unxz` |
 
 ---
@@ -92,7 +94,7 @@ ssh root@<音箱IP> /data/xiaoai-zig/init_lx06.sh restore   # 一键停用并恢
 LX06 硬件资源非常紧凑：**115 MiB 内存（原生小爱占用后仅余 ~51 MiB）+ 13.4 MiB `/data` UBIFS 闪存（仅余 ~9 MiB）**，且系统是 **64 位 aarch64 内核 + 32 位 ARMv7 glibc 2.25 老旧用户态**。
 - 传统方案（C++ + ONNX Runtime + sherpa-onnx + OpenSSL + WebRTC APM）仅依赖库和二进制就要十几 MB，放不进 `/data`，运行内存动辄 40+ MiB 容易触发 OOM；
 - 纯 Zig 静态链接 `aarch64-linux-musl` 不依赖音箱上任何 `.so`，直接跑在 64 位 Cortex-A53 原生指令集上（享受完整 32 个 NEON 寄存器），同时通过子进程管道对接系统自带的 32 位 `arecord`/`aplay`/`ubus`；
-- 把 Zipformer 解释器、Kaldi Fbank、6 麦 DSP、TLS 1.3、WebSocket、声纹引擎、内置 `--unxz` 和完整中文 Web UI 全部打进一个 **`466 KB`** 的可执行文件。
+- 把 Zipformer 解释器、Kaldi Fbank、6 麦 DSP、TLS 1.3、WebSocket、声纹引擎、内置 `--unxz` 和预 Gzip 中文 Web UI 全部打进一个 **`332 KB`** 的可执行文件。
 
 ### 2. 为什么坚持「共存让路」而不是劫持 `speech.usock` 杀掉原生小爱？
 很多早期改装直接停掉或劫持 `mipns-xiaomi`，代价是原厂小爱控制米家设备、蓝牙/闹钟/童锁联动全部残废，一旦外网断了音箱直接变哑巴。
@@ -114,9 +116,9 @@ LX06 硬件资源非常紧凑：**115 MiB 内存（原生小爱占用后仅余 ~
 在 LX06 真机实测过程中，针对 Cortex-A53 与 Linux 4.9.61 做了多项硬核优化：
 - **Linux 4.9.61 缺 `statx` 兼容**：Zig 0.17 `file.stat()` 默认调 `statx`（Linux 4.11+）会报 `ENOSYS`，在 [lx06.zig](src/system/lx06.zig) 改用 `lseek`/`llseek` 查长度 + 文件首 64B 指纹检测日志轮转；
 - **内置 `--unxz`**：LX06 `1.94.41` 固件没有 `unxz`/`xzcat`，而 `gzip` 压缩模型会突破 `/data <= 4 MiB` 红线，于是直接复用 Zig 标准库 `std.compress.xz` 内置解压子命令，仅增 13 KB 代码，真机 2 秒无损解压；
-- **8.7× 实机提速 + 57% 内存削减**：
-  - 零拷贝直接切片只读 mmap 权重 + 基于算子拓扑活跃区间的运行时缓冲复用池 → `VmRSS` 从 `33.5 MiB` 骤降至 **`14.7 MiB`**；
-  - 4×16 无分支 NEON `MatMulInteger` + 4×8 寄存器分块 `matmul2` + 1×1 Conv 直转 GEMM + Cody-Waite `fastExp4`/`fastLog4` + 8 槽 `runDecoder` 上下文缓存 → 单步推理从 `~2,500 ms` 压至 **`288 ms / 320 ms`**，在 `ReleaseSmall` 下实现单核稳态零丢包（`overruns = 0`）。
+- **18× 实机提速 + 65% 内存削减**：
+  - 零拷贝 `MAP_SHARED` 只读 mmap 权重 + 拓扑活跃区间复用 + `Section` 定额单块 16B 对齐 slab + 512 KiB 环形缓冲 → `VmRSS` 从初版 `33.5 MiB` 压降至 **`11.7 MiB`**；
+  - 静态 `Shape` 常量折叠（裁剪 `1,180` 个死节点与 `768 KB` 冗余 `Slice_565`）+ `.ReleaseFast` 独立热内核模块（`4×16` NEON `smlal` 批次折叠 `MatMulInteger` 仅 **`12.9 ms`**、L1 面板打包 `6×8` NEON FMA GEMM、行级 8 对齐 im2col、`8-lane` NEON `DynamicQuantizeLinear`、256 点半长实数 RFFT）→ 单步推理从初版 `~2,500 ms` 压至 **`132.5 ms / 320 ms`**（单核负载 ~41%，`overruns = 0`），且黄金余弦升至 **`min_cos = 0.99950`（12/12 步达标）**。
 
 ### 5. 为什么用「双分支零权重声纹 + 零样本声学分类」识别老人和小孩？
 在 4 MiB `/data` 预算下无法再塞入 20+ MB 的 CAM++/ECAPA-TDNN 声纹大模型。实际上我们在唤醒时**已经算完了** 80-Mel Fbank 和 Zipformer Encoder 的 320 维深层隐状态：

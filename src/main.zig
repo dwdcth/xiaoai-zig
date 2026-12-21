@@ -34,8 +34,22 @@ const open_xiaoai_mod = @import("client/open_xiaoai.zig");
 const doubao_mod = @import("client/doubao_o2.zig");
 const router_mod = @import("client/router.zig");
 const web_mod = @import("web.zig");
+const log = @import("log.zig");
 
-pub const version = "0.6.0";
+pub const version = "0.7.0";
+
+fn minimalPanic(msg: []const u8, _: ?usize) noreturn {
+    log.writeRaw("PANIC: ");
+    log.writeRaw(msg);
+    log.writeRaw("\n");
+    std.process.abort();
+}
+
+/// 发布构建剥离 DWARF/ELF 栈展开器与 std.Progress（V1 优化：省 ~120KB 二进制与 ~768KB RAM）。
+pub const panic = if (builtin.is_test or builtin.mode == .debug)
+    std.debug.default_panic
+else
+    std.debug.FullPanic(minimalPanic);
 
 const CliOptions = struct {
     config_path: ?[]const u8 = null,
@@ -48,6 +62,7 @@ const CliOptions = struct {
     check_config: bool = false,
     kws_only: bool = false,
     kws_diagnostics: bool = false,
+    kws_bench: bool = false,
     show_version: bool = false,
     switch_mode: bool = false,
     switch_keywords: ?[]const u8 = null,
@@ -71,6 +86,8 @@ fn parseCli(args: std.process.Args) !CliOptions {
             opts.kws_only = true;
         } else if (std.mem.eql(u8, arg, "--kws-diagnostics")) {
             opts.kws_diagnostics = true;
+        } else if (std.mem.eql(u8, arg, "--kws-bench")) {
+            opts.kws_bench = true;
         } else if (std.mem.eql(u8, arg, "-switch")) {
             opts.switch_mode = true;
         } else if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--config")) {
@@ -119,7 +136,8 @@ fn mmapReadOnly(io: std.Io, path: []const u8) ![]align(std.heap.page_size_min) c
     const f = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer f.close(io);
     const sz: usize = @intCast(try lx06_mod.NativeWakeMonitor.fileSizeCompat(io, f));
-    return std.posix.mmap(null, sz, std.posix.PROT{ .READ = true }, .{ .TYPE = .PRIVATE }, f.handle, 0);
+    // 只读共享映射：直接引用 /tmp tmpfs 页缓存，绝不分配私有匿名副本
+    return std.posix.mmap(null, sz, std.posix.PROT{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
 }
 
 fn nowMs(io: std.Io) u64 {
@@ -167,13 +185,21 @@ test "builtin --unxz decompresses kws_graph.flat.bin.xz bit-for-bit" {
     try std.testing.expectEqualSlices(u8, want, got);
 }
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) u8 {
+    runMain(init) catch |err| {
+        log.print("FATAL: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    return 0;
+}
+
+fn runMain(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
     const cli = try parseCli(init.minimal.args);
 
     if (cli.show_version) {
-        std.debug.print("xiaoai-zig {s} ({s}-{s})\n", .{
+        log.print("xiaoai-zig {s} ({s}-{s})\n", .{
             version,
             @tagName(builtin.target.cpu.arch),
             @tagName(builtin.target.abi),
@@ -208,13 +234,13 @@ pub fn main(init: std.process.Init) !void {
     try cfg.validate();
 
     if (cli.check_config) {
-        std.debug.print("config ok: alsa={s} s32_shift={d} gain={d:.2} servers={d}\n", .{
+        log.print("config ok: alsa={s} s32_shift={d} gain={d:.2} servers={d}\n", .{
             cfg.alsa_device, cfg.s32_shift, cfg.playback_gain, cfg.servers().len,
         });
         return;
     }
 
-    std.debug.print("xiaoai-zig {s} starting ({s}-{s}, alsa={s}, shift={d})\n", .{
+    log.print("xiaoai-zig {s} starting ({s}-{s}, alsa={s}, shift={d})\n", .{
         version,
         @tagName(builtin.target.cpu.arch),
         @tagName(builtin.target.abi),
@@ -226,14 +252,14 @@ pub fn main(init: std.process.Init) !void {
     var wpath_buf: [256]u8 = undefined;
     var gpath_buf: [256]u8 = undefined;
     const wpath = resolveModelAsset(io, cfg.weights_path, "kws_weights.bin", &wpath_buf) orelse {
-        std.debug.print("ERROR: kws_weights.bin not found in /usr/share/xiaoai-zig, /tmp/xiaoai-zig, or build/packed\n", .{});
+        log.print("ERROR: kws_weights.bin not found in /usr/share/xiaoai-zig, /tmp/xiaoai-zig, or build/packed\n", .{});
         return error.ModelNotFound;
     };
     const gpath = resolveModelAsset(io, cfg.graph_path, "kws_graph.flat.bin", &gpath_buf) orelse {
-        std.debug.print("ERROR: kws_graph.flat.bin not found\n", .{});
+        log.print("ERROR: kws_graph.flat.bin not found\n", .{});
         return error.ModelNotFound;
     };
-    std.debug.print("loading KWS model: weights={s}, graph={s}\n", .{ wpath, gpath });
+    log.print("loading KWS model: weights={s}, graph={s}\n", .{ wpath, gpath });
 
     const wmap = try mmapReadOnly(io, wpath);
     defer std.posix.munmap(wmap);
@@ -260,11 +286,15 @@ pub fn main(init: std.process.Init) !void {
     var cg = try decoder_mod.ContextGraph.init(gpa, cfg.kws_score, cfg.kws_threshold);
     defer cg.deinit(gpa);
     try cg.buildFromText(gpa, kw_text);
-    var kws_dec = decoder_mod.KeywordDecoder.init();
-    var chunker = zipformer_mod.FbankChunker{};
+    var kws_dec = try gpa.create(decoder_mod.KeywordDecoder);
+    defer gpa.destroy(kws_dec);
+    kws_dec.initInPlace();
+    var chunker = try gpa.create(zipformer_mod.FbankChunker);
+    defer gpa.destroy(chunker);
+    chunker.initInPlace();
 
-    // 3. 初始化 DSP 流水线（启动期一次性分配，热路径零分配）
-    const ring_backing = try gpa.alloc(u8, 2 << 20); // 2 MiB SPSC 环形缓冲
+    // 3. 初始化 DSP 流水线（启动期一次性分配，热路径零分配；512 KiB 环形缓冲 + 1 MiB 内核管道 = >1s 抗抖动）
+    const ring_backing = try gpa.alloc(u8, 512 << 10);
     defer gpa.free(ring_backing);
     var cap = try capture_mod.ArecordCapture.init(.{
         .alsa_device = cfg.alsa_device,
@@ -277,14 +307,92 @@ pub fn main(init: std.process.Init) !void {
 
     var bf = try gpa.create(beamformer_mod.Lx06SpatialBeamformer);
     defer gpa.destroy(bf);
-    bf.* = beamformer_mod.Lx06SpatialBeamformer.init();
+    bf.initInPlace();
 
     var kws_aec = try aec_agc_mod.SubbandAec.init(gpa);
     defer kws_aec.deinit(gpa);
     var kws_agc = aec_agc_mod.KwsAgc{};
 
+    if (cli.kws_bench) {
+        // 离线硬件自测基准：零干扰运行 12 步 Zipformer + 20 块 6 麦 DSP + 声纹提取，实测耗时与 VmRSS
+        const raw_s32 = try gpa.alloc(i32, capture_mod.CHUNK_FRAMES_48K * capture_mod.NATIVE_CHANNELS);
+        defer gpa.free(raw_s32);
+        for (raw_s32, 0..) |*v, idx| v.* = @as(i32, @intCast((idx *% 2654435761) & 0xFFFF)) << 12;
+        var p16: [1440 * 8]i16 = undefined;
+        var mono: [1440]i16 = undefined;
+        var lag0: [1440]i16 = undefined;
+        var ref7: [1440]i16 = undefined;
+        var aout: [1440]i16 = undefined;
+        const t_d0 = nowMs(io);
+        for (0..20) |_| {
+            const nf = decim.process(raw_s32, &p16);
+            _ = aec_agc_mod.extractKwsAecPair(p16[0 .. nf * 8], lag0[0..nf], ref7[0..nf]);
+            _ = bf.process(p16[0 .. nf * 8], 8, false, mono[0..nf]);
+            kws_agc.process(mono[0..nf]);
+        }
+        const dsp20_ms = nowMs(io) -| t_d0;
+        const t_a0 = nowMs(io);
+        for (0..20) |_| kws_aec.process(lag0[0..1440], ref7[0..1440], aout[0..1440]);
+        const aec20_ms = nowMs(io) -| t_a0;
+
+        var fb: [zipformer_mod.CHUNK_SIZE * fbank_mod.NUM_BINS]f32 = undefined;
+        for (&fb, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(idx % 64)) - 32)) * 0.1;
+        // 预热 1 步
+        _ = try zf.runEncoderChunk(&fb);
+        const t_e0 = nowMs(io);
+        var dec_ms_sum: u64 = 0;
+        for (0..12) |_| {
+            const eo = try zf.runEncoderChunk(&fb);
+            const td0 = nowMs(io);
+            _ = try kws_dec.decodeFrames(&zf, eo, &cg);
+            dec_ms_sum += nowMs(io) -| td0;
+        }
+        const enc12_ms = (nowMs(io) -| t_e0) -| dec_ms_sum;
+
+        const vp_pcm = try gpa.alloc(i16, 16000 * 2);
+        defer gpa.free(vp_pcm);
+        for (vp_pcm, 0..) |*v, idx| {
+            const phase = @as(f32, @floatFromInt(idx)) * (2.0 * std.math.pi * 180.0 / 16000.0);
+            v.* = @intFromFloat(@sin(phase) * 8000.0);
+        }
+        const t_v0 = nowMs(io);
+        for (0..10) |_| _ = voiceprint_mod.extractFeatures(vp_pcm, null);
+        const vp10_ms = nowMs(io) -| t_v0;
+
+        log.print("[bench] dsp={d:.2}ms/90ms aec={d:.2}ms/90ms enc={d:.1}ms/320ms dec={d:.2}ms/step vp2s={d:.2}ms\n", .{
+            @as(f64, @floatFromInt(dsp20_ms)) / 20.0,
+            @as(f64, @floatFromInt(aec20_ms)) / 20.0,
+            @as(f64, @floatFromInt(enc12_ms)) / 12.0,
+            @as(f64, @floatFromInt(dec_ms_sum)) / 12.0,
+            @as(f64, @floatFromInt(vp10_ms)) / 10.0,
+        });
+        // 额外运行 4 步按算子画像，精确定位 Cortex-A53 耗时分布
+        var ns_by_op: [46]u64 = @splat(0);
+        const enc_sec = &zf.graph.sections[0];
+        @memcpy(enc_sec.bufs[zf.enc_x_i].f, &fb);
+        for (0..4) |_| try enc_sec.runProfiled(io, &ns_by_op);
+        for (std.enums.values(@import("kws/graph.zig").Op)) |op| {
+            const ms = @as(f64, @floatFromInt(ns_by_op[@intFromEnum(op)])) / 4_000_000.0;
+            if (ms >= 1.5) log.print("[bench-op] {s}: {d:.1}ms\n", .{ @tagName(op), ms });
+        }
+        if (std.Io.Dir.cwd().openFile(io, "/proc/self/status", .{})) |sf| {
+            defer sf.close(io);
+            var sbuf: [2048]u8 = undefined;
+            var sr = sf.reader(io, &sbuf);
+            const stxt = sr.interface.peekGreedy(1) catch "";
+            var lines = std.mem.splitScalar(u8, stxt, '\n');
+            while (lines.next()) |ln| {
+                if (std.mem.startsWith(u8, ln, "VmRSS:") or std.mem.startsWith(u8, ln, "VmHWM:")) {
+                    log.print("[bench] {s}\n", .{ln});
+                }
+            }
+        } else |_| {}
+        return;
+    }
+
     // 4. 初始化 LX06 系统控制、路由与双协议会话状态
-    var native_mon = lx06_mod.NativeWakeMonitor{};
+    var native_mon: lx06_mod.NativeWakeMonitor = undefined;
+    native_mon.initInPlace();
     var led = lx06_mod.LedController{};
     var aplay = lx06_mod.AplayPlayer.init(.{ .playback_gain = cfg.playback_gain });
     defer aplay.stop();
@@ -315,7 +423,7 @@ pub fn main(init: std.process.Init) !void {
     defer gpa.destroy(web_state);
     web_state.init(&cfg, cli.config_path orelse "", version);
     web_state.vp_bank.loadFromFile(io, cfg.voiceprint_file) catch {};
-    std.debug.print("voiceprint bank loaded: {d} profiles (enabled={any}, file={s})\n", .{
+    log.print("voiceprint bank loaded: {d} profiles (enabled={any}, file={s})\n", .{
         web_state.vp_bank.count(), cfg.voiceprint_enabled, cfg.voiceprint_file,
     });
 
@@ -326,7 +434,7 @@ pub fn main(init: std.process.Init) !void {
     };
     if (cfg.web_enabled) {
         web_server.start() catch |err| {
-            std.debug.print("[web] failed to start HTTP server: {any}\n", .{err});
+            log.print("[web] failed to start HTTP server: {any}\n", .{err});
         };
     }
 
@@ -367,7 +475,7 @@ pub fn main(init: std.process.Init) !void {
     var dec_total_ms: u64 = 0;
     var kws_steps: u64 = 0;
 
-    std.debug.print("xiaoai-zig ready (keywords={d}, kws_only={any}, ox_servers={d}, web={any}:{d})\n", .{
+    log.print("xiaoai-zig ready (keywords={d}, kws_only={any}, ox_servers={d}, web={any}:{d})\n", .{
         cg.num_keywords, cli.kws_only, ox_client.servers.len, cfg.web_enabled, cfg.web_port,
     });
 
@@ -385,7 +493,7 @@ pub fn main(init: std.process.Init) !void {
                 zf.reset();
                 kws_dec.reset();
                 chunker.reset();
-                std.debug.print("[native] xiaoai wake detected -> yielded for 2s\n", .{});
+                log.print("[native] xiaoai wake detected -> yielded for 2s\n", .{});
             }
             if (web_state.config_dirty.swap(false, .acq_rel)) {
                 web_state.mu.lockUncancelable(io);
@@ -424,7 +532,7 @@ pub fn main(init: std.process.Init) !void {
                         }
                     } else |_| {}
 
-                    std.debug.print("[web] hot-reloaded config (shift={d}, gain={d:.2}, vp_th={d:.2}, keywords={d})\n", .{
+                    log.print("[web] hot-reloaded config (shift={d}, gain={d:.2}, vp_th={d:.2}, keywords={d})\n", .{
                         cfg.s32_shift, cfg.playback_gain, cfg.voiceprint_threshold, cg.num_keywords,
                     });
                 } else |_| {}
@@ -501,7 +609,7 @@ pub fn main(init: std.process.Init) !void {
                     const hit_opt = try kws_dec.decodeFrames(&zf, enc_out, &cg);
                     dec_total_ms += nowMs(io) -| t_e1;
                     if (hit_opt) |hit| {
-                        std.debug.print("[kws] HIT @{s} score={d:.3} frame={d}\n", .{
+                        log.print("[kws] HIT @{s} score={d:.3} frame={d}\n", .{
                             hit.phrase, hit.score, hit.frame_offset,
                         });
                         // 唤醒瞬间提取声纹 + 老人/小孩零样本人群识别（复用 enc_out，耗时 <2ms）
@@ -522,7 +630,7 @@ pub fn main(init: std.process.Init) !void {
                             if (cfg.voiceprint_auto_prompt) {
                                 o2_sess.setSpeakerPrompt(spk_prompt);
                             }
-                            std.debug.print("[vp] speaker={s} group={s} f0={d:.1}Hz sim={d:.3} elderly={d:.2}\n", .{
+                            log.print("[vp] speaker={s} group={s} f0={d:.1}Hz sim={d:.3} elderly={d:.2}\n", .{
                                 if (spk_match.is_registered) spk_match.name() else "(guest)",
                                 spk_match.group.zhLabel(),
                                 spk_match.f0_median_hz,
@@ -566,7 +674,7 @@ pub fn main(init: std.process.Init) !void {
 
         if (cli.kws_diagnostics and t_now -| last_diag_ms >= 5000) {
             last_diag_ms = t_now;
-            std.debug.print("[diag] chunks={d} steps={d} dsp_ms={d} enc_ms={d} dec_ms={d} overruns={d} tv={any} dir={d} aec_db={d:.1} agc={d:.2}\n", .{
+            log.print("[diag] chunks={d} steps={d} dsp_ms={d} enc_ms={d} dec_ms={d} overruns={d} tv={any} dir={d} aec_db={d:.1} agc={d:.2}\n", .{
                 chunks_processed,
                 kws_steps,
                 dsp_total_ms,

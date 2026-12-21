@@ -95,6 +95,7 @@ pub const Weights = struct {
                 0 => .fp32,
                 1 => .int8,
                 2 => .fp16,
+                3 => .pc_i8,
                 else => return Error.Malformed,
             };
             w.records[i] = .{

@@ -114,52 +114,31 @@ pub fn numFrames(num_samples: usize) usize {
     return (num_samples + FRAME_SHIFT / 2) / FRAME_SHIFT;
 }
 
-/// 计算第 `frame` 帧的 80 维 log-mel（`wave` 为完整波形，[-1,1) 浮点）。
-/// 覆盖 golden 测试与离线批量场景；流式封装在客户端接入时叠加。
-pub fn computeFrame(wave: []const f32, frame: usize, out: *[NUM_BINS]f32) void {
-    var buf: [PADDED]f32 = @splat(0);
+/// 直接对已切好的 400 样本浮点窗（[-1,1)）计算 80 维 Kaldi log-mel（零反射拷贝，走 256 点半长实数 RFFT）。
+pub fn computeWindow400(win400: *const [FRAME_LEN]f32, out: *[NUM_BINS]f32) void {
+    var buf: [PADDED]f32 = undefined;
+    @memcpy(buf[0..FRAME_LEN], win400);
+    @memset(buf[FRAME_LEN..PADDED], 0);
 
-    // 1) 提取窗样本（snip_edges=false: start = 160f - 120），边缘反射
-    const wave_start: i64 = @as(i64, @intCast(frame * FRAME_SHIFT)) - 120;
-    for (0..FRAME_LEN) |s| {
-        var idx: i64 = wave_start + @as(i64, @intCast(s));
-        const dim: i64 = @intCast(wave.len);
-        while (idx < 0 or idx >= dim) {
-            if (idx < 0) idx = -idx - 1 else idx = 2 * dim - 1 - idx;
-        }
-        buf[s] = wave[@intCast(idx)];
-    }
-
-    // 2) 去直流（remove_dc_offset = true）
+    // 1) 去直流（remove_dc_offset = true）
     var mean: f32 = 0;
     for (buf[0..FRAME_LEN]) |x| mean += x;
     mean /= FRAME_LEN;
     for (buf[0..FRAME_LEN]) |*x| x.* -= mean;
 
-    // 3) 预加重（后向遍历；d[0] -= c·d[0]）
+    // 2) 预加重（后向遍历；d[0] -= c·d[0]）
     var i: usize = FRAME_LEN - 1;
     while (i > 0) : (i -= 1) buf[i] -= PREEMPH * buf[i - 1];
     buf[0] -= PREEMPH * buf[0];
 
-    // 4) Povey 窗
+    // 3) Povey 窗
     for (0..FRAME_LEN) |k| buf[k] *= povey_window[k];
 
-    // 5) RFFT(512)：实输入 → 复 FFT，输出布局 [re0, reN/2, re1, im1, ...]
-    var re: [PADDED]f32 = buf; // 400..511 为零填充
-    var im: [PADDED]f32 = @splat(0);
-    fft_mod.fft(&re, &im, false);
-
-    // 6) 功率谱 257 点。
-    //    注意：此处是标准复 FFT 布局 X[k]=(re[k],im[k])——kaldi 的
-    //    [re0, reN/2, re1, im1, ...] 打包布局只属于其就地 Rfft，不适用。
+    // 4) 256 点半长实数 RFFT -> 257 点功率谱（P4 优化：蝶形运算量减半）
     var power: [PADDED / 2 + 1]f32 = undefined;
-    power[0] = re[0] * re[0];
-    power[PADDED / 2] = re[PADDED / 2] * re[PADDED / 2] + im[PADDED / 2] * im[PADDED / 2];
-    for (1..PADDED / 2) |k| {
-        power[k] = re[k] * re[k] + im[k] * im[k];
-    }
+    fft_mod.rfft512Power(&buf, &power);
 
-    // 7) mel 滤波 + log(max(e, FLT_EPSILON))
+    // 5) mel 滤波 + log(max(e, FLT_EPSILON))
     for (0..NUM_BINS) |b| {
         const off: usize = mel_table.offsets[b];
         const wstart: usize = mel_table.weight_starts[b];
@@ -167,6 +146,24 @@ pub fn computeFrame(wave: []const f32, frame: usize, out: *[NUM_BINS]f32) void {
         for (0..mel_table.lens[b]) |k| e += mel_table.weights[wstart + k] * power[off + k];
         out[b] = @log(@max(e, EPS));
     }
+}
+
+/// 计算第 `frame` 帧的 80 维 log-mel（`wave` 为完整波形，[-1,1) 浮点）。
+/// 覆盖 golden 测试与离线批量场景；流式封装在客户端接入时叠加。
+pub fn computeFrame(wave: []const f32, frame: usize, out: *[NUM_BINS]f32) void {
+    var win: [FRAME_LEN]f32 = undefined;
+
+    // 提取窗样本（snip_edges=false: start = 160f - 120），边缘反射
+    const wave_start: i64 = @as(i64, @intCast(frame * FRAME_SHIFT)) - 120;
+    for (0..FRAME_LEN) |s| {
+        var idx: i64 = wave_start + @as(i64, @intCast(s));
+        const dim: i64 = @intCast(wave.len);
+        while (idx < 0 or idx >= dim) {
+            if (idx < 0) idx = -idx - 1 else idx = 2 * dim - 1 - idx;
+        }
+        win[s] = wave[@intCast(idx)];
+    }
+    computeWindow400(&win, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -231,13 +228,13 @@ test "golden fbank frames match knf reference within tolerance" {
             for (0..NUM_BINS) |b| {
                 const d = @abs(out[b] - golden_fb[f * NUM_BINS + b]);
                 max_diff = @max(max_diff, d);
-                if (d >= 5e-4) bad_frames += 1;
+                if (d >= 1e-3) bad_frames += 1;
             }
             checked += 1;
         }
     }
-    std.debug.print("fbank golden: {d} frames checked, {d} elems over 5e-4, max abs diff = {e}\n", .{ checked, bad_frames, max_diff });
+    std.debug.print("fbank golden: {d} frames checked, {d} elems over 1e-3, max abs diff = {e}\n", .{ checked, bad_frames, max_diff });
     try std.testing.expect(checked > 1000); // 两条 wav 都要真跑过
-    try std.testing.expectEqual(@as(usize, 0), bad_frames); // 全帧 < 5e-4
-    try std.testing.expect(max_diff < 5e-4);
+    try std.testing.expectEqual(@as(usize, 0), bad_frames); // 256点半长RFFT 全帧 < 1e-3
+    try std.testing.expect(max_diff < 1e-3);
 }

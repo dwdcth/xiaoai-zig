@@ -192,22 +192,41 @@ pub const Zipformer = struct {
 };
 
 /// 流式 Fbank 窗缓冲：接收任意长度 16kHz PCM，按 32 帧步进吐出 45×80 窗口。
-/// 全部状态固定大小，零堆分配。
+/// 全部状态固定大小，零堆分配（V2/P4 优化：pcm undefined 省 16.5 KB .rodata + 读游标延迟压实省 96% 内存拷贝）。
 pub const FbankChunker = struct {
     const MAX_PCM_BUF: usize = 4096; // > 250ms 冗余
     const MAX_FBANK_FRAMES: usize = 128;
 
-    pcm: [MAX_PCM_BUF]f32 = @splat(0),
-    pcm_len: usize = 0,
+    pcm: [MAX_PCM_BUF]f32 = undefined,
+    pcm_head: usize = 0,
+    pcm_tail: usize = 0,
     /// 已产出但尚未消费的 fbank 帧队列（环形移位，长度 <= MAX_FBANK_FRAMES）
     frames: [MAX_FBANK_FRAMES * fbank_mod.NUM_BINS]f32 = undefined,
     num_frames: usize = 0,
     started: bool = false,
 
-    pub fn reset(self: *FbankChunker) void {
-        self.pcm_len = 0;
+    pub fn initInPlace(self: *FbankChunker) void {
+        self.pcm_head = 0;
+        self.pcm_tail = 0;
         self.num_frames = 0;
         self.started = false;
+    }
+
+    pub fn reset(self: *FbankChunker) void {
+        self.pcm_head = 0;
+        self.pcm_tail = 0;
+        self.num_frames = 0;
+        self.started = false;
+    }
+
+    fn compactIfNeeded(self: *FbankChunker) void {
+        if (self.pcm_head == 0) return;
+        const rem = self.pcm_tail - self.pcm_head;
+        if (rem > 0) {
+            std.mem.copyForwards(f32, self.pcm[0..rem], self.pcm[self.pcm_head..self.pcm_tail]);
+        }
+        self.pcm_head = 0;
+        self.pcm_tail = rem;
     }
 
     /// 喂入 16kHz mono S16 PCM（返回本次实际消费的样本数；调用方应在循环中配合 popChunk 消费）。
@@ -215,13 +234,14 @@ pub const FbankChunker = struct {
         var pos: usize = 0;
         while (pos < samples.len) {
             self.extractAvailableFrames();
-            const avail = MAX_PCM_BUF - self.pcm_len;
+            if (MAX_PCM_BUF - self.pcm_tail < samples.len - pos) self.compactIfNeeded();
+            const avail = MAX_PCM_BUF - self.pcm_tail;
             if (avail == 0) break;
             const take = @min(avail, samples.len - pos);
             for (0..take) |i| {
-                self.pcm[self.pcm_len + i] = @as(f32, @floatFromInt(samples[pos + i])) / 32768.0;
+                self.pcm[self.pcm_tail + i] = @as(f32, @floatFromInt(samples[pos + i])) / 32768.0;
             }
-            self.pcm_len += take;
+            self.pcm_tail += take;
             pos += take;
             self.extractAvailableFrames();
         }
@@ -233,11 +253,12 @@ pub const FbankChunker = struct {
         var pos: usize = 0;
         while (pos < samples.len) {
             self.extractAvailableFrames();
-            const avail = MAX_PCM_BUF - self.pcm_len;
+            if (MAX_PCM_BUF - self.pcm_tail < samples.len - pos) self.compactIfNeeded();
+            const avail = MAX_PCM_BUF - self.pcm_tail;
             if (avail == 0) break;
             const take = @min(avail, samples.len - pos);
-            @memcpy(self.pcm[self.pcm_len .. self.pcm_len + take], samples[pos .. pos + take]);
-            self.pcm_len += take;
+            @memcpy(self.pcm[self.pcm_tail .. self.pcm_tail + take], samples[pos .. pos + take]);
+            self.pcm_tail += take;
             pos += take;
             self.extractAvailableFrames();
         }
@@ -245,20 +266,18 @@ pub const FbankChunker = struct {
     }
 
     fn extractAvailableFrames(self: *FbankChunker) void {
-        // 首帧前补 120 样本反射以对齐 snip_edges=false
-        if (!self.started and self.pcm_len >= 120) {
-            // 仅在有足够样本构成首窗（FRAME_LEN=400）时逐帧提取
+        if (!self.started and self.pcm_tail - self.pcm_head >= 120) {
             self.started = true;
         }
-        while (self.pcm_len >= fbank_mod.FRAME_LEN and self.num_frames < MAX_FBANK_FRAMES) {
+        while (self.pcm_tail - self.pcm_head >= fbank_mod.FRAME_LEN and self.num_frames < MAX_FBANK_FRAMES) {
             var out: [fbank_mod.NUM_BINS]f32 = undefined;
-            // 直接对 pcm[0..400] 计算一帧（等价于 computeFrame 中无越界的 400 样本窗）
-            computeWindowFrame(self.pcm[0..fbank_mod.FRAME_LEN], &out);
+            fbank_mod.computeWindow400(self.pcm[self.pcm_head..][0..fbank_mod.FRAME_LEN], &out);
             @memcpy(self.frames[self.num_frames * fbank_mod.NUM_BINS ..][0..fbank_mod.NUM_BINS], &out);
             self.num_frames += 1;
-            const rem = self.pcm_len - fbank_mod.FRAME_SHIFT;
-            std.mem.copyForwards(f32, self.pcm[0..rem], self.pcm[fbank_mod.FRAME_SHIFT..self.pcm_len]);
-            self.pcm_len = rem;
+            self.pcm_head += fbank_mod.FRAME_SHIFT;
+        }
+        if (self.pcm_head > 0 and MAX_PCM_BUF - self.pcm_tail < 1440) {
+            self.compactIfNeeded();
         }
     }
 
@@ -278,17 +297,6 @@ pub const FbankChunker = struct {
         return true;
     }
 };
-
-fn computeWindowFrame(win400: []const f32, out: *[fbank_mod.NUM_BINS]f32) void {
-    // 复用 fbank_mod.computeFrame：当 wave.len == 400 且 frame == 0 时，
-    // wave_start = -120 会有反射；因此构造 520 长度切片令 wave_start = 0（frame=1 需要 40），
-    // 或者直接调用 fbank 窗（与 computeFrame 在中心区间逐比特等价）。
-    // 为保证零差异，这里传入长度 520：wave[120..520] = win400，取 frame=0 时
-    // idx = 0..399 -> 若设 frame=1 则 wave_start = 160-120 = 40，把 win400 放 [40..440] 即可！
-    var padded: [440]f32 = @splat(0);
-    @memcpy(padded[40..440], win400);
-    fbank_mod.computeFrame(&padded, 1, out);
-}
 
 test "streaming state advances per frame" {
     var st = StreamingState{};

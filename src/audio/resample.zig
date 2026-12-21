@@ -39,12 +39,16 @@ pub const Resampler = struct {
     phase: u2 = 0,
 };
 
-/// LX06 8 声道 48kHz S32_LE -> 16kHz S16_LE 降采样器（零堆分配）。
+/// LX06 8 声道 48kHz S32_LE -> 16kHz S16_LE 降采样器（P5 优化：8 通道横向 @Vector(8,f32) 单遍顺序计算）。
+/// - 消除原 17.4 KB work 数组（降为 1 KB 环形窗口）
+/// - 消除 7 遍跨步 8 的缓存未命中，一次顺序加载 32B 帧并行计算 ch0..ch5 + ch7
 pub const Lx06Decimator48To16 = struct {
-    hist: [NUM_SLOTS][HIST]f32 = @splat(@splat(0)),
-    hp_x_prev: [6]f32 = @splat(0),
-    hp_y_prev: [6]f32 = @splat(0),
-    work: [HIST + MAX_IN_FRAMES]f32 = @splat(0),
+    const V8F = @Vector(8, f32);
+    const V8I32 = @Vector(8, i32);
+
+    hist: [HIST]V8F = @splat(@splat(0.0)),
+    hp_x_prev: V8F = @splat(0.0),
+    hp_y_prev: V8F = @splat(0.0),
     s32_shift: u5 = 13,
 
     pub fn init(s32_shift: u5) Lx06Decimator48To16 {
@@ -52,9 +56,9 @@ pub const Lx06Decimator48To16 = struct {
     }
 
     pub fn reset(self: *Lx06Decimator48To16) void {
-        self.hist = @splat(@splat(0));
-        self.hp_x_prev = @splat(0);
-        self.hp_y_prev = @splat(0);
+        self.hist = @splat(@splat(0.0));
+        self.hp_x_prev = @splat(0.0);
+        self.hp_y_prev = @splat(0.0);
     }
 
     /// 降采样 48kHz 8ch S32_LE -> 16kHz 8ch S16_LE（输入帧数须为 3 的倍数且 <= MAX_IN_FRAMES）。
@@ -74,49 +78,45 @@ pub const Lx06Decimator48To16 = struct {
         const safe_shift: u5 = std.math.clamp(self.s32_shift, 8, 16);
         const mic_scale: f32 = 1.0 / @as(f32, @floatFromInt(@as(u32, 1) << safe_shift));
         const ref_scale: f32 = 1.0 / 65536.0; // ch7 高 16 位（>>16）
+        const v_scale = V8F{ mic_scale, mic_scale, mic_scale, mic_scale, mic_scale, mic_scale, 0.0, ref_scale };
+        const hpf_mask = @Vector(8, bool){ true, true, true, true, true, true, false, false };
 
-        // 先将 ch6 清零
-        for (0..out_frames) |o| out_s16_8ch[o * NUM_CHANNELS + 6] = 0;
+        var ring: [32]V8F = undefined;
+        for (0..HIST) |i| ring[i] = self.hist[i];
+        var xp = self.hp_x_prev;
+        var yp = self.hp_y_prev;
 
-        const slot_ch = [NUM_SLOTS]usize{ 0, 1, 2, 3, 4, 5, 7 };
-        for (0..NUM_SLOTS) |slot| {
-            const ch = slot_ch[slot];
-            const scale = if (slot < 6) mic_scale else ref_scale;
-
-            @memcpy(self.work[0..HIST], &self.hist[slot]);
-            for (0..usable_in) |i| {
-                self.work[HIST + i] = @as(f32, @floatFromInt(in_s32_8ch[i * NUM_CHANNELS + ch])) * scale;
+        var in_idx: usize = 0;
+        for (0..out_frames) |o| {
+            const base = (o * DECIM) & 31;
+            inline for (0..DECIM) |sub| {
+                const raw: V8I32 = in_s32_8ch[(in_idx + sub) * NUM_CHANNELS ..][0..8].*;
+                ring[(base + HIST + sub) & 31] = @as(V8F, @floatFromInt(raw)) * v_scale;
             }
-            @memcpy(&self.hist[slot], self.work[usable_in .. usable_in + HIST]);
+            in_idx += DECIM;
 
-            if (slot < 6) {
-                var xp = self.hp_x_prev[slot];
-                var yp = self.hp_y_prev[slot];
-                for (0..out_frames) |o| {
-                    const w = self.work[o * DECIM ..][0..TAPS];
-                    var acc: f32 = FIR_HALF[15] * w[15];
-                    inline for (0..15) |k| {
-                        acc += FIR_HALF[k] * (w[k] + w[30 - k]);
-                    }
-                    const y = HPF_INPUT_COEF * (acc - xp) + HPF_FEEDBACK_COEF * yp;
-                    xp = acc;
-                    yp = y;
-                    out_s16_8ch[o * NUM_CHANNELS + ch] = floatToS16(y);
-                }
-                self.hp_x_prev[slot] = xp;
-                self.hp_y_prev[slot] = yp;
-            } else {
-                // ch7 回采：不过 HPF，与 ch0..ch5 保持 0 样本群延迟对齐
-                for (0..out_frames) |o| {
-                    const w = self.work[o * DECIM ..][0..TAPS];
-                    var acc: f32 = FIR_HALF[15] * w[15];
-                    inline for (0..15) |k| {
-                        acc += FIR_HALF[k] * (w[k] + w[30 - k]);
-                    }
-                    out_s16_8ch[o * NUM_CHANNELS + ch] = floatToS16(acc);
-                }
+            // 8 通道并行 31-tap 对称 Kaiser FIR
+            var acc: V8F = @as(V8F, @splat(FIR_HALF[15])) * ring[(base + 15) & 31];
+            inline for (0..15) |k| {
+                const sym = ring[(base + k) & 31] + ring[(base + 30 - k) & 31];
+                acc = @mulAdd(V8F, @splat(FIR_HALF[k]), sym, acc);
             }
+
+            // ch0..ch5 过 51Hz HPF；ch6=0；ch7 保持线性相位 0 样本群延迟对齐
+            const hpf_y = @as(V8F, @splat(HPF_INPUT_COEF)) * (acc - xp) + @as(V8F, @splat(HPF_FEEDBACK_COEF)) * yp;
+            xp = acc;
+            yp = @select(f32, hpf_mask, hpf_y, @as(V8F, @splat(0.0)));
+            const final_v = @select(f32, hpf_mask, hpf_y, acc);
+
+            const clamped = @min(@max(@round(final_v), @as(V8F, @splat(-32768.0))), @as(V8F, @splat(32767.0)));
+            const out_v: @Vector(8, i16) = @intFromFloat(clamped);
+            out_s16_8ch[o * NUM_CHANNELS ..][0..8].* = out_v;
         }
+
+        const end_base = (out_frames * DECIM) & 31;
+        for (0..HIST) |i| self.hist[i] = ring[(end_base + i) & 31];
+        self.hp_x_prev = xp;
+        self.hp_y_prev = yp;
         return out_frames;
     }
 };

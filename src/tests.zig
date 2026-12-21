@@ -16,7 +16,7 @@ test {
     _ = @import("kws/fbank.zig");
     _ = @import("kws/weights.zig");
     _ = @import("kws/model_meta.zig");
-    _ = @import("kws/simd_kernels.zig");
+    _ = @import("hot_kernels");
     _ = @import("kws/tensor_ops.zig");
     _ = @import("kws/graph.zig");
     _ = @import("kws/zipformer.zig");

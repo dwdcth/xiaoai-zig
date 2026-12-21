@@ -79,9 +79,11 @@ prepare_asset() {
         log "tier-1 firmware asset: $FW_MODEL_DIR/$name"
         return 0
     fi
-    # 已在 /tmp 就绪（热重启复用）
+    # 已在 /tmp 就绪且不旧于 /data/*.xz 时直接复用（热重启加速，升级模型时自动重解压）
     if [ -f "$TMP_DIR/$name" ]; then
-        return 0
+        if [ ! -f "$APP_DIR/${name}.xz" ] || [ ! "$APP_DIR/${name}.xz" -nt "$TMP_DIR/$name" ]; then
+            return 0
+        fi
     fi
     # 2) /data/*.xz 解压到 /tmp（默认离线路径）
     if [ -f "$APP_DIR/${name}.xz" ]; then

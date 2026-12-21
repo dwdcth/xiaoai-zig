@@ -377,7 +377,9 @@ def flatten():
         while changed:
             changed = False
             for n in model.graph.node:
-                if n.op_type == "Constant":
+                # 固定形状图优化（V5）：Shape 仅依赖静态输入维度而非运行时张量值，
+                # 折叠 Shape 链路可一次性消除 384KB Slice_565、位置编码投影与 ~1,180 个死节点。
+                if n.op_type in ("Constant", "Shape"):
                     continue
                 if any((i in graph_inputs) or (i in runtime) for i in n.input):
                     before = len(runtime)
@@ -461,10 +463,6 @@ def flatten():
     with open(OUT, "w") as f:
         json.dump(flat, f)
     print("written", OUT, os.path.getsize(OUT), "bytes")
-
-
-if __name__ == "__main__":
-    flatten()
 
 
 # ---------------------------------------------------------------------------
@@ -665,3 +663,8 @@ def emit():
     with open("build/packed/kws_graph.flat.bin.xz", "wb") as f:
         f.write(lzma.compress(raw, preset=9 | lzma.PRESET_EXTREME))
     print("xz:", os.path.getsize("build/packed/kws_graph.flat.bin.xz"), "bytes")
+
+
+if __name__ == "__main__":
+    flatten()
+    emit()

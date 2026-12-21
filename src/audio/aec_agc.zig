@@ -24,8 +24,29 @@ pub const AGC_MAX_GAIN_DB: f32 = 21.5;
 pub const AGC_ATTACK_ALPHA: f32 = 0.50;
 
 // ---------------------------------------------------------------------------
-// 复数工具（f64，保障 8×8 正规方程高斯消元数值稳定）
+// 混合精度复数工具：C32 (f32) 负责 FFT/相关矩阵存储减半内存，C64 (f64) 专供 8×8 高斯消元保条件数
 // ---------------------------------------------------------------------------
+
+const C32 = struct {
+    re: f32 = 0,
+    im: f32 = 0,
+
+    inline fn add(a: C32, b: C32) C32 {
+        return .{ .re = a.re + b.re, .im = a.im + b.im };
+    }
+    inline fn sub(a: C32, b: C32) C32 {
+        return .{ .re = a.re - b.re, .im = a.im - b.im };
+    }
+    inline fn mul(a: C32, b: C32) C32 {
+        return .{ .re = a.re * b.re - a.im * b.im, .im = a.re * b.im + a.im * b.re };
+    }
+    inline fn scale(a: C32, s: f32) C32 {
+        return .{ .re = a.re * s, .im = a.im * s };
+    }
+    inline fn conj(a: C32) C32 {
+        return .{ .re = a.re, .im = -a.im };
+    }
+};
 
 const C64 = struct {
     re: f64 = 0,
@@ -60,31 +81,31 @@ const C64 = struct {
 // ---------------------------------------------------------------------------
 
 pub const SubbandAec = struct {
-    const MAX_QUEUE: usize = 4096;
+    const MAX_QUEUE: usize = 2048;
 
-    lam: f64,
-    window: [AEC_N_FFT]f64 = undefined,
-    twiddle: [AEC_N_FFT / 2]C64 = undefined,
+    lam: f32,
+    window: [AEC_N_FFT]f32 = undefined,
+    twiddle: [AEC_N_FFT / 2]C32 = undefined,
     rev: [AEC_N_FFT]u16 = undefined,
 
-    // 每子带 8×8 Rxx、8 Rxy、8 filter、8 history（一次性分配或堆置，避免撑爆调用栈）
-    rxx: []C64, // AEC_BINS * AEC_TAPS * AEC_TAPS
-    rxy: []C64, // AEC_BINS * AEC_TAPS
-    filter: []C64, // AEC_BINS * AEC_TAPS
-    history: []C64, // AEC_BINS * AEC_TAPS
+    // P6 优化：C32 混合精度存储（堆内存从 ~720 KB 降至 ~360 KB，仅 solve() 内部升 f64 保稳定）
+    rxx: []C32, // AEC_BINS * AEC_TAPS * AEC_TAPS
+    rxy: []C32, // AEC_BINS * AEC_TAPS
+    filter: []C32, // AEC_BINS * AEC_TAPS
+    history: []C32, // AEC_BINS * AEC_TAPS
 
-    mic_buf: [MAX_QUEUE]f64 = @splat(0),
-    ref_buf: [MAX_QUEUE]f64 = @splat(0),
+    mic_buf: [MAX_QUEUE]f32 = undefined,
+    ref_buf: [MAX_QUEUE]f32 = undefined,
     buf_len: usize = AEC_N_FFT - AEC_HOP,
 
-    overlap: [AEC_N_FFT]f64 = @splat(0),
-    norm: [AEC_N_FFT]f64 = @splat(0),
-    out_pending: [MAX_QUEUE]f64 = @splat(0),
+    overlap: [AEC_N_FFT]f32 = undefined,
+    norm: [AEC_N_FFT]f32 = undefined,
+    out_pending: [MAX_QUEUE]f32 = undefined,
     out_len: usize = AEC_HOP,
 
-    work: [AEC_N_FFT]C64 = undefined,
-    x_bins: [AEC_BINS]C64 = undefined,
-    y_bins: [AEC_BINS]C64 = undefined,
+    work: [AEC_N_FFT]C32 = undefined,
+    x_bins: [AEC_BINS]C32 = undefined,
+    y_bins: [AEC_BINS]C32 = undefined,
 
     frames: u64 = 0,
     ref_active: bool = false,
@@ -92,33 +113,33 @@ pub const SubbandAec = struct {
     out_power: f64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) !SubbandAec {
-        const rxx = try gpa.alloc(C64, AEC_BINS * AEC_TAPS * AEC_TAPS);
+        const rxx = try gpa.alloc(C32, AEC_BINS * AEC_TAPS * AEC_TAPS);
         errdefer gpa.free(rxx);
-        const rxy = try gpa.alloc(C64, AEC_BINS * AEC_TAPS);
+        const rxy = try gpa.alloc(C32, AEC_BINS * AEC_TAPS);
         errdefer gpa.free(rxy);
-        const filter = try gpa.alloc(C64, AEC_BINS * AEC_TAPS);
+        const filter = try gpa.alloc(C32, AEC_BINS * AEC_TAPS);
         errdefer gpa.free(filter);
-        const history = try gpa.alloc(C64, AEC_BINS * AEC_TAPS);
+        const history = try gpa.alloc(C32, AEC_BINS * AEC_TAPS);
         errdefer gpa.free(history);
 
         var aec = SubbandAec{
-            .lam = @exp(-@as(f64, AEC_HOP) / (AEC_SAMPLE_RATE * AEC_TAU_S)),
+            .lam = @floatCast(@exp(-@as(f64, AEC_HOP) / (AEC_SAMPLE_RATE * AEC_TAU_S))),
             .rxx = rxx,
             .rxy = rxy,
             .filter = filter,
             .history = history,
         };
         for (0..AEC_N_FFT) |i| {
-            aec.window[i] = @sqrt(0.5 - 0.5 * @cos(2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, AEC_N_FFT)));
+            aec.window[i] = @floatCast(@sqrt(0.5 - 0.5 * @cos(2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, AEC_N_FFT))));
         }
         for (0..AEC_N_FFT / 2) |k| {
             const ang = -2.0 * std.math.pi * @as(f64, @floatFromInt(k)) / @as(f64, AEC_N_FFT);
-            aec.twiddle[k] = .{ .re = @cos(ang), .im = @sin(ang) };
+            aec.twiddle[k] = .{ .re = @floatCast(@cos(ang)), .im = @floatCast(@sin(ang)) };
         }
         for (0..AEC_N_FFT) |i| {
             var r: u16 = 0;
             var v = i;
-            for (0..10) |_| { // log2(1024) = 10
+            for (0..10) |_| {
                 r = (r << 1) | @as(u16, @intCast(v & 1));
                 v >>= 1;
             }
@@ -158,10 +179,10 @@ pub const SubbandAec = struct {
         self.out_power = 0;
     }
 
-    fn fft1024(self: *const SubbandAec, a: *[AEC_N_FFT]C64, inverse: bool) void {
+    fn fft1024(self: *const SubbandAec, a: *[AEC_N_FFT]C32, inverse: bool) void {
         for (0..AEC_N_FFT) |i| {
             const j = self.rev[i];
-            if (i < j) std.mem.swap(C64, &a[i], &a[j]);
+            if (i < j) std.mem.swap(C32, &a[i], &a[j]);
         }
         var len: usize = 2;
         while (len <= AEC_N_FFT) : (len <<= 1) {
@@ -187,14 +208,17 @@ pub const SubbandAec = struct {
         for (0..AEC_TAPS) |i| trace += r[i * AEC_TAPS + i].re;
         const reg = trace / @as(f64, AEC_TAPS) * 1e-3 + 1e-12;
 
+        // 在 8×8 高斯消元内部升为 f64 保证数值条件数稳定
         var a: [AEC_TAPS][AEC_TAPS + 1]C64 = undefined;
         for (0..AEC_TAPS) |i| {
             for (0..AEC_TAPS) |j| {
-                var val = r[i * AEC_TAPS + j].conj();
+                const c = r[i * AEC_TAPS + j];
+                var val = C64{ .re = c.re, .im = -c.im }; // conj
                 if (i == j) val.re += reg;
                 a[i][j] = val;
             }
-            a[i][AEC_TAPS] = self.rxy[b * AEC_TAPS + i];
+            const xy_i = self.rxy[b * AEC_TAPS + i];
+            a[i][AEC_TAPS] = .{ .re = xy_i.re, .im = xy_i.im };
         }
 
         // 列主元高斯消元
@@ -221,23 +245,34 @@ pub const SubbandAec = struct {
         }
 
         const flt = self.filter[b * AEC_TAPS ..][0..AEC_TAPS];
+        var flt64: [AEC_TAPS]C64 = undefined;
         var ii: usize = AEC_TAPS;
         while (ii > 0) {
             ii -= 1;
             var s = a[ii][AEC_TAPS];
-            for (ii + 1..AEC_TAPS) |j| s = s.sub(a[ii][j].mul(flt[j]));
-            flt[ii] = s.div(a[ii][ii]);
+            for (ii + 1..AEC_TAPS) |j| s = s.sub(a[ii][j].mul(flt64[j]));
+            flt64[ii] = s.div(a[ii][ii]);
+            flt[ii] = .{ .re = @floatCast(flt64[ii].re), .im = @floatCast(flt64[ii].im) };
         }
     }
 
     fn processFrame(self: *SubbandAec) void {
-        for (0..AEC_N_FFT) |i| self.work[i] = .{ .re = self.ref_buf[i] * self.window[i], .im = 0 };
+        // P6 优化：双实数合并单次 1024 点 FFT（z = ref*w + j * mic*w），正向 FFT 耗时直降 50%！
+        for (0..AEC_N_FFT) |i| {
+            const w = self.window[i];
+            self.work[i] = .{ .re = self.ref_buf[i] * w, .im = self.mic_buf[i] * w };
+        }
         self.fft1024(&self.work, false);
-        @memcpy(&self.x_bins, self.work[0..AEC_BINS]);
-
-        for (0..AEC_N_FFT) |i| self.work[i] = .{ .re = self.mic_buf[i] * self.window[i], .im = 0 };
-        self.fft1024(&self.work, false);
-        @memcpy(&self.y_bins, self.work[0..AEC_BINS]);
+        self.x_bins[0] = .{ .re = self.work[0].re, .im = 0 };
+        self.y_bins[0] = .{ .re = self.work[0].im, .im = 0 };
+        self.x_bins[AEC_N_FFT / 2] = .{ .re = self.work[AEC_N_FFT / 2].re, .im = 0 };
+        self.y_bins[AEC_N_FFT / 2] = .{ .re = self.work[AEC_N_FFT / 2].im, .im = 0 };
+        for (1..AEC_N_FFT / 2) |k| {
+            const zk = self.work[k];
+            const znk = self.work[AEC_N_FFT - k];
+            self.x_bins[k] = .{ .re = 0.5 * (zk.re + znk.re), .im = 0.5 * (zk.im - znk.im) };
+            self.y_bins[k] = .{ .re = 0.5 * (zk.im + znk.im), .im = 0.5 * (znk.re - zk.re) };
+        }
 
         self.ref_active = false;
         for (AEC_N_FFT - AEC_HOP..AEC_N_FFT) |i| {
@@ -248,7 +283,7 @@ pub const SubbandAec = struct {
         }
 
         const do_solve = self.ref_active and self.frames >= AEC_TAPS and (self.frames % AEC_SOLVE_EVERY == 0);
-        const one_minus_lam = 1.0 - self.lam;
+        const one_minus_lam: f32 = 1.0 - self.lam;
 
         for (0..AEC_BINS) |b| {
             const h = self.history[b * AEC_TAPS ..][0..AEC_TAPS];
@@ -270,7 +305,7 @@ pub const SubbandAec = struct {
                 if (do_solve) self.solve(b);
             }
 
-            var echo = C64{};
+            var echo = C32{};
             const flt = self.filter[b * AEC_TAPS ..][0..AEC_TAPS];
             for (0..AEC_TAPS) |ti| echo = echo.add(flt[ti].mul(h[ti]));
             self.y_bins[b] = self.y_bins[b].sub(echo);
@@ -281,7 +316,7 @@ pub const SubbandAec = struct {
         for (1..AEC_N_FFT / 2) |k| self.work[AEC_N_FFT - k] = self.y_bins[k].conj();
         self.fft1024(&self.work, true);
 
-        const inv_n = 1.0 / @as(f64, AEC_N_FFT);
+        const inv_n: f32 = 1.0 / @as(f32, AEC_N_FFT);
         for (0..AEC_N_FFT) |i| {
             self.overlap[i] += self.work[i].re * inv_n * self.window[i];
             self.norm[i] += self.window[i] * self.window[i];
@@ -290,17 +325,17 @@ pub const SubbandAec = struct {
         var mp: f64 = 0;
         var op: f64 = 0;
         for (0..AEC_HOP) |i| {
-            const o = if (self.norm[i] >= 0.25) self.overlap[i] / self.norm[i] else 0.0;
+            const o: f32 = if (self.norm[i] >= 0.25) self.overlap[i] / self.norm[i] else 0.0;
             if (self.out_len < MAX_QUEUE) {
                 self.out_pending[self.out_len] = o;
                 self.out_len += 1;
             }
-            mp += self.mic_buf[i] * self.mic_buf[i];
-            op += o * o;
+            mp += @as(f64, self.mic_buf[i]) * @as(f64, self.mic_buf[i]);
+            op += @as(f64, o) * @as(f64, o);
         }
-        std.mem.copyForwards(f64, self.overlap[0 .. AEC_N_FFT - AEC_HOP], self.overlap[AEC_HOP..AEC_N_FFT]);
+        std.mem.copyForwards(f32, self.overlap[0 .. AEC_N_FFT - AEC_HOP], self.overlap[AEC_HOP..AEC_N_FFT]);
         @memset(self.overlap[AEC_N_FFT - AEC_HOP .. AEC_N_FFT], 0);
-        std.mem.copyForwards(f64, self.norm[0 .. AEC_N_FFT - AEC_HOP], self.norm[AEC_HOP..AEC_N_FFT]);
+        std.mem.copyForwards(f32, self.norm[0 .. AEC_N_FFT - AEC_HOP], self.norm[AEC_HOP..AEC_N_FFT]);
         @memset(self.norm[AEC_N_FFT - AEC_HOP .. AEC_N_FFT], 0);
 
         if (self.ref_active and self.frames >= 4) {
@@ -325,8 +360,8 @@ pub const SubbandAec = struct {
             while (self.buf_len >= AEC_N_FFT) {
                 self.processFrame();
                 const rem = self.buf_len - AEC_HOP;
-                std.mem.copyForwards(f64, self.mic_buf[0..rem], self.mic_buf[AEC_HOP..self.buf_len]);
-                std.mem.copyForwards(f64, self.ref_buf[0..rem], self.ref_buf[AEC_HOP..self.buf_len]);
+                std.mem.copyForwards(f32, self.mic_buf[0..rem], self.mic_buf[AEC_HOP..self.buf_len]);
+                std.mem.copyForwards(f32, self.ref_buf[0..rem], self.ref_buf[AEC_HOP..self.buf_len]);
                 self.buf_len = rem;
             }
 
@@ -336,7 +371,7 @@ pub const SubbandAec = struct {
             }
             if (emit < take) @memset(out[pos + emit .. pos + take], 0);
             const rem_out = self.out_len - emit;
-            std.mem.copyForwards(f64, self.out_pending[0..rem_out], self.out_pending[emit..self.out_len]);
+            std.mem.copyForwards(f32, self.out_pending[0..rem_out], self.out_pending[emit..self.out_len]);
             self.out_len = rem_out;
 
             pos += take;

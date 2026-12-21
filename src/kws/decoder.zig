@@ -670,9 +670,17 @@ pub const KeywordDecoder = struct {
     logprobs: [MAX_ACTIVE_PATHS * VOCAB_SIZE]f32 = undefined,
     scores: [MAX_ACTIVE_PATHS * VOCAB_SIZE]f32 = undefined,
 
+    /// 就地初始化（V2 优化：消除 23.3 KB .rodata 零模板）。
+    pub fn initInPlace(self: *KeywordDecoder) void {
+        self.frame_offset = 0;
+        self.max_active_paths = MAX_ACTIVE_PATHS;
+        self.num_trailing_blanks = 0;
+        self.reset();
+    }
+
     pub fn init() KeywordDecoder {
-        var d = KeywordDecoder{};
-        d.reset();
+        var d: KeywordDecoder = undefined;
+        d.initInPlace();
         return d;
     }
 

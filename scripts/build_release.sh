@@ -29,6 +29,10 @@ PACKED_DIR="$ROOT_DIR/build/packed"
 
 cd "$ROOT_DIR"
 
+if [ -f "$ROOT_DIR/src/assets/index.html" ]; then
+    gzip -9 -n -c "$ROOT_DIR/src/assets/index.html" > "$ROOT_DIR/src/assets/index.html.gz"
+fi
+
 echo "==> [1/5] 运行宿主机全量单测 (zig build test)"
 "$ZIG" build test
 

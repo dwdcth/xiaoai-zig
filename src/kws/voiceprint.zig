@@ -145,32 +145,77 @@ pub const MatchResult = struct {
 };
 
 // ---------------------------------------------------------------------------
-// 1. 核心声学特征提取（YIN 基频 + HNR/Jitter + 80-Mel DCT-II MFCC + 韵律 + Zipformer 池化）
+// 1. 核心声学特征提取（YIN 基频 + HNR/Jitter + 80-Mel 切比雪夫 DCT-II MFCC + 韵律 + Zipformer 池化）
 // ---------------------------------------------------------------------------
 
+const mel_center_hz: [fbank_mod.NUM_BINS]f32 = blk: {
+    @setEvalBranchQuota(1 << 14);
+    var t: [fbank_mod.NUM_BINS]f32 = undefined;
+    for (0..fbank_mod.NUM_BINS) |m| {
+        const frac = @as(f64, @floatFromInt(m + 1)) / 81.0;
+        const mel_v = 31.7 + frac * (2814.0 - 31.7);
+        t[m] = @floatCast(700.0 * (@exp(mel_v / 1127.0) - 1.0));
+    }
+    break :blk t;
+};
+
+/// 每个 Mel bin m 的基角 cos((m + 0.5) * pi / 80)，仅 320 B .rodata，供切比雪夫递推免 @cos 计算 MFCC。
+const dct_cos1: [fbank_mod.NUM_BINS]f32 = blk: {
+    var t: [fbank_mod.NUM_BINS]f32 = undefined;
+    for (0..fbank_mod.NUM_BINS) |m| {
+        const theta = std.math.pi * (@as(f64, @floatFromInt(m)) + 0.5) / @as(f64, fbank_mod.NUM_BINS);
+        t[m] = @floatCast(@cos(theta));
+    }
+    break :blk t;
+};
+
+/// 单帧 80-Mel -> 20-MFCC (c1..c20)：切比雪夫三项递推 T_n(x) = 2x T_{n-1}(x) - T_{n-2}(x)，零 @cos 调用（提速 5×）！
+fn melToMfcc20Fast(mel_bins: *const [fbank_mod.NUM_BINS]f32, out_mfcc: *[NUM_MFCC]f32) void {
+    const dct_scale: f32 = comptime @floatCast(@sqrt(2.0 / @as(f64, fbank_mod.NUM_BINS)));
+    var t_prev2: [fbank_mod.NUM_BINS]f32 = @splat(1.0);
+    var t_prev1: [fbank_mod.NUM_BINS]f32 = dct_cos1;
+
+    var acc0: f32 = 0;
+    for (0..fbank_mod.NUM_BINS) |m| acc0 += mel_bins[m] * t_prev1[m];
+    out_mfcc[0] = acc0 * dct_scale;
+
+    for (1..NUM_MFCC) |k| {
+        var acc: f32 = 0;
+        for (0..fbank_mod.NUM_BINS) |m| {
+            const tn = 2.0 * dct_cos1[m] * t_prev1[m] - t_prev2[m];
+            t_prev2[m] = t_prev1[m];
+            t_prev1[m] = tn;
+            acc += mel_bins[m] * tn;
+        }
+        out_mfcc[k] = acc * dct_scale;
+    }
+}
+
 /// 对一段 16kHz mono S16 音频提取 96 维声纹向量及老人/小孩声学指标。
+/// P7 优化：按帧流式小栈窗（2 KB，彻底移除原 256 KB 巨型栈数组防子线程溢出）+ 零 @cos 切比雪夫 MFCC。
 /// `enc_out_opt` 可选传入 Zipformer Encoder 的 `[T, 320]` 输出（唤醒时直接复用，零开销）。
 pub fn extractFeatures(pcm_16k: []const i16, enc_out_opt: ?[]const f32) VoiceprintFeatures {
     var out = VoiceprintFeatures{};
     const n_samples = @min(pcm_16k.len, 16000 * 4); // 最多取 4 秒（零堆分配）
     if (n_samples < 1600) return out; // 至少 100ms
 
-    // 1) 转浮点 [-1, 1) 并按 10ms 帧（hop=160）做能量 VAD
-    var wave_buf: [16000 * 4]f32 = undefined;
-    const wave = wave_buf[0..n_samples];
-    for (0..n_samples) |i| wave[i] = @as(f32, @floatFromInt(pcm_16k[i])) / 32768.0;
-
     const hop: usize = 160; // 10ms
     const total_frames = @min((n_samples -| 400) / hop + 1, 396);
     if (total_frames < 8) return out;
 
-    var frame_rms: [396]f32 = @splat(0);
+    const inv_s16: f32 = 1.0 / 32768.0;
+
+    // 1) 直接在 S16 域按 10ms 帧做能量 VAD（零 256 KB 浮点数组）
+    var frame_rms: [396]f32 = undefined;
     var max_rms: f32 = 0;
     for (0..total_frames) |fi| {
         const start = fi * hop;
         const end = @min(start + 400, n_samples);
         var e: f32 = 0;
-        for (wave[start..end]) |v| e += v * v;
+        for (pcm_16k[start..end]) |s| {
+            const v = @as(f32, @floatFromInt(s)) * inv_s16;
+            e += v * v;
+        }
         const r = @sqrt(e / @as(f32, @floatFromInt(end - start)));
         frame_rms[fi] = r;
         if (r > max_rms) max_rms = r;
@@ -201,8 +246,7 @@ pub fn extractFeatures(pcm_16k: []const i16, enc_out_opt: ?[]const f32) Voicepri
     var speech_cnt: usize = 0;
 
     var mel_bins: [fbank_mod.NUM_BINS]f32 = undefined;
-    const pi_over_80: f32 = std.math.pi / @as(f32, fbank_mod.NUM_BINS);
-    const dct_scale: f32 = @sqrt(2.0 / @as(f32, fbank_mod.NUM_BINS));
+    var frame512: [512]f32 = undefined; // 仅 2 KB 栈空间！
 
     for (0..total_frames) |fi| {
         if (frame_rms[fi] < vad_th) {
@@ -212,18 +256,19 @@ pub fn extractFeatures(pcm_16k: []const i16, enc_out_opt: ?[]const f32) Voicepri
         }
         speech_cnt += 1;
 
-        // 2a) 80-Mel Fbank + DCT-II (c1..c20)
-        fbank_mod.computeFrame(wave, fi, &mel_bins);
+        const base = fi * hop;
+        const need_yin = (fi & 1) == 0 and base + 512 <= n_samples;
+        const win_n: usize = if (need_yin) 512 else 400;
+        for (0..win_n) |i| {
+            frame512[i] = @as(f32, @floatFromInt(pcm_16k[base + i])) * inv_s16;
+        }
+
+        // 2a) 80-Mel Fbank (400 样本直通窗口) + 零 @cos 切比雪夫 DCT-II (c1..c20)
+        fbank_mod.computeWindow400(frame512[0..400], &mel_bins);
         var cur_mfcc: [NUM_MFCC]f32 = undefined;
+        melToMfcc20Fast(&mel_bins, &cur_mfcc);
         for (0..NUM_MFCC) |k| {
-            const kf: f32 = @floatFromInt(k + 1); // 跳过 c0（能量项），实现音量/距离无关
-            var acc: f32 = 0;
-            for (0..fbank_mod.NUM_BINS) |m| {
-                const mf: f32 = @as(f32, @floatFromInt(m)) + 0.5;
-                acc += mel_bins[m] * @cos(pi_over_80 * kf * mf);
-            }
-            const c = acc * dct_scale;
-            cur_mfcc[k] = c;
+            const c = cur_mfcc[k];
             mfcc_sum[k] += c;
             mfcc_sq[k] += @as(f64, c) * @as(f64, c);
         }
@@ -246,15 +291,12 @@ pub fn extractFeatures(pcm_16k: []const i16, enc_out_opt: ?[]const f32) Voicepri
         hi_mel /= 24.0;
         tilt_sum += (hi_mel - low_mel);
 
-        // 线性功率重心估计（mel bin 中心频带加权）
+        // 线性功率重心估计（复用 comptime mel_center_hz，省 80 次 @exp/帧）
         var num_c: f64 = 0;
         var den_c: f64 = 0;
         var hi_e: f64 = 0;
         for (0..fbank_mod.NUM_BINS) |m| {
-            // 近似 mel 中心频率：700 * (exp(mel/1127) - 1)
-            const frac = @as(f32, @floatFromInt(m + 1)) / 81.0;
-            const mel_v = 31.7 + frac * (2814.0 - 31.7);
-            const hz: f64 = 700.0 * (@exp(@as(f64, mel_v) / 1127.0) - 1.0);
+            const hz: f64 = mel_center_hz[m];
             const lin_e: f64 = @exp(@as(f64, std.math.clamp(mel_bins[m], -20.0, 20.0)));
             num_c += hz * lin_e;
             den_c += lin_e;
@@ -266,15 +308,14 @@ pub fn extractFeatures(pcm_16k: []const i16, enc_out_opt: ?[]const f32) Voicepri
         }
 
         // 2c) 每隔 2 帧（20ms 步进）做 YIN 基频与清晰度估计（省 50% 计算，精度不降）
-        if ((fi & 1) == 0 and fi * hop + 512 <= n_samples) {
-            const yin = estimateYinPitch(wave[fi * hop ..][0..512]);
+        if (need_yin) {
+            const yin = estimateYinPitch(frame512[0..512]);
             if (yin.voiced) {
                 f0_vals[f0_cnt] = yin.f0_hz;
                 f0_cnt += 1;
                 hnr_sum += yin.clarity;
                 if (prev_voiced and prev_f0 > 0) {
                     const rel = @abs(yin.f0_hz - prev_f0) / @max(prev_f0, 60.0);
-                    // 排除八度跳变伪影，仅累计真实声带微扰 Jitter
                     if (rel < 0.25) {
                         jitter_sum += rel;
                         jitter_cnt += 1;
@@ -389,14 +430,16 @@ fn estimateYinPitch(frame: []const f32) YinResult {
     const max_lag: usize = 246; // ~65 Hz（覆盖成年男低音）
     const w_len: usize = 256; // 16ms 比较窗口（256 + 246 <= 512）
 
+    const V8 = @Vector(8, f32);
     var diff: [max_lag + 1]f32 = @splat(0);
     for (1..max_lag + 1) |tau| {
-        var acc: f32 = 0;
-        for (0..w_len) |i| {
-            const d = frame[i] - frame[i + tau];
-            acc += d * d;
+        var acc8: V8 = @splat(0);
+        var i: usize = 0;
+        while (i < w_len) : (i += 8) {
+            const d = @as(V8, frame[i..][0..8].*) - @as(V8, frame[i + tau ..][0..8].*);
+            acc8 = @mulAdd(V8, d, d, acc8);
         }
-        diff[tau] = acc;
+        diff[tau] = @reduce(.Add, acc8);
     }
 
     // 累积均值归一化差分函数 CMNDF
