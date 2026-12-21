@@ -27,7 +27,10 @@ kws_threshold = 0.10
 kws_score = 2.6
 exit_playback_threshold = 0.75
 say_hello = 在呢
-# 留空默认使用内置 14 行 LX06 词表（8 条豆包豆包变体 + 6 条退出词）
+# 自定义唤醒词（可在网页控制台直接编辑；多条用分号 ; 分隔，留空默认「豆包豆包」）
+# 示例：keywords = 小智小智=xiao3 zhi4 xiao3 zhi4; 豆包豆包=dou4 bao1 dou4 bao1
+keywords =
+# 可选外部词表文件路径（当 keywords 留空时生效）
 keywords_file =
 
 [conversation]

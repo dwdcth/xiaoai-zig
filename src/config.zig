@@ -20,6 +20,8 @@ pub const Config = struct {
     kws_threshold: f32 = 0.10,
     kws_score: f32 = 2.6,
     exit_playback_threshold: f32 = 0.75,
+    /// 自定义唤醒词（单行分号分隔，如 `小智小智=xiao3 zhi4 xiao3 zhi4; 豆包豆包=dou4 bao1 dou4 bao1`；留空走默认词表）
+    keywords: []const u8 = "",
     keywords_file: []const u8 = "",
     say_hello: []const u8 = "在呢",
     weights_path: []const u8 = "",
@@ -127,6 +129,7 @@ pub const Config = struct {
             } else if (std.mem.eql(u8, section, "wakeup")) {
                 if (std.mem.eql(u8, key, "kws_agc")) cfg.kws_agc = parseBool(val)
                 else if (std.mem.eql(u8, key, "say_hello")) cfg.say_hello = val
+                else if (std.mem.eql(u8, key, "keywords")) cfg.keywords = val
                 else if (std.mem.eql(u8, key, "keywords_file")) cfg.keywords_file = val
                 else if (std.mem.eql(u8, key, "s32_shift")) cfg.s32_shift = try std.fmt.parseInt(u5, val, 10)
                 else if (std.mem.eql(u8, key, "kws_threshold")) cfg.kws_threshold = try std.fmt.parseFloat(f32, val)
@@ -176,10 +179,7 @@ pub const Config = struct {
                 "system_role = {s}\nspeaking_style = {s}\nca_cert = {s}\n\n" ++
                 "[realtime.o2]\nvoice = {s}\nend_smooth_window_ms = {d}\nwebsearch_api_key = {s}\nwebsearch_type = {s}\n\n" ++
                 "[wakeup]\ns32_shift = {d}\nkws_agc = {s}\nkws_threshold = {d:.2}\nkws_score = {d:.2}\n" ++
-                "exit_playback_threshold = {d:.2}\nsay_hello = {s}\nkeywords_file = {s}\n\n" ++
-                "[conversation]\nidle_seconds = {d}\nsmart_turn = {s}\nsmart_turn_complete_ms = {d}\n\n" ++
-                "[audio]\nalsa_device = {s}\nplayback_gain = {d:.2}\n\n" ++
-                "[open_xiaoai]\nservers = ",
+                "exit_playback_threshold = {d:.2}\nsay_hello = {s}\nkeywords = ",
             .{
                 self.doubao_protocol,
                 self.doubao_url,
@@ -199,6 +199,24 @@ pub const Config = struct {
                 self.kws_score,
                 self.exit_playback_threshold,
                 self.say_hello,
+            },
+        );
+        // 将多行唤醒词统一折叠为单行分号分隔，保证 config.ini 格式整洁
+        var kw_first = true;
+        var kw_it = std.mem.tokenizeAny(u8, self.keywords, "\r\n;");
+        while (kw_it.next()) |raw_k| {
+            const k = std.mem.trim(u8, raw_k, " \t");
+            if (k.len == 0) continue;
+            if (!kw_first) try w.writeAll("; ");
+            kw_first = false;
+            try w.writeAll(k);
+        }
+        try w.print(
+            "\nkeywords_file = {s}\n\n" ++
+                "[conversation]\nidle_seconds = {d}\nsmart_turn = {s}\nsmart_turn_complete_ms = {d}\n\n" ++
+                "[audio]\nalsa_device = {s}\nplayback_gain = {d:.2}\n\n" ++
+                "[open_xiaoai]\nservers = ",
+            .{
                 self.keywords_file,
                 self.idle_seconds,
                 if (self.smart_turn) "on" else "off",

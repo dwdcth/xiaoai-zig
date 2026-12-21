@@ -50,6 +50,17 @@ pub const TOKENS = [VOCAB_SIZE][]const u8{
     "ǜ",     "ǹ",         "ḿ",
 };
 
+/// 内置 6 条退出指令（自定义唤醒词时自动保留，除非用户已显式编写 @结束）。
+pub const DEFAULT_EXIT_KEYWORDS_TXT =
+    \\b ì z uǐ #0.65 @结束
+    \\b ié sh uō l e #0.55 @结束
+    \\t íng x ià #0.65 @结束
+    \\g uān b ì #0.65 @结束
+    \\z ài j iàn #0.65 @结束
+    \\t uì x ià #0.65 @结束
+    \\
+;
+
 /// LX06 默认 14 行部署词表（docs/audit/lx06-dsp-protocol.md F.3 节）：
 /// 仅用完整 8 音素双词（防半词抢先 Reset 毁掉第二遍"豆包"并致电视误唤醒）。
 pub const DEFAULT_KEYWORDS_TXT =
@@ -61,20 +72,271 @@ pub const DEFAULT_KEYWORDS_TXT =
     \\d òu b āo d ōu b āo :2.2 #0.18 @豆包豆包
     \\d òu b ǎo d òu b āo :2.2 #0.18 @豆包豆包
     \\d òu b āo d òu b ǎo :2.2 #0.18 @豆包豆包
-    \\b ì z uǐ #0.65 @结束
-    \\b ié sh uō l e #0.55 @结束
-    \\t íng x ià #0.65 @结束
-    \\g uān b ì #0.65 @结束
-    \\z ài j iàn #0.65 @结束
-    \\t uì x ià #0.65 @结束
     \\
-;
+++ DEFAULT_EXIT_KEYWORDS_TXT;
 
 pub fn tokenId(sym: []const u8) ?u16 {
     for (TOKENS, 0..) |t, i| {
         if (std.mem.eql(u8, t, sym)) return @intCast(i);
     }
     return null;
+}
+
+/// 将单音节数字声调拼音（如 `dou4`、`xiao3`、`zhi4`、`nv3`、`jue2`、`er2`）或已有音素
+/// 转换为 Zipformer 263 词表中的 1~2 个音素符号（声母 + 带调韵母）。
+pub fn writePinyinSyllable(raw: []const u8, force_neutral: bool, w: *std.Io.Writer) !void {
+    if (raw.len == 0) return error.InvalidPinyin;
+    // 若本身已是 263 词表内的合法音素（英文 CMU 或已带调拼音），直接原样输出
+    if (tokenId(raw) != null) {
+        try w.writeAll(raw);
+        return;
+    }
+
+    // 剥离末尾数字声调（0..5，5 视作轻声 0）
+    var tone: u8 = 0;
+    var body = raw;
+    const last_ch = body[body.len - 1];
+    if (last_ch >= '0' and last_ch <= '5') {
+        tone = if (last_ch == '5') 0 else (last_ch - '0');
+        body = body[0 .. body.len - 1];
+    }
+    if (force_neutral) tone = 0;
+    if (body.len == 0) return error.InvalidPinyin;
+
+    // 统一小写至栈缓冲（最多 12 字节）
+    var low_buf: [12]u8 = undefined;
+    if (body.len > low_buf.len) return error.InvalidPinyin;
+    for (body, 0..) |ch, i| low_buf[i] = std.ascii.toLower(ch);
+    const low = low_buf[0..body.len];
+
+    // 切分声母（先查双字母 zh/ch/sh，再查单字母）
+    var init_s: []const u8 = "";
+    var fin_s: []const u8 = low;
+    if (low.len >= 2 and (std.mem.eql(u8, low[0..2], "zh") or
+        std.mem.eql(u8, low[0..2], "ch") or
+        std.mem.eql(u8, low[0..2], "sh")))
+    {
+        init_s = low[0..2];
+        fin_s = low[2..];
+    } else {
+        const c0 = low[0];
+        const is_init = switch (c0) {
+            'b', 'p', 'm', 'f', 'd', 't', 'n', 'l', 'g', 'k', 'h', 'j', 'q', 'x', 'r', 'z', 'c', 's', 'y', 'w' => true,
+            else => false,
+        };
+        if (is_init and low.len >= 2) {
+            init_s = low[0..1];
+            fin_s = low[1..];
+        }
+    }
+
+    // 规范化常见拼音书写差异（v->ü, you->y+ou, wei->w+ei, wen->w+en, weng->w+eng 等）
+    var norm_buf: [16]u8 = undefined;
+    const norm_fin = normalizeFinal(fin_s, &norm_buf);
+
+    // 声母先输出
+    if (init_s.len > 0) {
+        if (tokenId(init_s) == null) return error.InvalidPinyin;
+        try w.writeAll(init_s);
+        try w.writeByte(' ');
+    }
+
+    // 给韵母标调并在 TOKENS 中校验（若特定声调缺席则自动回退轻声韵母）
+    var toned_buf: [20]u8 = undefined;
+    const toned = applyToneMark(norm_fin, tone, &toned_buf);
+    if (tokenId(toned) != null) {
+        try w.writeAll(toned);
+        return;
+    }
+    if (tone != 0) {
+        const neutral = applyToneMark(norm_fin, 0, &toned_buf);
+        if (tokenId(neutral) != null) {
+            try w.writeAll(neutral);
+            return;
+        }
+    }
+    return error.InvalidPinyin;
+}
+
+fn normalizeFinal(fin: []const u8, buf: []u8) []const u8 {
+    // 兼容 iou->iu, uei->ui, uen->un, v->ü
+    if (std.mem.eql(u8, fin, "iou")) return "iu";
+    if (std.mem.eql(u8, fin, "uei")) return "ui";
+    if (std.mem.eql(u8, fin, "uen")) return "un";
+    var pos: usize = 0;
+    for (fin) |ch| {
+        if (ch == 'v') {
+            buf[pos] = 0xC3;
+            buf[pos + 1] = 0xBC; // UTF-8 'ü'
+            pos += 2;
+        } else {
+            buf[pos] = ch;
+            pos += 1;
+        }
+    }
+    return buf[0..pos];
+}
+
+fn toneVowel(base: u8, tone: u8) []const u8 {
+    return switch (base) {
+        'a' => switch (tone) { 1 => "ā", 2 => "á", 3 => "ǎ", 4 => "à", else => "a" },
+        'o' => switch (tone) { 1 => "ō", 2 => "ó", 3 => "ǒ", 4 => "ò", else => "o" },
+        'e' => switch (tone) { 1 => "ē", 2 => "é", 3 => "ě", 4 => "è", else => "e" },
+        'i' => switch (tone) { 1 => "ī", 2 => "í", 3 => "ǐ", 4 => "ì", else => "i" },
+        'u' => switch (tone) { 1 => "ū", 2 => "ú", 3 => "ǔ", 4 => "ù", else => "u" },
+        'v' => switch (tone) { 1 => "ǖ", 2 => "ǘ", 3 => "ǚ", 4 => "ǜ", else => "ü" },
+        else => "",
+    };
+}
+
+/// 按汉语拼音标调规则（a/e 优先 -> ou 标 o -> 否则最后一个元音）生成 UTF-8 带调韵母。
+fn applyToneMark(fin: []const u8, tone: u8, out: []u8) []const u8 {
+    if (tone == 0) {
+        @memcpy(out[0..fin.len], fin);
+        return out[0..fin.len];
+    }
+    // 找目标元音字节位置（标记 'v' 表示 2 字节 UTF-8 'ü'）
+    var target_pos: ?usize = null;
+    var target_len: usize = 1;
+    var target_ch: u8 = 0;
+
+    // 规则 1：a / e 优先
+    for (fin, 0..) |ch, i| {
+        if (ch == 'a' or ch == 'e') {
+            target_pos = i;
+            target_len = 1;
+            target_ch = ch;
+            break;
+        }
+    }
+    // 规则 2：ou 标在 o
+    if (target_pos == null) {
+        if (std.mem.indexOf(u8, fin, "ou")) |oi| {
+            target_pos = oi;
+            target_len = 1;
+            target_ch = 'o';
+        }
+    }
+    // 规则 3：最后一个元音（含 UTF-8 ü = 0xC3 0xBC）
+    if (target_pos == null) {
+        var i: usize = 0;
+        while (i < fin.len) {
+            if (fin[i] == 0xC3 and i + 1 < fin.len and fin[i + 1] == 0xBC) {
+                target_pos = i;
+                target_len = 2;
+                target_ch = 'v';
+                i += 2;
+            } else {
+                if (fin[i] == 'o' or fin[i] == 'i' or fin[i] == 'u') {
+                    target_pos = i;
+                    target_len = 1;
+                    target_ch = fin[i];
+                }
+                i += 1;
+            }
+        }
+    }
+
+    const tp = target_pos orelse {
+        @memcpy(out[0..fin.len], fin);
+        return out[0..fin.len];
+    };
+    const rep = toneVowel(target_ch, tone);
+    var p: usize = 0;
+    @memcpy(out[p .. p + tp], fin[0..tp]);
+    p += tp;
+    @memcpy(out[p .. p + rep.len], rep);
+    p += rep.len;
+    const tail = fin[tp + target_len ..];
+    @memcpy(out[p .. p + tail.len], tail);
+    p += tail.len;
+    return out[0..p];
+}
+
+/// 将 config.ini `[wakeup] keywords` 字符串编译为标准 Aho-Corasick 词表文本。
+/// 支持用 `;` 或换行分隔多条规则，每条支持：
+///   1) 友好拼音写法：`小智小智=xiao3 zhi4 xiao3 zhi4`（自动转 263 音素 + 生成儿童/老人轻声容错变体）
+///   2) 原生音素写法：`HH EY1 S IH1 R IY0 :2.2 #0.15 @HEY_SIRI`
+/// 若未显式包含 `@结束`，自动附带内置 6 条退出指令。
+pub fn compileKeywordsConfig(spec: []const u8, out: []u8) ![]const u8 {
+    const trimmed_all = std.mem.trim(u8, spec, " \t\r\n;");
+    if (trimmed_all.len == 0) {
+        if (DEFAULT_KEYWORDS_TXT.len > out.len) return error.BufferTooSmall;
+        @memcpy(out[0..DEFAULT_KEYWORDS_TXT.len], DEFAULT_KEYWORDS_TXT);
+        return out[0..DEFAULT_KEYWORDS_TXT.len];
+    }
+
+    var fbs = std.Io.Writer.fixed(out);
+    const w = &fbs;
+    var compiled_entries: usize = 0;
+    var has_exit = false;
+
+    var entries = std.mem.tokenizeAny(u8, trimmed_all, ";\n");
+    while (entries.next()) |raw_entry| {
+        const entry = std.mem.trim(u8, raw_entry, " \t\r");
+        if (entry.len == 0 or entry[0] == '#') continue;
+
+        if (std.mem.indexOfScalar(u8, entry, '=')) |eq| {
+            // 友好写法：词名=pin1 yin1 ... [可附带 :score #threshold]
+            const label = std.mem.trim(u8, entry[0..eq], " \t");
+            const rhs = std.mem.trim(u8, entry[eq + 1 ..], " \t");
+            if (label.len == 0 or rhs.len == 0) return error.InvalidKeywordEntry;
+            if (std.mem.eql(u8, label, "结束")) has_exit = true;
+
+            // 先检查并收集音节与可选修饰符（:boost / #threshold）
+            var syls: [24][]const u8 = undefined;
+            var n_syl: usize = 0;
+            var boost_s: []const u8 = ":2.5";
+            var thresh_s: []const u8 = "#0.10";
+            var it = std.mem.tokenizeAny(u8, rhs, " \t");
+            while (it.next()) |tok| {
+                if (tok[0] == ':') {
+                    boost_s = tok;
+                } else if (tok[0] == '#') {
+                    thresh_s = tok;
+                } else {
+                    if (n_syl >= syls.len) return error.KeywordTooLong;
+                    syls[n_syl] = tok;
+                    n_syl += 1;
+                }
+            }
+            if (n_syl == 0) return error.InvalidKeywordEntry;
+
+            // 1) 主带调音素行
+            for (syls[0..n_syl], 0..) |s, si| {
+                if (si > 0) try w.writeByte(' ');
+                try writePinyinSyllable(s, false, w);
+            }
+            try w.print(" {s} {s} @{s}\n", .{ boost_s, thresh_s, label });
+
+            // 2) 自动生成儿童/老人轻声容错变体（仅对纯中文多音节词且末音节带调时生成）
+            if (n_syl >= 2 and !std.ascii.isUpper(syls[0][0])) {
+                for (syls[0..n_syl], 0..) |s, si| {
+                    if (si > 0) try w.writeByte(' ');
+                    // 偶数位音节放宽为轻声（对齐默认豆包豆包变体策略）
+                    try writePinyinSyllable(s, (si & 1) == 1, w);
+                }
+                try w.print(" :2.2 #0.15 @{s}\n", .{label});
+            }
+            compiled_entries += 1;
+        } else {
+            // 原生音素行（至少含一个有效音素）
+            if (std.mem.indexOf(u8, entry, "@结束") != null) has_exit = true;
+            var it = std.mem.tokenizeAny(u8, entry, " \t");
+            var tok_cnt: usize = 0;
+            while (it.next()) |tok| {
+                if (tok[0] == '@' or tok[0] == ':' or tok[0] == '#') continue;
+                if (tokenId(tok) == null) return error.InvalidPinyin;
+                tok_cnt += 1;
+            }
+            if (tok_cnt == 0) return error.InvalidKeywordEntry;
+            try w.print("{s}\n", .{entry});
+            compiled_entries += 1;
+        }
+    }
+    if (compiled_entries == 0) return error.InvalidKeywordEntry;
+    if (!has_exit) try w.writeAll(DEFAULT_EXIT_KEYWORDS_TXT);
+    return out[0..fbs.end];
 }
 
 // ---------------------------------------------------------------------------
@@ -713,4 +975,28 @@ test "end-to-end KWS spots keywords on test_wavs (en_0.wav + zh_0.wav)" {
             std.debug.print("KWS NEGATIVE OK {s} (0 false positives)\n", .{c.wav});
         }
     }
+}
+
+test "compileKeywordsConfig converts pinyin shorthand & raw phonemes and builds ContextGraph" {
+    var buf: [4096]u8 = undefined;
+    const compiled = try compileKeywordsConfig(
+        "小智小智=xiao3 zhi4 xiao3 zhi4; 你好女儿=ni3 hao3 nv3 er2; L AY1 T AH1 P :2.2 #0.15 @LIGHT_UP",
+        &buf,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, compiled, "x iǎo zh ì x iǎo zh ì :2.5 #0.10 @小智小智") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compiled, "x iǎo zh i x iǎo zh i :2.2 #0.15 @小智小智") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compiled, "n ǐ h ǎo n ǚ ér :2.5 #0.10 @你好女儿") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compiled, "L AY1 T AH1 P :2.2 #0.15 @LIGHT_UP") != null);
+    // 自动附带内置 6 条退出指令
+    try std.testing.expect(std.mem.indexOf(u8, compiled, "@结束") != null);
+
+    // 编译产物必须能直接构建 Aho-Corasick ContextGraph
+    const gpa = std.testing.allocator;
+    var cg = try ContextGraph.init(gpa, DEFAULT_KEYWORDS_SCORE, DEFAULT_KEYWORDS_THRESHOLD);
+    defer cg.deinit(gpa);
+    try cg.buildFromText(gpa, compiled);
+    try std.testing.expect(cg.num_keywords >= 11);
+
+    // 非法拼音必须返回错误
+    try std.testing.expectError(error.InvalidPinyin, compileKeywordsConfig("坏词=xyz9", &buf));
 }

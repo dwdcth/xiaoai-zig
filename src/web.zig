@@ -10,6 +10,7 @@
 const std = @import("std");
 const config_mod = @import("config.zig");
 const vp_mod = @import("kws/voiceprint.zig");
+const decoder_mod = @import("kws/decoder.zig");
 
 pub const MAX_REQ_BYTES: usize = 16 * 1024;
 pub const REC_MAX_SAMPLES: usize = 16000 * 3; // 最长 3 秒 16kHz 录音
@@ -413,6 +414,7 @@ fn buildConfigJson(io: std.Io, state: *SharedState, out: []u8) ![]const u8 {
         cfg.smart_turn_complete_ms,
     });
     try writeKvStr(w, "say_hello", cfg.say_hello, false);
+    try writeKvStr(w, "keywords", cfg.keywords, false);
     try writeKvStr(w, "alsa_device", cfg.alsa_device, false);
     // open_xiaoai servers 拼成逗号串
     try w.writeAll(",\"servers\":\"");
@@ -473,6 +475,7 @@ fn handleSaveConfig(io: std.Io, state: *SharedState, body: []const u8, out: []u8
         else if (std.mem.eql(u8, k, "kws_score")) cfg.kws_score = std.fmt.parseFloat(f32, val) catch cfg.kws_score
         else if (std.mem.eql(u8, k, "exit_playback_threshold")) cfg.exit_playback_threshold = std.fmt.parseFloat(f32, val) catch cfg.exit_playback_threshold
         else if (std.mem.eql(u8, k, "say_hello")) cfg.say_hello = val
+        else if (std.mem.eql(u8, k, "keywords")) cfg.keywords = val
         else if (std.mem.eql(u8, k, "playback_gain")) cfg.playback_gain = std.fmt.parseFloat(f32, val) catch cfg.playback_gain
         else if (std.mem.eql(u8, k, "idle_seconds")) cfg.idle_seconds = std.fmt.parseInt(u32, val, 10) catch cfg.idle_seconds
         else if (std.mem.eql(u8, k, "smart_turn")) cfg.smart_turn = isTruthy(val)
@@ -498,6 +501,14 @@ fn handleSaveConfig(io: std.Io, state: *SharedState, body: []const u8, out: []u8
     cfg.validate() catch |err| {
         return std.fmt.bufPrint(out, "{{\"ok\":false,\"error\":\"校验失败: {s}\"}}", .{@errorName(err)}) catch "{\"ok\":false}";
     };
+
+    // 若填写了自定义唤醒词，保存前先编译校验拼音/音素合法性（杜绝拼写错导致唤醒失效）
+    var kw_check_buf: [8192]u8 = undefined;
+    if (std.mem.trim(u8, cfg.keywords, " \t\r\n;").len > 0) {
+        _ = decoder_mod.compileKeywordsConfig(cfg.keywords, &kw_check_buf) catch |err| {
+            return std.fmt.bufPrint(out, "{{\"ok\":false,\"error\":\"唤醒词拼音格式错误: {s}（示例: 小智小智=xiao3 zhi4 xiao3 zhi4）\"}}", .{@errorName(err)}) catch "{\"ok\":false}";
+        };
+    }
 
     var new_ini: [config_mod.MAX_INI_BYTES]u8 = undefined;
     const serialized = cfg.serializeIni(&new_ini) catch return "{\"ok\":false,\"error\":\"serialize_failed\"}";
@@ -872,6 +883,18 @@ pub const INDEX_HTML =
     \\<div><label>联网搜索 API Key（选填）</label><input name="websearch_api_key" type="password"></div>
     \\</div><label>基础人设 System Role</label><textarea name="system_role"></textarea>
     \\<label>说话风格 Speaking Style</label><input name="speaking_style"></div>
+    \\<div class="card"><h2>自定义唤醒词（写入 config.ini，保存即热生效，免重启）</h2>
+    \\<small style="color:var(--mut)">每行一条或用分号 ; 分隔；留空使用默认「豆包豆包」。中文写 <b>词名=带声调拼音</b>（自动生成儿童/老人轻声变体），英文写 CMU 音素；自动保留 6 条退出指令。</small>
+    \\<div class="btns" style="margin:8px 0">
+    \\<button type="button" class="btn sec" style="padding:5px 10px;font-size:12px" onclick="addKw('豆包豆包=dou4 bao1 dou4 bao1')">+ 豆包豆包</button>
+    \\<button type="button" class="btn sec" style="padding:5px 10px;font-size:12px" onclick="addKw('小智小智=xiao3 zhi4 xiao3 zhi4')">+ 小智小智</button>
+    \\<button type="button" class="btn sec" style="padding:5px 10px;font-size:12px" onclick="addKw('你好小美=ni3 hao3 xiao3 mei3')">+ 你好小美</button>
+    \\<button type="button" class="btn sec" style="padding:5px 10px;font-size:12px" onclick="addKw('你好贾维斯=ni3 hao3 jia3 wei2 si1')">+ 你好贾维斯</button>
+    \\<button type="button" class="btn sec" style="padding:5px 10px;font-size:12px" onclick="addKw('HH EY1 S IH1 R IY0 :2.2 #0.15 @HEY_SIRI')">+ Hey Siri</button>
+    \\<button type="button" class="btn sec" style="padding:5px 10px;font-size:12px" onclick="clrKw()">恢复默认</button>
+    \\</div>
+    \\<textarea name="keywords" id="kwBox" placeholder="例如：\n小智小智=xiao3 zhi4 xiao3 zhi4\n豆包豆包=dou4 bao1 dou4 bao1"></textarea>
+    \\</div>
     \\<div class="card"><h2>6 麦唤醒、声纹与音频增益</h2><div class="row">
     \\<div><label>麦克风增益 s32_shift (14=原厂, 13=儿童/远场推荐, 12=极高)</label><input name="s32_shift" type="number" min="8" max="16"></div>
     \\<div><label>播放音量增益 playback_gain (0.1~3.0)</label><input name="playback_gain" type="number" step="0.05" min="0.1" max="3.0"></div>
@@ -908,7 +931,11 @@ pub const INDEX_HTML =
     \\+' <small style="font-weight:400">F0='+sp.f0_hz+'Hz'+(sp.registered?(' · 相似度='+sp.similarity):(' · 老龄指数='+sp.elderly_score))+'</small>';
     \\$('spkPrompt').textContent=sp.prompt||'（未触发特定人群人设注入）'}}catch(e){}}
     \\async function loadCfg(){try{const r=await api('/api/config');const c=r.config;const f=$('cf');
-    \\for(const k in c){const el=f.elements[k];if(!el)continue;if(el.type==='checkbox')el.checked=!!c[k];else el.value=c[k]??''}}catch(e){}}
+    \\for(const k in c){const el=f.elements[k];if(!el)continue;if(el.type==='checkbox')el.checked=!!c[k];
+    \\else if(k==='keywords')el.value=(c[k]||'').split(';').map(x=>x.trim()).filter(Boolean).join('\n');
+    \\else el.value=c[k]??''}}catch(e){}}
+    \\function addKw(line){const b=$('kwBox');const cur=b.value.split(/\n|;/).map(x=>x.trim()).filter(Boolean);if(!cur.includes(line))cur.push(line);b.value=cur.join('\n')}
+    \\function clrKw(){$('kwBox').value=''}
     \\async function saveCfg(ev){ev.preventDefault();const f=$('cf');const d={};
     \\for(const el of f.elements){if(!el.name)continue;d[el.name]=el.type==='checkbox'?(el.checked?'true':'false'):el.value}
     \\try{const r=await api('/api/config',d);msg('m2',r.ok?('已保存至 '+r.saved_to+' 并热生效'):('保存失败：'+r.error),r.ok);if(r.ok&&d.web_password!==undefined){tok=d.web_password;localStorage.setItem('x_tok',tok)}}catch(e){msg('m2','请求失败',false)}}

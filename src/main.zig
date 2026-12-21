@@ -245,10 +245,14 @@ pub fn main(init: std.process.Init) !void {
     var zf = try zipformer_mod.Zipformer.init(gmap, &wz, gpa);
     defer zf.deinit();
 
-    // 加载唤醒词表（优先外部 keywords_file，否则内嵌 14 行 LX06 词表）
+    // 加载唤醒词表（优先级：config.ini [wakeup] keywords > keywords_file > 内置 14 行豆包豆包词表）
     var kw_owned: ?[]u8 = null;
     defer if (kw_owned) |b| gpa.free(b);
-    const kw_text: []const u8 = if (cfg.keywords_file.len > 0) blk: {
+    const kw_compiled_buf = try gpa.alloc(u8, 16 * 1024);
+    defer gpa.free(kw_compiled_buf);
+    const kw_text: []const u8 = if (cfg.keywords.len > 0)
+        try decoder_mod.compileKeywordsConfig(cfg.keywords, kw_compiled_buf)
+    else if (cfg.keywords_file.len > 0) blk: {
         kw_owned = try std.Io.Dir.cwd().readFileAlloc(io, cfg.keywords_file, gpa, .limited(64 << 10));
         break :blk kw_owned.?;
     } else decoder_mod.DEFAULT_KEYWORDS_TXT;
@@ -403,8 +407,25 @@ pub fn main(init: std.process.Init) !void {
                     ox_client.servers = cfg.servers();
                     ox_client.switch_mode = cfg.switch_mode;
                     ox_client.switch_keywords = cfg.switch_keywords;
-                    std.debug.print("[web] hot-reloaded config (shift={d}, gain={d:.2}, vp_th={d:.2})\n", .{
-                        cfg.s32_shift, cfg.playback_gain, cfg.voiceprint_threshold,
+
+                    // 实时热重建 Aho-Corasick 唤醒词前缀树（无需重启！）
+                    const new_kw_txt: []const u8 = if (cfg.keywords.len > 0)
+                        (decoder_mod.compileKeywordsConfig(cfg.keywords, kw_compiled_buf) catch decoder_mod.DEFAULT_KEYWORDS_TXT)
+                    else
+                        decoder_mod.DEFAULT_KEYWORDS_TXT;
+                    if (decoder_mod.ContextGraph.init(gpa, cfg.kws_score, cfg.kws_threshold)) |*new_cg_val| {
+                        var new_cg = new_cg_val.*;
+                        if (new_cg.buildFromText(gpa, new_kw_txt)) |_| {
+                            cg.deinit(gpa);
+                            cg = new_cg;
+                            kws_dec.reset();
+                        } else |_| {
+                            new_cg.deinit(gpa);
+                        }
+                    } else |_| {}
+
+                    std.debug.print("[web] hot-reloaded config (shift={d}, gain={d:.2}, vp_th={d:.2}, keywords={d})\n", .{
+                        cfg.s32_shift, cfg.playback_gain, cfg.voiceprint_threshold, cg.num_keywords,
                     });
                 } else |_| {}
             }
