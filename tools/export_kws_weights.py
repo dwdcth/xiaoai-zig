@@ -195,7 +195,7 @@ def emit_zig(records, out_path, bin_size):
         lines.append(
             '    .{ .name = "%s", .dtype = .%s, .ndim = %d, .dims = .{ %s }, .offset = %d, .size = %d },'
             % (name, "fp32" if dt == DT_FP32 else "int8", ndim,
-               ", ".join(str(d) for d in d4[:ndim]), off, size)
+               ", ".join(str(d) for d in (d4[:ndim] + [0] * (4 - ndim))), off, size)
         )
     lines += ["};", ""]
     with open(out_path, "w") as f:
@@ -247,7 +247,11 @@ def export_golden(model_dir, wav_dir, out_dir, max_steps=6):
     opts.frame_opts.dither = 0.0
     opts.frame_opts.snip_edges = False
     opts.frame_opts.window_type = "povey"
+    opts.frame_opts.preemph_coeff = 0.97
+    opts.frame_opts.remove_dc_offset = True
     opts.mel_opts.num_bins = 80
+    opts.mel_opts.low_freq = 20.0
+    opts.mel_opts.high_freq = -400.0  # nyquist(8000) - 400 = 7600，sherpa 默认
 
     golden = {}
     for wi, wav_path in enumerate(wavs):

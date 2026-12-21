@@ -12,7 +12,10 @@ test {
     _ = @import("audio/aec_agc.zig");
 
     // 唤醒词 KWS（Phase 2）
+    _ = @import("kws/fft.zig");
     _ = @import("kws/fbank.zig");
+    _ = @import("kws/weights.zig");
+    _ = @import("kws/model_meta.zig");
     _ = @import("kws/simd_kernels.zig");
     _ = @import("kws/zipformer.zig");
     _ = @import("kws/decoder.zig");
