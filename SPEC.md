@@ -9,7 +9,7 @@ Fuse **`cxjava/open-xiaoai`** (`apps/client` multi-server WebSocket/RPC/music ec
   - Unlocks all 32x 128-bit AArch64 ASIMD/NEON vector registers (`v0..v31`), 31x 64-bit GPRs, and AArch64 reduction instructions (`addv`, `saddlv`, `faddp`).
   - Zero runtime `.so` dependency on the speaker; interacts with 32-bit system tools (`/usr/bin/arecord`, `/usr/bin/aplay`, `/bin/ubus`, `mphelper`) via child process pipes/IPC and `/tmp/log/messages`, preserving Xiaomi's 32-bit ALSA shared-memory capture plugin (`asound.conf`).
 - **Fallback Compilation Target**: **`arm-linux-musleabihf`** (`cpu = cortex_a53` / `cortex_a7+neon`, Thumb-2, static) configurable via `-Dtarget=...` in `build.zig`.
-- **Toolchain**: Local machine uses **Zig `0.17.1`** (`/Users/mac/.local/share/mise/installs/zig/0.17.1/bin/zig`). Verify all `build.zig` and `std` APIs against Zig `0.17.1`.
+- **Toolchain**: Uses **Zig `0.17.1`**. Verify all `build.zig` and `std` APIs against Zig `0.17.1`.
 - **Multi-Voice Robustness (Children & Elderly)**: Use **Scheme B** — keep the phoneme-level `sherpa-onnx-kws-zipformer-zh-en-3M` (`chunk-16`, `left-64`, `int8`) model for broad pitch/cadence generalization (high-pitched/soft child voices, slower elderly speech, mild dialect/tone variations), while completely eliminating C++ `sherpa-onnx` and `onnxruntime`.
 - **Flash Size Budget (`/data` <= 4.0 MB total)**:
   - Stripped static `aarch64-linux-musl` Zig binary: **<= 500 KB**

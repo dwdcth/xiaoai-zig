@@ -1,7 +1,7 @@
 # LX06 音箱端 DSP + 唤醒 + 豆包 O2 实时语音：精确实现契约审计
 
 > 目的：为「纯 Zig 重写 LX06 音箱端 DSP + 唤醒 + 豆包 O2 实时语音客户端」提供自包含的精确实现契约。
-> 代码基线：`/Users/mac/work/yinxiang/.refs/lx06-xiaomi-doubao`（下文 file:line 均相对该仓库根，行号为当前工作树实测）。
+> 代码基线：`.refs/lx06-xiaomi-doubao`（下文 file:line 均相对该仓库根，行号为当前工作树实测）。
 > 目标硬件：小米小爱音箱 Pro LX06（固件 1.94.13，6 麦环形阵列，Amlogic 64-bit 内核 + ARMv7 hf 用户态）。
 > 上游谱系：rolazd/xiaoai-doubao（直接基座，MIT）← kslr/xiaoai-plus；SubbandAec 移植自 OwnDing/open-xiaoai `aec.py`；KWS 用 k2-fsa/sherpa-onnx v1.12.25（README.md:17-38）。
 

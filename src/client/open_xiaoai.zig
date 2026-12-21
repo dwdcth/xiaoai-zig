@@ -484,9 +484,9 @@ test "client carries server url" {
 }
 
 test "parseWsUrl extracts Basic Auth from query and strips credentials" {
-    const u = try parseWsUrl("ws://192.168.5.31:4399/?u=admin&p=secret123");
+    const u = try parseWsUrl("ws://192.168.1.10:4399/?u=admin&p=secret123");
     try std.testing.expect(!u.tls);
-    try std.testing.expectEqualStrings("192.168.5.31", u.host);
+    try std.testing.expectEqualStrings("192.168.1.10", u.host);
     try std.testing.expectEqual(@as(u16, 4399), u.port);
     try std.testing.expectEqualStrings("/", u.path);
     try std.testing.expectEqualStrings("admin", u.username);
@@ -540,14 +540,14 @@ test "dispatchRequest handles all 9 RPC commands and rejects unknown command" {
 }
 
 test "Client -switch rotates endpoints on keyword and applies exponential backoff" {
-    const urls = [_][]const u8{ "ws://192.168.5.31:4399", "ws://192.168.5.31:4400" };
+    const urls = [_][]const u8{ "ws://192.168.1.10:4399", "ws://192.168.1.10:4400" };
     var c = Client{ .servers = &urls, .switch_mode = true };
-    try std.testing.expectEqualStrings("ws://192.168.5.31:4399", c.activeUrl());
+    try std.testing.expectEqualStrings("ws://192.168.1.10:4399", c.activeUrl());
     try std.testing.expect(!c.checkSwitchInstruction("今天天气怎么样"));
     try std.testing.expect(c.checkSwitchInstruction("帮我切换到小智模式"));
-    try std.testing.expectEqualStrings("ws://192.168.5.31:4400", c.activeUrl());
+    try std.testing.expectEqualStrings("ws://192.168.1.10:4400", c.activeUrl());
     try std.testing.expect(c.checkSwitchInstruction("进入对话模式"));
-    try std.testing.expectEqualStrings("ws://192.168.5.31:4399", c.activeUrl());
+    try std.testing.expectEqualStrings("ws://192.168.1.10:4399", c.activeUrl());
 
     try std.testing.expectEqual(@as(u32, 1000), c.nextBackoffMs());
     try std.testing.expectEqual(@as(u32, 2000), c.nextBackoffMs());

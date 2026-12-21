@@ -10,9 +10,15 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-ZIG="${ZIG:-/Users/mac/.local/share/mise/installs/zig/0.17.1/bin/zig}"
-if [ ! -x "$ZIG" ]; then
+if [ -n "${ZIG:-}" ] && [ -x "${ZIG}" ]; then
+    :
+elif command -v zig >/dev/null 2>&1; then
     ZIG="$(command -v zig)"
+elif [ -x "$HOME/.local/share/mise/installs/zig/0.17.1/bin/zig" ]; then
+    ZIG="$HOME/.local/share/mise/installs/zig/0.17.1/bin/zig"
+else
+    echo "ERROR: zig 0.17.1 not found in PATH (set ZIG=/path/to/zig)"
+    exit 1
 fi
 
 BIN_MAX_BYTES=512000        # 500 KiB 硬红线

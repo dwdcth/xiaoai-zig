@@ -1,6 +1,6 @@
 # open-xiaoai 音箱端协议契约审计（面向纯 Zig 客户端重写）
 
-> 审计对象：`/Users/mac/work/yinxiang/.refs/open-xiaoai`（cxjava/open-xiaoai，Go 实现）。
+> 审计对象：`.refs/open-xiaoai`（cxjava/open-xiaoai，Go 实现）。
 > 目标：把「音箱端 client 与服务端（apps/chat / apps/gemini / 自定义 server）之间的线上协议」提取为**精确契约**，使后续只用本文档即可写出行为兼容的纯 Zig 客户端。
 > 所有引用均为 `文件:行号`（相对仓库根）。
 

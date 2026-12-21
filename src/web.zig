@@ -908,7 +908,7 @@ pub const INDEX_HTML =
     \\<label style="margin:0"><input type="checkbox" name="voiceprint_auto_prompt" style="width:auto"> 自动注入</label>
     \\</div></div></div></div>
     \\<div class="card"><h2>open-xiaoai 与网页后台</h2><div class="row">
-    \\<div><label>open-xiaoai 服务端列表（逗号分隔）</label><input name="servers" placeholder="ws://192.168.5.10:4399"></div>
+    \\<div><label>open-xiaoai 服务端列表（逗号分隔）</label><input name="servers" placeholder="ws://192.168.1.10:4399"></div>
     \\<div><label>多服务切换词</label><input name="switch_keywords"></div>
     \\<div><label>网页访问口令（留空免密）</label><input name="web_password" type="password"></div>
     \\<div><label>网页端口（重启生效）</label><input name="web_port" type="number"></div>
@@ -969,7 +969,7 @@ pub const INDEX_HTML =
 test "HTTP request parser and UTF-8 URL decoder handle Chinese form fields" {
     const raw =
         "POST /api/voiceprints/enroll?foo=1 HTTP/1.1\r\n" ++
-        "Host: 192.168.5.13:8080\r\n" ++
+        "Host: 192.168.1.100:8080\r\n" ++
         "X-Auth-Token: secret123\r\n" ++
         "Content-Length: 39\r\n\r\n" ++
         "name=%E7%88%B7%E7%88%B7&group=elderly&x=a+b";

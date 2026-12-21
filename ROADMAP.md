@@ -98,7 +98,7 @@ JSON 仅宿主机中间产物）。
 4. 体积核算：graph.flat.bin 约 xz 后 ~250KB 计入 /data（3.42MB 权重 +
    0.25MB 图 + 二进制 + 配置 ≈ 3.85MB ≤ 4MiB）。
 
-## 构建命令（Zig 0.17.1：`/Users/mac/.local/share/mise/installs/zig/0.17.1/bin/zig`）
+## 构建命令（Zig 0.17.1）
 
 ```bash
 zig build test                        # host 单测（native，永远可跑）

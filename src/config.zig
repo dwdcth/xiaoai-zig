@@ -282,7 +282,7 @@ test "parseIni parses sections, values, servers and enforces bounds" {
         \\[audio]
         \\playback_gain = 2.40
         \\[open_xiaoai]
-        \\servers = ws://192.168.5.31:4399, ws://192.168.5.31:4400
+        \\servers = ws://192.168.1.10:4399, ws://192.168.1.10:4400
         \\switch = true
         \\switch_keywords = 小智模式,对话模式
     ;
@@ -294,8 +294,8 @@ test "parseIni parses sections, values, servers and enforces bounds" {
     try std.testing.expectApproxEqAbs(@as(f32, 2.40), cfg.playback_gain, 1e-5);
     try std.testing.expect(cfg.switch_mode);
     try std.testing.expectEqual(@as(usize, 2), cfg.servers().len);
-    try std.testing.expectEqualStrings("ws://192.168.5.31:4399", cfg.servers()[0]);
-    try std.testing.expectEqualStrings("ws://192.168.5.31:4400", cfg.servers()[1]);
+    try std.testing.expectEqualStrings("ws://192.168.1.10:4399", cfg.servers()[0]);
+    try std.testing.expectEqualStrings("ws://192.168.1.10:4400", cfg.servers()[1]);
 
     // 越界参数必须拒绝
     try std.testing.expectError(error.InvalidPlaybackGain, Config.parseIni("[audio]\nplayback_gain = 4.5\n"));
