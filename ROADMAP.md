@@ -45,21 +45,22 @@ LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契�
 - 体积：kws_weights.bin.xz = 3,415,424B；/data 总 3,562,720B ≤ 4MiB ✓。
   encoder 任何 fp32→fp16 都被实测否决（3σ 漂移），fp16 仅 decoder 三件套。
 
-**剩余工作（续作指南，两条路线已实测评估）**：
+**剩余工作（续作指南，路线 A 已拍板）**：
 
-- **路线 A（推荐）——平坦图迷你解释器**：`tools/flatten_onnx.py` 的 numpy
-  逐算子执行器 + 常量折叠（已写至 ~90% 可用，修好 Conv 膨胀/Expand 广播/
-  get(inputs) 三处后，卡在注意力 mask 的动态 shape 链 `/Concat_4`）。
-  续作步骤：(1) 调通执行器对齐 ORT encoder_out；(2) ORT `optimized_model_filepath`
-  导出优化图可作交叉参考（注意关 Nchwc 硬件变换）；(3) 折叠产物
-  kws_model.flat.json + Zig 固定形状解释器（~700 行，复用已验证算子层）。
-  优点：公式风险为零（图即真相）；缺点：解释器要覆盖残余 ~30 种算子。
-- **路线 B——结构化移植**：按上面模块清单手工移植（需从图邻域提取
-  attention 数据流与 mask 语义，工作量前置但运行时代码更精简）。
-- `decoder.zig`：RNN-T greedy/紧凑 beam（max_active_paths=8）+ Aho-Corasick
-  trie（keywords.txt 多变体，score 2.6/threshold 0.10）；e2e 用 test_wavs
-  greedy 转写构造自洽关键词。
-- Swoosh/卷积常数：enc.CONST.* 提取（图回溯法）。
+执行器已修：Expand 双向广播、Conv group 分组、build_flat ex→exe、Max 变参、
+Slice int 化（提交 9a207c6）。**当前精确卡点**：注意力分数区
+`Mul (16,1,97) × (16,1,96)`——keys 长度 97 vs 96 差一，上游疑为
+pe/pos-emb 的 Slice/Concat 组装（left_context 64 + T 处的边界）。
+续作首步：在 Mul 节点处 dump 两个输入的生产链（方法同 /Concat_4 定位），
+重点查 `/Slice*`（pe 取段）与 keys Concat 的 end 索引。
+
+之后：(1) 执行器对齐 ORT <1e-3，验证 processed_lens=0/32/64/96 四个滚动步
+（左上下文有效掩码必须保留运行时语义，勿折叠成 processed_lens=0 死常量）；
+(2) 平坦图产物编为定长二进制指令流（JSON 仅宿主机中间产物，不入二进制，
+严守 500KB/4MB 红线）；(3) `zipformer.zig` 固定形状解释器（零堆分配 +
+显式 StreamingState + 复用 simd_kernels）；(4) `decoder.zig` RNN-T
+紧凑 beam（max_active_paths=8）+ Aho-Corasick trie（score 2.6/
+threshold 0.10）+ test_wavs 端到端唤醒命中。
 
 ## 构建命令（Zig 0.17.1：`/Users/mac/.local/share/mise/installs/zig/0.17.1/bin/zig`）
 
