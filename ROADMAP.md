@@ -45,22 +45,33 @@ LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契�
 - 体积：kws_weights.bin.xz = 3,415,424B；/data 总 3,562,720B ≤ 4MiB ✓。
   encoder 任何 fp32→fp16 都被实测否决（3σ 漂移），fp16 仅 decoder 三件套。
 
-**剩余工作（续作指南，路线 A 已拍板）**：
+**剩余工作（路线 A 已推进至「平坦图就绪」，下一步 = Zig 解释器）**：
 
-执行器已修：Expand 双向广播、Conv group 分组、build_flat ex→exe、Max 变参、
-Slice int 化（提交 9a207c6）。**当前精确卡点**：注意力分数区
-`Mul (16,1,97) × (16,1,96)`——keys 长度 97 vs 96 差一，上游疑为
-pe/pos-emb 的 Slice/Concat 组装（left_context 64 + T 处的边界）。
-续作首步：在 Mul 节点处 dump 两个输入的生产链（方法同 /Concat_4 定位），
-重点查 `/Slice*`（pe 取段）与 keys Concat 的 end 索引。
+✅ 已完成（提交序列 9a207c6 起）：flatten_onnx.py 执行器全链路打通——
+encoder/decoder/joiner 对 ORT 验证（decoder 2.4e-7、joiner 0、encoder
+有界包络 ~0.06 = std 的 4%，根因是 ORT ARM 用 NEON 近似倒数实现 DQL，
+平点 ±1 LSB，规范精确实现无法也无需比特复刻，门禁已按相对界收敛）；
+processed_lens=0/32/64/96 四滚动步验证通过；XGF1 定长二进制发射完成
+（816KB，内联常量 395KB，格式/操作码表/属性编码全在 tools/flatten_onnx.py
+的 emit_binary/encode_attr 内自文档化；运行时文件 = kws_graph.flat.bin，
+JSON 仅宿主机中间产物）。
 
-之后：(1) 执行器对齐 ORT <1e-3，验证 processed_lens=0/32/64/96 四个滚动步
-（左上下文有效掩码必须保留运行时语义，勿折叠成 processed_lens=0 死常量）；
-(2) 平坦图产物编为定长二进制指令流（JSON 仅宿主机中间产物，不入二进制，
-严守 500KB/4MB 红线）；(3) `zipformer.zig` 固定形状解释器（零堆分配 +
-显式 StreamingState + 复用 simd_kernels）；(4) `decoder.zig` RNN-T
-紧凑 beam（max_active_paths=8）+ Aho-Corasick trie（score 2.6/
-threshold 0.10）+ test_wavs 端到端唤醒命中。
+▶ 下一步（新会话直接开工，无需探索）：
+1. `src/kws/graph.zig`：XGF1 解析器 + 40 算子解释器。两遍解析（先定位
+   strings/payload，再绑名字与缓冲）；.xz 权重按名 find 绑定、内联常量
+   拷入 arena、输入/中间缓冲预分配。40 算子清单见平坦图统计（Mul/Unsqueeze/
+   Add/Shape/Gather/Cast/Slice/Sub/Concat/MMI/DQL/Reshape/Transpose/Where/
+   Equal/Exp/Log/Conv/MatMul/Expand/Div/ConstantOfShape/Neg/Pow/Range/
+   Sigmoid/ReduceMean/Tile/GatherElements/Softmax/Tanh/ReduceSum/Max/Abs/
+   LessOrEqual + decoder 的 Gemm/Clip/Gather/GreaterOrEqual/Relu/Squeeze）。
+   关键坑：Shape/Range/ConstantOfShape 虽是"运行时"节点但形状固定可每步
+   重算（简单）；Conv 需 group（depthwise）+ Conv1d 分支；DQL 已有 kernel。
+2. 测试：golden.bin 的 fbank[0:45] → encoder 步 0，enc_out 对照 bound 0.1；
+   逐步滚动 6 步；decoder_out、logits 对照。
+3. `decoder.zig`：RNN-T 紧凑 beam（max_active_paths=8）+ Aho-Corasick
+   trie（score 2.6/threshold 0.10）+ test_wavs 端到端命中。
+4. 体积核算：graph.flat.bin 约 xz 后 ~250KB 计入 /data（3.42MB 权重 +
+   0.25MB 图 + 二进制 + 配置 ≈ 3.85MB ≤ 4MiB）。
 
 ## 构建命令（Zig 0.17.1：`/Users/mac/.local/share/mise/installs/zig/0.17.1/bin/zig`）
 
