@@ -15,10 +15,10 @@ pub const Tensor = struct {
 };
 
 pub const tensors = [_]Tensor{
-    .{ .name = "dec.decoder.conv.weight", .dtype = .int8, .ndim = 3, .dims = .{ 320, 4, 2, 0 }, .offset = 0, .size = 5120 },
-    .{ .name = "dec.decoder.embedding.weight", .dtype = .int8, .ndim = 2, .dims = .{ 263, 320, 0, 0 }, .offset = 5120, .size = 168320 },
+    .{ .name = "dec.decoder.conv.weight", .dtype = .fp16, .ndim = 3, .dims = .{ 320, 4, 2, 0 }, .offset = 0, .size = 5120 },
+    .{ .name = "dec.decoder.embedding.weight", .dtype = .fp16, .ndim = 2, .dims = .{ 263, 320, 0, 0 }, .offset = 5120, .size = 168320 },
     .{ .name = "dec.decoder_proj.bias", .dtype = .fp32, .ndim = 1, .dims = .{ 320, 0, 0, 0 }, .offset = 173440, .size = 1280 },
-    .{ .name = "dec.decoder_proj.weight", .dtype = .int8, .ndim = 2, .dims = .{ 320, 320, 0, 0 }, .offset = 174720, .size = 204800 },
+    .{ .name = "dec.decoder_proj.weight", .dtype = .fp16, .ndim = 2, .dims = .{ 320, 320, 0, 0 }, .offset = 174720, .size = 204800 },
     .{ .name = "enc..encoder_proj.q5745", .dtype = .int8, .ndim = 2, .dims = .{ 128, 320, 0, 0 }, .offset = 379520, .size = 40960 },
     .{ .name = "enc.ANON.Concat_5124", .dtype = .fp32, .ndim = 2, .dims = .{ 128, 15, 0, 0 }, .offset = 420480, .size = 7680 },
     .{ .name = "enc.ANON.Concat_5125", .dtype = .fp32, .ndim = 2, .dims = .{ 128, 15, 0, 0 }, .offset = 428160, .size = 7680 },

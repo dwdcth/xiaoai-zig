@@ -219,7 +219,7 @@ def emit_zig(records, out_path, bin_size):
     for noff, nlen, dt, ndim, d4, off, size, name in records:
         lines.append(
             '    .{ .name = "%s", .dtype = .%s, .ndim = %d, .dims = .{ %s }, .offset = %d, .size = %d },'
-            % (name, "fp32" if dt == DT_FP32 else "int8", ndim,
+            % (name, {DT_FP32: "fp32", DT_INT8: "int8", DT_FP16: "fp16"}[dt], ndim,
                ", ".join(str(d) for d in (d4[:ndim] + [0] * (4 - ndim))), off, size)
         )
     lines += ["};", ""]
