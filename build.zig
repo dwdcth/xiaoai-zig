@@ -101,4 +101,18 @@ pub fn build(b: *std.Build) void {
     const run_unit_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run unit tests (native host)");
     test_step.dependOn(&run_unit_tests.step);
+
+    // ---------------- ox-smoke：open-xiaoai 连接运行时对端冒烟（host native） ----------------
+    // 用法：zig build ox-smoke -- <ws://host:port[?u=&p=]> [--seconds N] [--reconnect N] [--shell]
+    // 连接 → 101/Accept 校验 → get_version RPC → 事件循环；对端可用
+    // .refs/open-xiaoai/apps/chat 或任意兼容服务。连接运行时本体在
+    // src/client/ox_conn.zig（root 必须在 src/ 下才能相对 import，故拆此入口）。
+    const ox_smoke_mod = b.createModule(.{
+        .root_source_file = b.path("src/ox_smoke.zig"),
+        .target = host_target,
+        .optimize = .Debug, // 冒烟工具要日志与错误轨迹，不进体积预算
+    });
+    const ox_smoke = b.addExecutable(.{ .name = "ox-smoke", .root_module = ox_smoke_mod });
+    const ox_smoke_step = b.step("ox-smoke", "Build open-xiaoai connection smoke client (host native)");
+    ox_smoke_step.dependOn(&b.addInstallArtifact(ox_smoke, .{}).step);
 }

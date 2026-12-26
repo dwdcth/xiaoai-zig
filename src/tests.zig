@@ -25,6 +25,7 @@ test {
 
     // 客户端与系统（Phase 4）
     _ = @import("client/open_xiaoai.zig");
+    _ = @import("client/ox_conn.zig"); // 连接运行时：握手/收发循环/pending RPC/退避重连（含 loopback mock 集成测试）
     _ = @import("client/doubao_o2.zig");
     _ = @import("client/router.zig");
     _ = @import("system/lx06.zig");
