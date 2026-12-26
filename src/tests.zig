@@ -26,6 +26,10 @@ test {
     // 客户端与系统（Phase 4）
     _ = @import("client/open_xiaoai.zig");
     _ = @import("client/ox_conn.zig"); // 连接运行时：握手/收发循环/pending RPC/退避重连（含 loopback mock 集成测试）
+    _ = @import("client/ox_shell.zig"); // run_shell 执行器：双档超时/进程组 kill/quiet 分类/异步
+    _ = @import("client/ox_media.zig"); // 媒体桥：play 丢帧队列/record 1280 样本分块/mute_stat 解析
+    _ = @import("client/ox_watcher.zig"); // 日志监视器：FileTail/kws.log ts@kw 去重/instruction SpeechRecognizer 过滤
+    _ = @import("client/ox_rpc.zig"); // RPC 服务端角色接线：9 命令真实执行（run_shell 异步/媒体动作）
     _ = @import("client/doubao_o2.zig");
     _ = @import("client/router.zig");
     _ = @import("system/lx06.zig");

@@ -409,6 +409,58 @@ fn execQuiet(io: std.Io, args: []const []const u8) void {
 }
 
 // ---------------------------------------------------------------------------
+// 5b. open-xiaoai 媒体桥系统薄封装（Round 2 任务书：进程组 spawn / kill / 收尸）
+//     策略层（超时档位、quiet 分类、异步泵）在 src/client/ox_shell.zig。
+// ---------------------------------------------------------------------------
+
+/// 以独立进程组长 spawn `/bin/sh -c <script>`（SpawnOptions.pgid=0 → 子进程
+/// setpgid(0,0)，进程组 id == 子 pid），stdout/stderr 走管道。返回的 Child
+/// 仅取 `.id`/`.stdout.handle`/`.stderr.handle` 三个字段——收尸与终止由
+/// `tryReap`/`killProcessGroup` 负责，**不得**再调该 Child 的 wait/kill
+/// （会与手动 waitpid 竞争）。
+pub fn spawnShellPgid(io: std.Io, script: []const u8) !std.process.Child {
+    return try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", script },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    });
+}
+
+/// 杀整个进程组（SIGKILL）再补杀组长，容错处理组已消失。
+pub fn killProcessGroup(pid: std.posix.pid_t) void {
+    if (pid <= 0) return;
+    const pgid: std.posix.pid_t = -pid;
+    _ = std.posix.kill(pgid, .KILL) catch {};
+    _ = std.posix.kill(pid, .KILL) catch {};
+}
+
+/// 非阻塞收尸：仍在运行返回 null；已退出返回 exit code（信号终止按 0xFF）。
+/// 与 `spawnShellPgid` 配对使用（不能与 Child.wait 混用）。
+pub fn tryReap(pid: std.posix.pid_t) ?u32 {
+    if (pid <= 0) return null;
+    var status: c_int = 0;
+    const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+    if (rc == 0) return null; // 仍在运行
+    if (rc < 0) return 0xFF; // ECHILD 等：当已退出处理，避免僵尸循环
+    const s: u32 = @bitCast(status);
+    if (s == 0) return 0;
+    if (std.c.W.IFEXITED(s)) return std.c.W.EXITSTATUS(s);
+    return 0xFF;
+}
+
+/// 等待任一 fd 可读（posix.poll 薄封装），返回就绪 fd 数。
+pub fn pollReadable(fds: []std.posix.pollfd, timeout_ms: i32) !usize {
+    return std.posix.poll(fds, timeout_ms);
+}
+
+/// 就绪 fd 上的非持久读（posix.read；poll 已保证不阻塞）。
+pub fn readReady(fd: std.posix.fd_t, buf: []u8) !usize {
+    return std.posix.read(fd, buf);
+}
+
+// ---------------------------------------------------------------------------
 // 单元测试
 // ---------------------------------------------------------------------------
 

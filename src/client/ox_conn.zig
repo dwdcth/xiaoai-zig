@@ -221,6 +221,13 @@ pub const Conn = struct {
     stream: ?std.Io.net.Stream = null,
     prng: std.Random.DefaultPrng,
 
+    /// RPC 服务端角色钩子（Round 2 接线）：设置后入站 Request 全权委托
+    /// （含回复）。默认 null 走 `open_xiaoai.dispatchRequest` 同步路径。
+    /// **约定**：sink 内不得调用 `pump`/`waitRemote`（req_json 视图位于
+    /// rx_buf，pump 会移动它）；需要的字段须先拷贝（audit §2.4 行 123）。
+    request_sink_ctx: ?*anyopaque = null,
+    request_sink: ?*const fn (ctx: *anyopaque, conn: *Conn, req_json: []const u8) void = null,
+
     rx_buf: [RX_BUF_SIZE]u8 = undefined,
     rx_len: usize = 0,
 
@@ -610,6 +617,16 @@ pub const Conn = struct {
             self.req_cmd_len = @min(cmd.len, self.req_cmd_buf.len);
             @memcpy(self.req_cmd_buf[0..self.req_cmd_len], cmd[0..self.req_cmd_len]);
 
+            // RPC 服务端角色钩子（Round 2 接线）：委托 Bridge（run_shell 异步、
+            // 媒体动作真实执行）；未挂载时回落同步 dispatchRequest
+            if (self.request_sink) |sink| {
+                sink(self.request_sink_ctx.?, self, payload);
+                return .{ .handled_request = .{
+                    .id = self.req_id_buf[0..self.req_id_len],
+                    .command = self.req_cmd_buf[0..self.req_cmd_len],
+                    .action = .none, // action 已由 Bridge 直接执行
+                } };
+            }
             var r = try ox.dispatchRequest(
                 if (self.exec_shell) self.io else null,
                 payload,
@@ -877,9 +894,9 @@ test "jsonStringField 提取与缺失" {
     try std.testing.expect(jsonStringField("{\"Response\":{}}", "id") == null);
 }
 
-// ---- loopback mock 服务端（同文件内嵌的「自写临时 mock」）----
+// ---- loopback mock 服务端（同文件内嵌的「自写临时 mock」，pub 供 ox_rpc 联调复用）----
 
-const MockServer = struct {
+pub const MockServer = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     port: std.atomic.Value(u16) = .init(0),
@@ -888,11 +905,18 @@ const MockServer = struct {
     got_response: bool = false,
     got_auth: bool = false,
     key_ok: bool = false,
+    /// 收到的 Response 里应包含的 stdout 标记（rpc_script 模式断言用）。
+    response_marker: []const u8 = "1.0.0",
     /// 行为开关
     close_after: bool = true, // 处理完即发 close(1000)
     hard_drop: bool = false, // 不发 close 直接断 TCP（顶替模拟，audit:63）
     reject_auth: bool = false, // 回 401
     initial_delay_ms: u64 = 0, // 握手完成后的静默期（让客户端先走自己的路径）
+    /// 非 null 时：发 run_shell Request（payload = 该脚本）代替 get_version。
+    /// 注意 script 须为**合法 JSON 字符串字面量**（含引号与转义）。
+    rpc_script: ?[]const u8 = null,
+    /// 非 null 时：原样发送该 Request JSON（优先于 rpc_script；供任意 command 联调）。
+    rpc_json: ?[]const u8 = null,
     /// readServerFrame 的跨调用遗留字节（一条 TCP 流上多帧交错时保留未消费部分）
     pending_len: usize = 0,
 
@@ -986,7 +1010,7 @@ const MockServer = struct {
         return error.Timeout;
     }
 
-    fn run(m: *MockServer) void {
+    pub fn run(m: *MockServer) void {
         m.runInner() catch |err| {
             if (m.fail == null and err != error.ConnectionResetByPeer and
                 err != error.EndOfStream and err != error.Timeout)
@@ -1088,16 +1112,17 @@ const MockServer = struct {
             else => return err,
         }
 
-        // ---- 2) 发 get_version Request，期待自动 Response ----
-        try m.sendServerFrame(
-            st,
-            .text,
-            "{\"Request\":{\"id\":\"req-1\",\"command\":\"get_version\"}}",
-        );
+        // ---- 2) 发 RPC Request，期待自动 Response ----
+        var req_buf: [512]u8 = undefined;
+        const req_text = if (m.rpc_json) |j| j else if (m.rpc_script) |script| blk: {
+            // run_shell 的 payload 是 JSON 字符串（脚本全文，audit §2.5 行 132）
+            break :blk try std.fmt.bufPrint(&req_buf, "{{\"Request\":{{\"id\":\"req-1\",\"command\":\"run_shell\",\"payload\":{s}}}}}", .{script});
+        } else "{\"Request\":{\"id\":\"req-1\",\"command\":\"get_version\"}}";
+        try m.sendServerFrame(st, .text, req_text);
         if (m.expectServerFrame(st, &rbuf, .text, 5000)) |rf| {
             if (std.mem.indexOf(u8, rf.payload, "\"Response\"") != null and
                 std.mem.indexOf(u8, rf.payload, "req-1") != null and
-                std.mem.indexOf(u8, rf.payload, "1.0.0") != null)
+                std.mem.indexOf(u8, rf.payload, m.response_marker) != null)
             {
                 m.got_response = true;
             } else m.failNow("response payload mismatch");
@@ -1124,7 +1149,7 @@ const MockServer = struct {
     }
 };
 
-fn waitForMockPort(m: *MockServer, io: std.Io) !u16 {
+pub fn waitForMockPort(m: *MockServer, io: std.Io) !u16 {
     var spins: usize = 0;
     while (spins < 5000) : (spins += 1) {
         const p = m.port.load(.acquire);
