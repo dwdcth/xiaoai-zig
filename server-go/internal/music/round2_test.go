@@ -1,0 +1,394 @@
+package music
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPinyinInitialsAndAliasSearch(t *testing.T) {
+	cfg := &MusicConfig{
+		Enabled: true,
+		Search: SearchConfig{
+			MaxResults: 10,
+			Aliases: map[string][]string{
+				"zhou": {"周杰伦"},
+			},
+		},
+	}
+	cfg.ApplyDefaults()
+	idx := NewIndexer(cfg)
+
+	songs := []IndexedSong{
+		{Path: "/music/周杰伦/晴天.mp3", TitleLower: "晴天", ArtistLower: "周杰伦", AlbumLower: "叶惠美"},
+		{Path: "/music/林俊杰/江南.mp3", TitleLower: "江南", ArtistLower: "林俊杰", AlbumLower: "第二天堂"},
+		{Path: "/music/陈奕迅/十年.mp3", TitleLower: "十年", ArtistLower: "陈奕迅", AlbumLower: "黑白灰"},
+	}
+	for i := range songs {
+		populateSongSearchFields(&songs[i])
+	}
+	idx.songs = songs
+
+	for _, q := range []string{"晴天", "qingtian", "qt", "jay", "jay qt", "zjl", "zhou"} {
+		hits := idx.Search(q, 5)
+		if len(hits) == 0 || !strings.Contains(hits[0].Path, "晴天") {
+			if q == "jay" || q == "zjl" || q == "zhou" {
+				if len(hits) == 0 || !strings.Contains(hits[0].ArtistLower, "周杰伦") {
+					t.Fatalf("query %q expected 周杰伦 hit, got %+v", q, hits)
+				}
+				continue
+			}
+			t.Fatalf("query %q expected 晴天 as top hit, got %+v", q, hits)
+		}
+	}
+
+	// Artist search accepts pinyin, initials, and built-in alias.
+	for _, artistQ := range []string{"周杰伦", "zhoujielun", "zjl", "jay"} {
+		hits := idx.SearchByArtist(artistQ, 5)
+		if len(hits) != 1 || hits[0].TitleLower != "晴天" {
+			t.Fatalf("SearchByArtist(%q) = %+v", artistQ, hits)
+		}
+	}
+
+	// Folder search matches Chinese name, full pinyin, and initials without scanning disk.
+	if got := idx.SearchByFolder("zhoujielun", 0); len(got) != 1 || got[0].TitleLower != "晴天" {
+		t.Fatalf("SearchByFolder pinyin = %+v", got)
+	}
+	if got := idx.SearchByFolder("zjl", 0); len(got) != 1 || got[0].TitleLower != "晴天" {
+		t.Fatalf("SearchByFolder initials = %+v", got)
+	}
+
+	// Backfill legacy JSON index cache lacking pinyin/folder fields.
+	idxPath := filepath.Join(t.TempDir(), "legacy_index.json")
+	legacy := []IndexedSong{{Path: "/music/周杰伦/七里香.mp3", NameLower: "七里香", TitleLower: "七里香", ArtistLower: "周杰伦"}}
+	raw, _ := json.Marshal(legacy)
+	if err := os.WriteFile(idxPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Search.IndexFile = idxPath
+	idx2 := NewIndexer(cfg)
+	if err := idx2.Load(); err != nil {
+		t.Fatalf("Load legacy index: %v", err)
+	}
+	if got := idx2.Search("qlx", 5); len(got) != 1 || got[0].TitleLower != "七里香" {
+		t.Fatalf("legacy pinyin backfill search qlx = %+v", got)
+	}
+}
+
+func TestSQLiteQueuePersistenceAndRestartResume(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state.db")
+	song1 := filepath.Join(dir, "晴天.wav")
+	song2 := filepath.Join(dir, "稻香.wav")
+	writeTinyWAV(t, song1, 16000, 16000*2*60) // 60s
+	writeTinyWAV(t, song2, 16000, 16000*2*60)
+
+	dev := &fakeDevice{}
+	zero := 0
+	noWatch := 0.0
+	cfg := &MusicConfig{
+		Enabled: true,
+		Dirs:    []string{dir},
+		HTTP:    HTTPConfig{Port: 18992, BaseURL: "http://127.0.0.1:18992"},
+		Search:  SearchConfig{IndexFile: filepath.Join(dir, "idx.json"), DirWatchIntervalSec: &noWatch},
+		History: HistoryConfig{
+			File:          filepath.Join(dir, "story.json"),
+			MusicFile:     filepath.Join(dir, "music.json"),
+			FavoritesFile: filepath.Join(dir, "fav.json"),
+			StateDB:       dbPath,
+		},
+		Player: PlayerConfig{StatusPollSec: &zero},
+	}
+	cfg.ApplyDefaults()
+
+	qs, err := OpenSQLiteQueueStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLiteQueueStore: %v", err)
+	}
+	fs := NewFileServer(&cfg.HTTP)
+	fs.AllowFile(song1)
+	fs.AllowFile(song2)
+	p := NewPlayer(fs, nil, WithDevice(dev), WithQueueStore(qs), WithWatchdog(false))
+	var seekedMs int64
+	p.seek = func(posMs int64) error {
+		seekedMs = posMs
+		return nil
+	}
+
+	ok := p.SetQueue([]SongItem{
+		{Path: song1, URL: fs.CreateFileURL(song1), Title: "晴天", DurationMs: 60000},
+		{Path: song2, URL: fs.CreateFileURL(song2), Title: "稻香", DurationMs: 60000},
+	})
+	if !ok {
+		t.Fatal("SetQueue failed")
+	}
+	p.SetMode(PlaybackModeRepeatAll)
+	// Simulate 25s playback elapsed before restart.
+	p.mu.Lock()
+	p.lastPlayURLAt = time.Now().Add(-25 * time.Second)
+	p.mu.Unlock()
+	p.SaveState()
+	// Disconnect clear must NOT wipe persisted SQLite state.
+	p.ClearQueueInMemory()
+	if err := qs.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate restart: load from SQLite and resume.
+	qs2, err := OpenSQLiteQueueStore(dbPath)
+	if err != nil {
+		t.Fatalf("reopen state db: %v", err)
+	}
+	defer qs2.Close()
+
+	rec, found, err := qs2.LoadPlaybackState(context.Background())
+	if err != nil || !found || !rec.HasCurrent {
+		t.Fatalf("expected persisted state, found=%v rec=%+v err=%v", found, rec, err)
+	}
+	if rec.Current.Title != "晴天" || len(rec.Queue) != 1 || rec.Mode != PlaybackModeRepeatAll || rec.PositionMs < 20000 {
+		t.Fatalf("unexpected persisted record: %+v", rec)
+	}
+
+	m := New(cfg)
+	m.SetDevice(dev)
+	m.fileSrv = NewFileServer(&cfg.HTTP)
+	hydrated := m.hydratePlaybackState(rec)
+
+	p2 := NewPlayer(m.fileSrv, nil, WithDevice(dev), WithQueueStore(qs2), WithWatchdog(false))
+	p2.seek = func(posMs int64) error {
+		seekedMs = posMs
+		return nil
+	}
+	if !p2.RestoreState(hydrated) || !p2.IsRestoredPaused() {
+		t.Fatal("expected RestoreState to enter restored paused state")
+	}
+	if !p2.Resume() {
+		t.Fatal("expected Resume after restart to succeed")
+	}
+	if seekedMs < 15000 {
+		t.Fatalf("expected seek near saved position (~22s with 3s rewind), got %dms", seekedMs)
+	}
+
+	// Explicit ClearQueue clears SQLite state.
+	p2.ClearQueue()
+	_, foundAfterClear, err := qs2.LoadPlaybackState(context.Background())
+	if err != nil || foundAfterClear {
+		t.Fatalf("expected empty state after ClearQueue, found=%v err=%v", foundAfterClear, err)
+	}
+}
+
+type stubLX struct {
+	track *LXTrack
+	err   error
+}
+
+func (s *stubLX) Resolve(_ context.Context, _ string) (*LXTrack, error) {
+	return s.track, s.err
+}
+
+func (s *stubLX) Download(_ context.Context, _ *LXTrack, _ string) error {
+	return nil
+}
+
+func TestLXClientStructuredErrorsAndLocalSimilarFallback(t *testing.T) {
+	// 1. Auth 401 classification.
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer authSrv.Close()
+	client := NewLXClient(&LXConfig{BaseURL: authSrv.URL, Source: StringList{"kw"}, Quality: StringList{"128k"}, TimeoutSec: 3})
+	_, err := client.Resolve(context.Background(), "晴天")
+	var lxErr *LXError
+	if !errors.As(err, &lxErr) || lxErr.Kind != LXErrAuth {
+		t.Fatalf("expected LXErrAuth, got %v", err)
+	}
+	if hint := LXUserErrorHint("晴天", err); !strings.Contains(hint, "鉴权") {
+		t.Fatalf("unexpected auth hint: %q", hint)
+	}
+
+	// 2. Server 500 classification.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer errSrv.Close()
+	client5 := NewLXClient(&LXConfig{BaseURL: errSrv.URL, Source: StringList{"kw"}, Quality: StringList{"128k"}, TimeoutSec: 3})
+	_, err = client5.Resolve(context.Background(), "晴天")
+	if !errors.As(err, &lxErr) || lxErr.Kind != LXErrServer {
+		t.Fatalf("expected LXErrServer, got %v", err)
+	}
+
+	// 3. Empty URL classification.
+	emptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "search") {
+			_, _ = w.Write([]byte(`[{"name":"夜曲","singer":"周杰伦","source":"kw"}]`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"url":""}`))
+	}))
+	defer emptySrv.Close()
+	clientEmpty := NewLXClient(&LXConfig{BaseURL: emptySrv.URL, Source: StringList{"kw"}, Quality: StringList{"128k"}, TimeoutSec: 3})
+	_, err = clientEmpty.Resolve(context.Background(), "夜曲")
+	if !errors.As(err, &lxErr) || lxErr.Kind != LXErrEmptyURL {
+		t.Fatalf("expected LXErrEmptyURL, got %v", err)
+	}
+
+	// 4. Module fallback: online fails -> TTS explains failure + plays local similar song.
+	dir := t.TempDir()
+	similarPath := filepath.Join(dir, "晴天原声.wav")
+	writeTinyWAV(t, similarPath, 16000, 16000*2)
+	cfg := &MusicConfig{
+		Enabled: true,
+		Dirs:    []string{dir},
+		HTTP:    HTTPConfig{Port: 18993, BaseURL: "http://127.0.0.1:18993"},
+		Search:  SearchConfig{MaxResults: 10},
+	}
+	cfg.ApplyDefaults()
+	m := New(cfg)
+	m.lx = &stubLX{err: wrapLXError(LXErrTimeout, context.DeadlineExceeded)}
+	var spoken []string
+	var playedURL string
+	m.player = NewPlayer(m.fileSrv, m.indexer, WithWatchdog(false))
+	m.player.speak = func(text string) error {
+		spoken = append(spoken, text)
+		return nil
+	}
+	m.player.playURL = func(u string) error {
+		playedURL = u
+		return nil
+	}
+	if err := m.indexer.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if !m.handleLXPlay("晴天现场版") {
+		t.Fatal("expected handleLXPlay fallback to handle request")
+	}
+	if playedURL == "" || len(spoken) == 0 || !strings.Contains(spoken[0], "超时") || !strings.Contains(spoken[0], "晴天原声") {
+		t.Fatalf("expected timeout hint + local similar playback, spoken=%v url=%q", spoken, playedURL)
+	}
+}
+
+func TestVolumeAndFolderParsers(t *testing.T) {
+	upKws := DefaultCommands.VolumeUpKeywords
+	downKws := DefaultCommands.VolumeDownKeywords
+	cases := []struct {
+		text string
+		ok   bool
+		set  bool
+		val  int
+		del  int
+	}{
+		{"大声点", true, false, 0, 10},
+		{"音量调小", true, false, 0, -10},
+		{"音量调到50", true, true, 50, 0},
+		{"声音设为百分之八十", true, true, 80, 0},
+		{"静音", true, true, 0, 0},
+		{"最大音量", true, true, 100, 0},
+		{"播放晴天", false, false, 0, 0},
+	}
+	for _, tc := range cases {
+		cmd, ok := ParseVolumeCommand(tc.text, 10, upKws, downKws)
+		if ok != tc.ok || cmd.Set != tc.set || cmd.Value != tc.val || cmd.Delta != tc.del {
+			t.Fatalf("ParseVolumeCommand(%q) = (%+v,%v), want set=%v val=%d del=%d ok=%v",
+				tc.text, cmd, ok, tc.set, tc.val, tc.del, tc.ok)
+		}
+	}
+
+	folderCases := []struct {
+		text    string
+		matched bool
+		folder  string
+	}{
+		{"播放文件夹里的音乐", true, ""},
+		{"播放周杰伦文件夹里的音乐", true, "周杰伦"},
+		{"播放文件夹儿歌", true, "儿歌"},
+		{"播放晴天", false, ""},
+	}
+	for _, tc := range folderCases {
+		got := ParseFolderPlayCommand(tc.text, DefaultCommands.FolderPlayKeywords)
+		if got.Matched != tc.matched || got.Folder != tc.folder {
+			t.Fatalf("ParseFolderPlayCommand(%q) = %+v, want matched=%v folder=%q",
+				tc.text, got, tc.matched, tc.folder)
+		}
+	}
+}
+
+func TestDirWatchMtimeAndTenThousandSongSearch(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "jay")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f1 := filepath.Join(sub, "晴天.wav")
+	writeTinyWAV(t, f1, 16000, 16000)
+
+	cfg := &MusicConfig{Enabled: true, Dirs: []string{dir}, Search: SearchConfig{MaxResults: 10}}
+	cfg.ApplyDefaults()
+	idx := NewIndexer(cfg)
+	if err := idx.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	// Unchanged dir mtime -> no rescan.
+	changed, err := idx.RefreshIfChanged()
+	if err != nil || changed {
+		t.Fatalf("expected unchanged dirs, changed=%v err=%v", changed, err)
+	}
+	// Adding a new file updates dir mtime -> triggers incremental refresh.
+	time.Sleep(15 * time.Millisecond)
+	f2 := filepath.Join(sub, "稻香.wav")
+	writeTinyWAV(t, f2, 16000, 16000)
+	now := time.Now().Add(time.Second)
+	_ = os.Chtimes(sub, now, now)
+	changed, err = idx.RefreshIfChanged()
+	if err != nil || !changed || len(idx.Songs()) != 2 {
+		t.Fatalf("expected incremental refresh to pick up 2 songs, changed=%v count=%d err=%v", changed, len(idx.Songs()), err)
+	}
+
+	// 10,000-song pure in-memory search performance check (no disk scan).
+	large := make([]IndexedSong, 10000)
+	for i := 0; i < 10000; i++ {
+		artist := "歌手甲"
+		title := fmt.Sprintf("曲目%05d", i)
+		folder := "综合曲库"
+		if i == 7777 {
+			artist = "周杰伦"
+			title = "晴天"
+			folder = "jay精选"
+		}
+		s := IndexedSong{
+			Path:        fmt.Sprintf("/nonexistent/%s/%s-%s.mp3", folder, artist, title),
+			TitleLower:  strings.ToLower(title),
+			ArtistLower: strings.ToLower(artist),
+		}
+		populateSongSearchFields(&s)
+		large[i] = s
+	}
+	idx.mu.Lock()
+	idx.songs = large
+	idx.mu.Unlock()
+
+	start := time.Now()
+	for _, q := range []string{"晴天", "qingtian", "qt", "jay"} {
+		hits := idx.Search(q, 5)
+		if len(hits) == 0 || !strings.Contains(hits[0].TitleLower, "晴天") {
+			t.Fatalf("10k search %q failed: %+v", q, hits)
+		}
+	}
+	folderHits := idx.SearchByFolder("jay精选", 0)
+	if len(folderHits) != 1 || folderHits[0].TitleLower != "晴天" {
+		t.Fatalf("10k folder search failed: %+v", folderHits)
+	}
+	elapsed := time.Since(start)
+	t.Logf("10,000-song 4x Search + 1x FolderSearch completed in %v", elapsed)
+	if elapsed > 2*time.Second {
+		t.Fatalf("10k search too slow: %v", elapsed)
+	}
+}

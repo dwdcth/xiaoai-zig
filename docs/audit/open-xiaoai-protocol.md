@@ -87,6 +87,8 @@
 {"Stream":   {"id": "...", "tag": "...", "bytes": "<base64>", "data": ...}}
 ```
 
+> 勘误注记（2026-12-26 联调实测）：WebSocket Binary `Stream` 帧在线上实测为**裸本体 JSON**（`{"id":"...","tag":"...","bytes":"<base64>","data":...}`），**不包顶层 `{"Stream":...}` 信封**（与 §2.4 `apps/client/services/connect/handler.go` 一致；`server-go` 解码器为兼容旧端同时接受裸本体与信封两种形式，编码侧按裸本体发送）。
+
 - 四个键互斥，每条消息只有一个非空（`data.go:18-31`）。
 - 所有 `id` 都是 **UUID v4 字符串**（`uuid.New().String()`，`data.go:73,88`）。请求 id 用于响应配对；Event/Stream 的 id 只是唯一标识，无需回复。
 

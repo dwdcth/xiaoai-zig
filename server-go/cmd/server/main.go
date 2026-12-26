@@ -1,0 +1,285 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"yinxiang/server-go/internal/admin"
+	"yinxiang/server-go/internal/device"
+	"yinxiang/server-go/internal/gateway"
+	"yinxiang/server-go/internal/memory"
+	"yinxiang/server-go/internal/provider"
+	"yinxiang/server-go/internal/skill"
+)
+
+func main() {
+	configPath := flag.String("config", "config.yaml", "path to YAML config file")
+	watchInterval := flag.Duration("watch-interval", time.Second, "config hot-reload poll interval (0 disables polling)")
+	flag.Parse()
+
+	resolvedPath, err := filepath.Abs(*configPath)
+	if err != nil {
+		log.Fatalf("❌ resolve config path: %v", err)
+	}
+
+	cfg, err := gateway.LoadConfig(resolvedPath)
+	if err != nil {
+		log.Fatalf("❌ load config: %v", err)
+	}
+
+	var memStore *memory.Store
+	if cfg.Memory.Enabled {
+		dbPath := cfg.Memory.DBPath
+		if dbPath != ":memory:" && !filepath.IsAbs(dbPath) {
+			dbPath = filepath.Join(filepath.Dir(resolvedPath), dbPath)
+		}
+		memStore, err = memory.Open(dbPath)
+		if err != nil {
+			log.Fatalf("❌ init memory store: %v", err)
+		}
+		defer func() { _ = memStore.Close() }()
+		log.Printf("🧠 memory store opened: %s", memStore.Path())
+	}
+
+	llmProvider, llmInfo, err := buildLLMProvider(cfg, memStore)
+	if err != nil {
+		log.Fatalf("❌ init llm provider: %v", err)
+	}
+
+	var providerMu sync.RWMutex
+	activeLLM := llmProvider
+	activeProvider := llmInfo
+	defer func() {
+		providerMu.RLock()
+		cur := activeLLM
+		providerMu.RUnlock()
+		if closer, ok := cur.(provider.LLMCloser); ok {
+			_ = closer.Close()
+		}
+	}()
+
+	cfgMgr := gateway.NewConfigManager(resolvedPath, cfg)
+	chatSkill := skill.NewChatSkill(cfg, llmProvider, llmInfo.Model)
+	chatSkill.SetMemory(memStore)
+
+	weatherSkill := skill.NewWeatherSkill(cfg.Weather, cfg.Proxy, nil)
+
+	var sess *device.Session
+	musicSkill := skill.NewMusicSkill(cfg.Music, nil)
+	musicSkill.SetConfigBaseDir(filepath.Dir(resolvedPath))
+	if err := musicSkill.ReloadConfig(cfg); err != nil {
+		log.Fatalf("❌ resolve music config: %v", err)
+	}
+
+	router := skill.NewRouter(musicSkill, weatherSkill, chatSkill)
+
+	var greetingMu sync.Mutex
+	var greetingCancel context.CancelFunc
+
+	srv := gateway.NewServer(cfgMgr, gateway.ServerCallbacks{
+		OnConnect: func(connCtx context.Context, _ *http.Request, host string, _ bool) {
+			if host != "" {
+				musicSkill.SetBaseURLForConnection(host)
+			}
+
+			greetingMu.Lock()
+			if greetingCancel != nil {
+				greetingCancel()
+			}
+			greetCtx, cancel := context.WithCancel(connCtx)
+			greetingCancel = cancel
+			greetingMu.Unlock()
+
+			go func() {
+				timer := time.NewTimer(2 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-greetCtx.Done():
+					return
+				case <-timer.C:
+				}
+				greeting := cfgMgr.Config().Greeting
+				if greeting == "" {
+					log.Printf("🔕 skipping greeting (empty)")
+					return
+				}
+				log.Printf("👋 playing greeting: %q", greeting)
+				if err := sess.PlayTTSContext(greetCtx, greeting, 15000); err != nil && greetCtx.Err() == nil {
+					log.Printf("⚠️ greeting failed: %v", err)
+				}
+			}()
+		},
+		OnDisconnect: func(active bool) {
+			if active {
+				greetingMu.Lock()
+				if greetingCancel != nil {
+					greetingCancel()
+					greetingCancel = nil
+				}
+				greetingMu.Unlock()
+				router.StopAll()
+			}
+		},
+	})
+
+	sess = device.NewSession(srv.Manager())
+	sess.Attach()
+	router.Attach(sess)
+
+	if cfg.Admin.Enabled {
+		adm := admin.NewServer(admin.Dependencies{
+			ConfigManager: cfgMgr,
+			Memory:        memStore,
+			Session:       sess,
+			ConnectedFunc: srv.Manager().HasConnection,
+			ProviderFunc: func() admin.ProviderInfo {
+				providerMu.RLock()
+				defer providerMu.RUnlock()
+				return activeProvider
+			},
+			SkillsFunc: router.Names,
+			MusicFunc:  musicSkill.Status,
+		})
+		srv.Mount("/admin", adm, true)
+		srv.Mount("/admin/", adm, true)
+	}
+
+	cfgMgr.OnReload(func(oldCfg, newCfg *gateway.Config) error {
+		var nextLLM provider.LLMProvider
+		var nextInfo admin.ProviderInfo
+		llmChanged := oldCfg.LLM != newCfg.LLM || oldCfg.ZeroClaw != newCfg.ZeroClaw || oldCfg.Proxy != newCfg.Proxy
+		if llmChanged {
+			var err error
+			nextLLM, nextInfo, err = buildLLMProvider(newCfg, memStore)
+			if err != nil {
+				return err
+			}
+		}
+		if err := router.ReloadConfig(newCfg); err != nil {
+			if closer, ok := nextLLM.(provider.LLMCloser); ok {
+				_ = closer.Close()
+			}
+			return err
+		}
+		if llmChanged {
+			chatSkill.UpdateLLM(nextLLM, nextInfo.Model)
+			providerMu.Lock()
+			prevLLM := activeLLM
+			activeLLM = nextLLM
+			activeProvider = nextInfo
+			providerMu.Unlock()
+			if closer, ok := prevLLM.(provider.LLMCloser); ok {
+				_ = closer.Close()
+			}
+		}
+		return nil
+	})
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := router.StartAll(ctx); err != nil {
+		log.Printf("⚠️ skill start failed: %v", err)
+	}
+	defer func() {
+		if err := router.ShutdownAll(); err != nil {
+			log.Printf("⚠️ skill shutdown failed: %v", err)
+		}
+	}()
+
+	if *watchInterval > 0 {
+		go cfgMgr.WatchFile(ctx, *watchInterval)
+	}
+
+	sighup := make(chan os.Signal, 1)
+	signal.Notify(sighup, syscall.SIGHUP)
+	go func() {
+		defer signal.Stop(sighup)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sighup:
+				res, err := cfgMgr.ReloadFromFile()
+				if err != nil {
+					log.Printf("⚠️ SIGHUP config reload failed: %v", err)
+					continue
+				}
+				log.Printf("♻️ config reloaded via SIGHUP (hooks=%d, restart_required=%v)", res.HooksApplied, res.RestartRequired)
+			}
+		}
+	}()
+
+	log.Printf("🚀 yinxiang server-go starting")
+	log.Printf("   listen: %s", cfg.Server.Addr())
+	log.Printf("   llm: provider=%s model=%s endpoint=%s", llmInfo.Name, llmInfo.Model, llmInfo.Endpoint)
+	log.Printf("   skills: %v (admin=%v music=%v weather=%v memory=%v)",
+		router.Names(), cfg.Admin.Enabled, cfg.Music.Enabled, cfg.Weather.Enabled, cfg.Memory.Enabled)
+	log.Printf("   keywords: call_ai=%v interrupt=%v match=%s kws=%v",
+		cfg.CallAIKeywords, cfg.Interrupt.Keywords, cfg.Interrupt.MatchMode, cfg.Interrupt.KwsInterrupt)
+
+	if err := srv.ListenAndServe(ctx); err != nil {
+		log.Fatalf("❌ server error: %v", err)
+	}
+	log.Printf("👋 server stopped")
+}
+
+func providerInfoFrom(name string, p provider.LLMProvider) admin.ProviderInfo {
+	info := admin.ProviderInfo{Name: name}
+	if meta, ok := p.(provider.LLMProviderMetadata); ok {
+		info.Model = meta.Model()
+		info.Endpoint = meta.Endpoint()
+	}
+	return info
+}
+
+func buildLLMProvider(cfg *gateway.Config, memStore *memory.Store) (provider.LLMProvider, admin.ProviderInfo, error) {
+	if strings.EqualFold(strings.TrimSpace(cfg.LLM.Provider), "echo") {
+		echo := provider.NewEchoProvider(provider.EchoConfig{
+			Model: cfg.LLM.Model,
+		})
+		return echo, providerInfoFrom(echo.Name(), echo), nil
+	}
+
+	if cfg.ZeroClaw.Enabled || strings.EqualFold(strings.TrimSpace(cfg.LLM.Provider), "zeroclaw") {
+		var convStore provider.ConversationStore
+		if memStore != nil {
+			convStore = memStore
+		}
+		zc, err := provider.NewZeroClawProvider(provider.ZeroClawConfig{
+			BaseURL:     cfg.ZeroClaw.BaseURL,
+			APIKey:      cfg.ZeroClaw.APIKey,
+			Mode:        cfg.ZeroClaw.Mode,
+			WebhookPath: cfg.ZeroClaw.WebhookPath,
+			Model:       cfg.ZeroClaw.Model,
+			TimeoutSec:  cfg.ZeroClaw.TimeoutSec,
+			Proxy:       cfg.Proxy,
+			Store:       convStore,
+		})
+		if err != nil {
+			return nil, admin.ProviderInfo{}, err
+		}
+		return zc, providerInfoFrom(zc.Name()+"("+zc.Mode()+")", zc), nil
+	}
+
+	oa, err := provider.NewOpenAIProvider(provider.OpenAIConfig{
+		Provider: cfg.LLM.Provider,
+		BaseURL:  cfg.LLM.BaseURL,
+		APIKey:   cfg.LLM.APIKey,
+		Model:    cfg.LLM.Model,
+		Proxy:    cfg.Proxy,
+	})
+	if err != nil {
+		return nil, admin.ProviderInfo{}, err
+	}
+	return oa, providerInfoFrom(oa.Name(), oa), nil
+}

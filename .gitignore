@@ -29,3 +29,6 @@ venv/
 .idea/
 .vscode/
 .DS_Store
+
+# Runtime server-go data (SQLite DB, WAL/SHM)
+server-go/data/

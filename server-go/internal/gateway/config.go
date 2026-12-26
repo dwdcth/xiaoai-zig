@@ -1,0 +1,555 @@
+package gateway
+
+import (
+	"context"
+	"crypto/subtle"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"yinxiang/server-go/internal/music"
+)
+
+// ServerConfig configures the HTTP/WebSocket listen address.
+type ServerConfig struct {
+	Host string `yaml:"host"`
+	Port int    `yaml:"port"`
+}
+
+// Addr returns host:port.
+func (s ServerConfig) Addr() string {
+	host := s.Host
+	if host == "" {
+		host = "0.0.0.0"
+	}
+	port := s.Port
+	if port == 0 {
+		port = 4399
+	}
+	return fmt.Sprintf("%s:%d", host, port)
+}
+
+// AuthUser stores one HTTP Basic Auth credential pair.
+type AuthUser struct {
+	Username string `yaml:"username"`
+	Password string `yaml:"password"`
+}
+
+// AuthConfig configures optional HTTP Basic Auth. An empty Users slice disables authentication.
+type AuthConfig struct {
+	Users []AuthUser `yaml:"users"`
+}
+
+// RequiresAuth reports whether Basic Auth is enabled.
+func (c *AuthConfig) RequiresAuth() bool {
+	return len(c.Users) > 0
+}
+
+// ValidateAuth reports whether username/password matches any configured user using constant-time comparisons.
+func (c *AuthConfig) ValidateAuth(username, password string) bool {
+	matched := 0
+	for _, u := range c.Users {
+		userOK := subtle.ConstantTimeCompare([]byte(u.Username), []byte(username))
+		passOK := subtle.ConstantTimeCompare([]byte(u.Password), []byte(password))
+		matched |= userOK & passOK
+	}
+	return matched == 1
+}
+
+// InterruptConfig controls barge-in keyword and KWS interruption rules.
+type InterruptConfig struct {
+	Keywords     []string `yaml:"keywords"`
+	MatchMode    string   `yaml:"match_mode"` // exact, prefix, contains
+	KwsInterrupt bool     `yaml:"kws_interrupt"`
+}
+
+// LLMConfig configures the OpenAI-compatible chat completions provider (or "echo" / "zeroclaw").
+type LLMConfig struct {
+	Provider string `yaml:"provider,omitempty"` // echo, zeroclaw, deepseek, dashscope, moonshot, ark, zhipu, qianfan, minimax
+	BaseURL  string `yaml:"base_url,omitempty"`
+	APIKey   string `yaml:"api_key,omitempty"`
+	Model    string `yaml:"model,omitempty"`
+}
+
+// PromptConfig configures system prompt injection.
+type PromptConfig struct {
+	System     string `yaml:"system"`
+	InjectTime bool   `yaml:"inject_time"`
+	Timezone   string `yaml:"timezone"`
+}
+
+// ContextConfig configures conversation history length.
+type ContextConfig struct {
+	HistoryMaxLength int `yaml:"history_max_length"`
+}
+
+// CustomReply defines an exact-match shortcut reply bypassing the LLM.
+type CustomReply struct {
+	Match string `yaml:"match"`
+	Text  string `yaml:"text,omitempty"`
+	URL   string `yaml:"url,omitempty"`
+}
+
+// MemoryConfig configures pure-Go SQLite speaker memory storage.
+type MemoryConfig struct {
+	Enabled          bool   `yaml:"enabled"`
+	DBPath           string `yaml:"db_path"`
+	FactsMaxInPrompt int    `yaml:"facts_max_in_prompt"`
+}
+
+// ZeroClawConfig configures an LLMProvider backed by a ZeroClaw Gateway instance.
+type ZeroClawConfig struct {
+	Enabled     bool   `yaml:"enabled"`
+	BaseURL     string `yaml:"base_url"`
+	APIKey      string `yaml:"api_key,omitempty"`
+	Mode        string `yaml:"mode,omitempty"`         // webhook | openai
+	WebhookPath string `yaml:"webhook_path,omitempty"` // defaults to /webhook
+	Model       string `yaml:"model,omitempty"`
+	TimeoutSec  int    `yaml:"timeout_sec,omitempty"`
+}
+
+// AdminConfig configures the embedded Admin Web UI and REST API.
+type AdminConfig struct {
+	Enabled bool `yaml:"enabled"`
+}
+
+// WeatherConfig configures the demo Weather plugin skill.
+type WeatherConfig struct {
+	Enabled     bool   `yaml:"enabled" json:"enabled"`
+	DefaultCity string `yaml:"default_city" json:"default_city"`
+	TimeoutSec  int    `yaml:"timeout_sec" json:"timeout_sec"`
+}
+
+// InstructionDecision classifies how a recognized user utterance should be handled.
+type InstructionDecision int
+
+const (
+	InstructionDecisionIgnore InstructionDecision = iota
+	InstructionDecisionInterruptOnly
+	InstructionDecisionCallAI
+)
+
+// Config is the root server YAML configuration, adapted from .refs/open-xiaoai/apps/chat/config.go.
+type Config struct {
+	Server         ServerConfig      `yaml:"server"`
+	Auth           AuthConfig        `yaml:"auth"`
+	Proxy          string            `yaml:"proxy,omitempty"`
+	LLM            LLMConfig         `yaml:"llm"`
+	ZeroClaw       ZeroClawConfig    `yaml:"zeroclaw"`
+	Memory         MemoryConfig      `yaml:"memory"`
+	Admin          AdminConfig       `yaml:"admin"`
+	Weather        WeatherConfig     `yaml:"weather"`
+	Music          music.MusicConfig `yaml:"music"`
+	Prompt         PromptConfig      `yaml:"prompt"`
+	Context        ContextConfig     `yaml:"context"`
+	Interrupt      InterruptConfig   `yaml:"interrupt"`
+	CallAIKeywords []string          `yaml:"call_ai_keywords"`
+	CustomReplies  []CustomReply     `yaml:"custom_replies"`
+	Greeting       string            `yaml:"greeting"`
+	ErrorMessage   string            `yaml:"error_message"`
+	ReplyPrefix    string            `yaml:"reply_prefix"`
+}
+
+var defaultInterruptKeywords = []string{"闭嘴", "停止", "暂停", "停一下", "不要说了", "别说了"}
+
+// DefaultConfig returns a Config populated with sensible defaults.
+func DefaultConfig() *Config {
+	cfg := &Config{
+		Server: ServerConfig{
+			Host: "0.0.0.0",
+			Port: 4399,
+		},
+		LLM: LLMConfig{
+			Provider: "deepseek",
+		},
+		ZeroClaw: ZeroClawConfig{
+			Enabled:     false,
+			BaseURL:     "http://127.0.0.1:42617",
+			Mode:        "webhook",
+			WebhookPath: "/webhook",
+			TimeoutSec:  60,
+		},
+		Memory: MemoryConfig{
+			Enabled:          true,
+			DBPath:           "data/yinxiang.db",
+			FactsMaxInPrompt: 20,
+		},
+		Admin: AdminConfig{
+			Enabled: true,
+		},
+		Weather: WeatherConfig{
+			Enabled:     true,
+			DefaultCity: "北京",
+			TimeoutSec:  8,
+		},
+		Prompt: PromptConfig{
+			System:     "你是一个智能助手，请用简洁口语化的中文回答用户的问题。",
+			InjectTime: true,
+			Timezone:   "Asia/Shanghai",
+		},
+		Context: ContextConfig{
+			HistoryMaxLength: 10,
+		},
+		Interrupt: InterruptConfig{
+			Keywords:     append([]string(nil), defaultInterruptKeywords...),
+			MatchMode:    "prefix",
+			KwsInterrupt: true,
+		},
+		CallAIKeywords: []string{"请", "你"},
+		Greeting:       "已连接",
+		ErrorMessage:   "出错了，请稍后再试吧！",
+		ReplyPrefix:    "AI回复",
+	}
+	cfg.Music.ApplyDefaults()
+	return cfg
+}
+
+// LoadConfig reads and parses a YAML configuration file on top of DefaultConfig.
+func LoadConfig(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+	return LoadConfigFromBytes(data)
+}
+
+// LoadConfigFromBytes parses YAML bytes on top of DefaultConfig.
+func LoadConfigFromBytes(data []byte) (*Config, error) {
+	cfg := DefaultConfig()
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	if cfg.Server.Host == "" {
+		cfg.Server.Host = "0.0.0.0"
+	}
+	if cfg.Server.Port == 0 {
+		cfg.Server.Port = 4399
+	}
+	if cfg.ZeroClaw.BaseURL == "" {
+		cfg.ZeroClaw.BaseURL = "http://127.0.0.1:42617"
+	}
+	if cfg.ZeroClaw.Mode == "" {
+		cfg.ZeroClaw.Mode = "webhook"
+	}
+	if cfg.ZeroClaw.WebhookPath == "" {
+		cfg.ZeroClaw.WebhookPath = "/webhook"
+	}
+	if cfg.ZeroClaw.TimeoutSec <= 0 {
+		cfg.ZeroClaw.TimeoutSec = 60
+	}
+	if cfg.Memory.DBPath == "" {
+		cfg.Memory.DBPath = "data/yinxiang.db"
+	}
+	if cfg.Memory.FactsMaxInPrompt <= 0 {
+		cfg.Memory.FactsMaxInPrompt = 20
+	}
+	if cfg.Weather.DefaultCity == "" {
+		cfg.Weather.DefaultCity = "北京"
+	}
+	if cfg.Weather.TimeoutSec <= 0 {
+		cfg.Weather.TimeoutSec = 8
+	}
+	cfg.Music.ApplyDefaults()
+	return cfg, nil
+}
+
+// ShouldCallAI reports whether text matches call_ai_keywords.
+func (c *Config) ShouldCallAI(text string) bool {
+	return c.CallAIKeyword(text) != ""
+}
+
+// CallAIKeyword returns the matched call-AI prefix, "*" if CallAIKeywords is empty, or "".
+func (c *Config) CallAIKeyword(text string) string {
+	if len(c.CallAIKeywords) == 0 {
+		return "*"
+	}
+	for _, kw := range c.CallAIKeywords {
+		if kw != "" && strings.HasPrefix(text, kw) {
+			return kw
+		}
+	}
+	return ""
+}
+
+// DecideInstruction evaluates custom replies, call_ai_keywords, and interrupt keywords in order.
+func (c *Config) DecideInstruction(text string) (InstructionDecision, string) {
+	if c.HasCustomReply(text) {
+		return InstructionDecisionCallAI, "custom_reply"
+	}
+	if kw := c.CallAIKeyword(text); kw != "" {
+		return InstructionDecisionCallAI, kw
+	}
+	if kw := c.InterruptKeyword(text); kw != "" {
+		return InstructionDecisionInterruptOnly, kw
+	}
+	return InstructionDecisionIgnore, ""
+}
+
+// HasCustomReply reports whether text exactly matches a configured CustomReply.
+func (c *Config) HasCustomReply(text string) bool {
+	for _, r := range c.CustomReplies {
+		if r.Match == text {
+			return true
+		}
+	}
+	return false
+}
+
+// ShouldStopTTSBeforeHandling reports whether handling should wait synchronously for stop_tts.
+func (c *Config) ShouldStopTTSBeforeHandling(text string) bool {
+	return c.HasCustomReply(text)
+}
+
+// ShouldInterrupt reports whether text matches any interrupt or call-AI keyword.
+func (c *Config) ShouldInterrupt(userText string) bool {
+	return c.InterruptKeyword(userText) != ""
+}
+
+// InterruptKeyword returns the matched keyword from interrupt.keywords or call_ai_keywords.
+func (c *Config) InterruptKeyword(userText string) string {
+	keywords := make([]string, 0, len(c.Interrupt.Keywords)+len(c.CallAIKeywords))
+	keywords = append(keywords, c.Interrupt.Keywords...)
+	keywords = append(keywords, c.CallAIKeywords...)
+	if len(keywords) == 0 {
+		return ""
+	}
+	text := strings.TrimSpace(userText)
+	if text == "" {
+		return ""
+	}
+	mode := strings.ToLower(c.Interrupt.MatchMode)
+	if mode == "" {
+		mode = "prefix"
+	}
+	for _, kw := range keywords {
+		kw = strings.TrimSpace(kw)
+		if kw == "" {
+			continue
+		}
+		switch mode {
+		case "exact":
+			if text == kw {
+				return kw
+			}
+		case "contains":
+			if strings.Contains(text, kw) {
+				return kw
+			}
+		default:
+			if strings.HasPrefix(text, kw) {
+				return kw
+			}
+		}
+	}
+	return ""
+}
+
+// ReloadResult describes the outcome of applying a new Config.
+type ReloadResult struct {
+	RestartRequired bool
+	HooksApplied    int
+}
+
+// ReloadHook is called during Apply with old and new configs.
+// Returning an error aborts the reload and triggers rollback of previously applied hooks.
+type ReloadHook func(oldCfg, newCfg *Config) error
+
+// ConfigRequiresRestart reports whether changing from oldCfg to newCfg requires restarting the listener.
+func ConfigRequiresRestart(oldCfg, newCfg *Config) bool {
+	if oldCfg == nil || newCfg == nil {
+		return false
+	}
+	return oldCfg.Server != newCfg.Server ||
+		oldCfg.Proxy != newCfg.Proxy ||
+		oldCfg.LLM != newCfg.LLM ||
+		oldCfg.ZeroClaw != newCfg.ZeroClaw ||
+		oldCfg.Memory != newCfg.Memory ||
+		oldCfg.Admin != newCfg.Admin
+}
+
+// ConfigManager owns the live Config with atomic hot-reload, hook rollback, and file polling.
+// Adapted from .refs/open-xiaoai/apps/chat/runtime.go.
+type ConfigManager struct {
+	mu       sync.RWMutex
+	reloadMu sync.Mutex
+
+	path   string
+	config *Config
+	hooks  []ReloadHook
+
+	lastModTime time.Time
+	lastSize    int64
+}
+
+// NewConfigManager initializes a ConfigManager with path and initial config.
+func NewConfigManager(path string, cfg *Config) *ConfigManager {
+	if cfg == nil {
+		cfg = DefaultConfig()
+	}
+	m := &ConfigManager{
+		path:   path,
+		config: cfg,
+	}
+	if path != "" {
+		if info, err := os.Stat(path); err == nil {
+			m.lastModTime = info.ModTime()
+			m.lastSize = info.Size()
+		}
+	}
+	return m
+}
+
+// Path returns the backing config file path (may be empty for in-memory configs).
+func (m *ConfigManager) Path() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.path
+}
+
+// Config returns the currently active Config snapshot.
+func (m *ConfigManager) Config() *Config {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.config
+}
+
+// OnReload registers a hook invoked whenever Apply runs.
+func (m *ConfigManager) OnReload(hook ReloadHook) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.hooks = append(m.hooks, hook)
+}
+
+// Apply atomically replaces the active config and runs all registered reload hooks.
+// If any hook returns an error, previously applied hooks are rolled back best-effort
+// and the old config remains active.
+func (m *ConfigManager) Apply(newCfg *Config) (ReloadResult, error) {
+	if newCfg == nil {
+		return ReloadResult{}, fmt.Errorf("config cannot be nil")
+	}
+
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
+
+	m.mu.RLock()
+	oldCfg := m.config
+	hooks := append([]ReloadHook(nil), m.hooks...)
+	m.mu.RUnlock()
+
+	applied := 0
+	for _, hook := range hooks {
+		if err := hook(oldCfg, newCfg); err != nil {
+			for i := applied - 1; i >= 0; i-- {
+				_ = hooks[i](newCfg, oldCfg)
+			}
+			return ReloadResult{
+				RestartRequired: ConfigRequiresRestart(oldCfg, newCfg),
+				HooksApplied:    0,
+			}, err
+		}
+		applied++
+	}
+
+	m.mu.Lock()
+	m.config = newCfg
+	m.mu.Unlock()
+
+	return ReloadResult{
+		RestartRequired: ConfigRequiresRestart(oldCfg, newCfg),
+		HooksApplied:    applied,
+	}, nil
+}
+
+// ReloadFromFile re-reads the configured file and applies it via Apply.
+func (m *ConfigManager) ReloadFromFile() (ReloadResult, error) {
+	path := m.Path()
+	if path == "" {
+		return ReloadResult{}, fmt.Errorf("config path is empty")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return ReloadResult{}, fmt.Errorf("stat config: %w", err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		return ReloadResult{}, err
+	}
+	res, err := m.Apply(cfg)
+	if err != nil {
+		return res, err
+	}
+	m.mu.Lock()
+	m.lastModTime = info.ModTime()
+	m.lastSize = info.Size()
+	m.mu.Unlock()
+	return res, nil
+}
+
+// SyncFileStat records the backing config file's current mtime and size so WatchFile does not
+// trigger a redundant reload immediately after an in-process write (e.g. from /admin/api/config).
+func (m *ConfigManager) SyncFileStat() error {
+	path := m.Path()
+	if path == "" {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.lastModTime = info.ModTime()
+	m.lastSize = info.Size()
+	m.mu.Unlock()
+	return nil
+}
+
+// WatchFile polls the backing config file at interval and hot-reloads on mtime/size changes.
+// Returns when ctx is cancelled.
+func (m *ConfigManager) WatchFile(ctx context.Context, interval time.Duration) {
+	if m.Path() == "" {
+		return
+	}
+	if interval <= 0 {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			info, err := os.Stat(m.Path())
+			if err != nil {
+				continue
+			}
+			m.mu.RLock()
+			unchanged := info.ModTime().Equal(m.lastModTime) && info.Size() == m.lastSize
+			m.mu.RUnlock()
+			if unchanged {
+				continue
+			}
+			res, err := m.ReloadFromFile()
+			if err != nil {
+				// Record the failed stat so a broken file isn't spammed every tick; retry on next edit.
+				m.mu.Lock()
+				m.lastModTime = info.ModTime()
+				m.lastSize = info.Size()
+				m.mu.Unlock()
+				log.Printf("⚠️ config hot-reload failed (kept previous config): %v", err)
+				continue
+			}
+			if res.RestartRequired {
+				log.Printf("♻️ config hot-reloaded (hooks=%d); server/proxy/llm changes may require restart", res.HooksApplied)
+			} else {
+				log.Printf("♻️ config hot-reloaded (hooks=%d)", res.HooksApplied)
+			}
+		}
+	}
+}

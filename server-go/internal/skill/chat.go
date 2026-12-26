@@ -1,0 +1,537 @@
+package skill
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"yinxiang/server-go/internal/device"
+	"yinxiang/server-go/internal/gateway"
+	"yinxiang/server-go/internal/memory"
+	"yinxiang/server-go/internal/provider"
+)
+
+// ChatSkill is the default conversational skill:
+// instruction/kws event routing -> speaker-scoped memory -> streaming LLM -> sentence-by-sentence device TTS.
+type ChatSkill struct {
+	mu      sync.RWMutex
+	cfg     *gateway.Config
+	llm     provider.LLMProvider
+	model   string
+	memory  *memory.Store
+	nowFunc func() time.Time
+
+	turnMu     sync.Mutex
+	cancelFunc context.CancelFunc
+	lastSess   *device.Session
+
+	historyMu sync.Mutex
+	histories map[string][]provider.ChatMessage
+}
+
+// NewChatSkill constructs a ChatSkill using cfg and llm.
+func NewChatSkill(cfg *gateway.Config, llm provider.LLMProvider, model string) *ChatSkill {
+	if cfg == nil {
+		cfg = gateway.DefaultConfig()
+	}
+	return &ChatSkill{
+		cfg:       cfg,
+		llm:       llm,
+		model:     model,
+		nowFunc:   time.Now,
+		histories: make(map[string][]provider.ChatMessage),
+	}
+}
+
+// SetMemory attaches (or clears) the SQLite speaker memory store.
+func (c *ChatSkill) SetMemory(store *memory.Store) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.memory = store
+}
+
+// Name returns "chat".
+func (c *ChatSkill) Name() string { return "chat" }
+
+// Priority returns 100 so domain skills (music, weather) handle matching utterances first.
+func (c *ChatSkill) Priority() int { return 100 }
+
+// Start implements LifecycleSkill.
+func (c *ChatSkill) Start(context.Context) error { return nil }
+
+// Shutdown cancels any active chat turn without issuing stop_tts on a shutting-down server.
+func (c *ChatSkill) Shutdown() error {
+	c.turnMu.Lock()
+	cancel := c.cancelFunc
+	c.cancelFunc = nil
+	c.turnMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return nil
+}
+
+// ReloadConfig implements ConfigReloadSkill.
+func (c *ChatSkill) ReloadConfig(cfg *gateway.Config) error {
+	c.UpdateConfig(cfg)
+	return nil
+}
+
+// Config returns the active config snapshot.
+func (c *ChatSkill) Config() *gateway.Config {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.cfg
+}
+
+// UpdateConfig hot-swaps the skill's Config snapshot.
+func (c *ChatSkill) UpdateConfig(cfg *gateway.Config) {
+	if cfg == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cfg = cfg
+}
+
+// UpdateLLM hot-swaps the LLM provider and default model.
+func (c *ChatSkill) UpdateLLM(llm provider.LLMProvider, model string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.llm = llm
+	c.model = model
+}
+
+func (c *ChatSkill) snapshot() (*gateway.Config, provider.LLMProvider, string, *memory.Store) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.cfg, c.llm, c.model, c.memory
+}
+
+// OnEvent routes device events (instruction, kws, playing) into chat actions.
+func (c *ChatSkill) OnEvent(_ context.Context, sess *device.Session, event gateway.Event) (bool, error) {
+	var data []byte
+	if event.Data != nil {
+		data = *event.Data
+	}
+
+	switch event.Event {
+	case "playing":
+		// device.Session already updates playback status before fan-out.
+		return false, nil
+	case "kws":
+		log.Printf("🔥 [chat] kws event: %s", string(data))
+		if c.Config().Interrupt.KwsInterrupt {
+			c.Interrupt(sess)
+			return true, nil
+		}
+		return false, nil
+	case "instruction":
+		ev := device.ParseInstructionEvent(data)
+		if ev.Text == "" {
+			return false, nil
+		}
+		log.Printf("🗣️ [chat] user (speaker=%s): %s", ev.SpeakerID, ev.Text)
+		cfg := c.Config()
+		decision, kw := cfg.DecideInstruction(ev.Text)
+		switch decision {
+		case gateway.InstructionDecisionCallAI:
+			log.Printf("✅ [chat] call_ai speaker=%s keyword=%q", ev.SpeakerID, kw)
+			c.OnMessageForSpeaker(sess, ev.SpeakerID, ev.Text)
+			return true, nil
+		case gateway.InstructionDecisionInterruptOnly:
+			log.Printf("⏹️ [chat] interrupt keyword=%q", kw)
+			c.Interrupt(sess)
+			return true, nil
+		default:
+			log.Printf("⏭️ [chat] ignored instruction: speaker=%s text=%q", ev.SpeakerID, ev.Text)
+			return false, nil
+		}
+	default:
+		return false, nil
+	}
+}
+
+// Stop cancels any active LLM stream and requests stop_tts on the last seen session.
+func (c *ChatSkill) Stop() {
+	c.turnMu.Lock()
+	cancel := c.cancelFunc
+	c.cancelFunc = nil
+	sess := c.lastSess
+	c.turnMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if sess != nil {
+		if err := sess.StopTTS(); err != nil {
+			log.Printf("⚠️ [chat] stop_tts failed on stop: %v", err)
+		}
+	}
+}
+
+// Interrupt cancels the active AI reply and issues a soft stop_tts on sess.
+func (c *ChatSkill) Interrupt(sess *device.Session) {
+	c.turnMu.Lock()
+	if c.cancelFunc != nil {
+		c.cancelFunc()
+		c.cancelFunc = nil
+	}
+	c.turnMu.Unlock()
+
+	if sess != nil {
+		if err := sess.StopTTS(); err != nil {
+			log.Printf("⚠️ [chat] stop_tts failed: %v", err)
+		}
+	}
+}
+
+// OnMessage cancels any previous turn, sends stop_tts, and starts HandleText asynchronously for the default speaker.
+func (c *ChatSkill) OnMessage(sess *device.Session, text string) {
+	c.OnMessageForSpeaker(sess, memory.DefaultSpeakerID, text)
+}
+
+// OnMessageForSpeaker cancels any previous turn, sends stop_tts, and starts HandleTextForSpeaker asynchronously.
+func (c *ChatSkill) OnMessageForSpeaker(sess *device.Session, speakerID, text string) {
+	c.turnMu.Lock()
+	if c.cancelFunc != nil {
+		c.cancelFunc()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c.cancelFunc = cancel
+	c.lastSess = sess
+	c.turnMu.Unlock()
+
+	stopTTS := func() {
+		if sess == nil {
+			return
+		}
+		if err := sess.StopTTS(); err != nil {
+			log.Printf("⚠️ [chat] stop_tts failed: %v", err)
+		}
+	}
+
+	if c.Config().ShouldStopTTSBeforeHandling(text) {
+		stopTTS()
+	} else {
+		go stopTTS()
+	}
+
+	go func() {
+		if err := c.HandleTextForSpeaker(ctx, sess, speakerID, text); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("❌ [chat] handle error: %v", err)
+		}
+	}()
+}
+
+// HandleText processes a user utterance synchronously for the default speaker.
+func (c *ChatSkill) HandleText(ctx context.Context, sess *device.Session, text string) error {
+	return c.HandleTextForSpeaker(ctx, sess, memory.DefaultSpeakerID, text)
+}
+
+// HandleTextForSpeaker processes a user utterance synchronously with speaker-scoped memory and session routing.
+func (c *ChatSkill) HandleTextForSpeaker(ctx context.Context, sess *device.Session, speakerID, text string) error {
+	cfg, llm, model, mem := c.snapshot()
+	speaker := memory.NormalizeSpeakerID(speakerID)
+	sessionKey := memory.DefaultSessionKey(speaker)
+
+	for _, r := range cfg.CustomReplies {
+		if r.Match == text {
+			if sess == nil {
+				return fmt.Errorf("device session is nil")
+			}
+			if r.URL != "" {
+				log.Printf("🔊 [chat] custom reply url=%s", r.URL)
+				return sess.PlayURL(r.URL, false)
+			}
+			if r.Text != "" {
+				log.Printf("🔊 [chat] custom reply text=%q", r.Text)
+				return sess.PlayTTS(r.Text, false)
+			}
+			return nil
+		}
+	}
+
+	if cfg.CallAIKeyword(text) == "" {
+		return nil
+	}
+	if llm == nil {
+		return fmt.Errorf("llm provider is not configured")
+	}
+
+	if mem != nil && cfg.Memory.Enabled {
+		for _, fact := range memory.ExtractFactsFromText(speaker, text) {
+			if _, err := mem.UpsertFact(ctx, fact); err != nil {
+				log.Printf("⚠️ [chat/memory] upsert fact failed (speaker=%s): %v", speaker, err)
+			} else {
+				log.Printf("🧠 [chat/memory] stored fact speaker=%s %s=%q", speaker, fact.Key, fact.Value)
+			}
+		}
+	}
+
+	reply, err := c.streamAndPlay(ctx, sess, cfg, llm, model, mem, speaker, sessionKey, text)
+	if err != nil {
+		if ctx.Err() != nil {
+			log.Println("⏹️ [chat] reply cancelled")
+			return ctx.Err()
+		}
+		msg := cfg.ErrorMessage
+		if msg == "" {
+			msg = "出错了，请稍后再试吧！"
+		}
+		if sess != nil {
+			_ = sess.PlayTTS(msg, true)
+		}
+		return err
+	}
+
+	if reply != "" {
+		if mem != nil && cfg.Memory.Enabled {
+			if _, err := mem.AppendMessage(ctx, memory.Message{
+				SpeakerID:  speaker,
+				SessionKey: sessionKey,
+				Role:       provider.RoleUser,
+				Content:    text,
+				Provider:   llm.Name(),
+			}); err != nil {
+				log.Printf("⚠️ [chat/memory] append user message failed: %v", err)
+			}
+			if _, err := mem.AppendMessage(ctx, memory.Message{
+				SpeakerID:  speaker,
+				SessionKey: sessionKey,
+				Role:       provider.RoleAssistant,
+				Content:    reply,
+				Provider:   llm.Name(),
+			}); err != nil {
+				log.Printf("⚠️ [chat/memory] append assistant message failed: %v", err)
+			}
+		} else if cfg.Context.HistoryMaxLength > 0 {
+			c.appendHistory(speaker, provider.RoleUser, text, cfg.Context.HistoryMaxLength)
+			c.appendHistory(speaker, provider.RoleAssistant, reply, cfg.Context.HistoryMaxLength)
+		}
+	}
+	return nil
+}
+
+func (c *ChatSkill) streamAndPlay(
+	ctx context.Context,
+	sess *device.Session,
+	cfg *gateway.Config,
+	llm provider.LLMProvider,
+	model string,
+	mem *memory.Store,
+	speakerID string,
+	sessionKey string,
+	userText string,
+) (string, error) {
+	messages := c.buildMessages(ctx, cfg, mem, speakerID, userText)
+	stream, err := llm.StreamChat(ctx, provider.ChatRequest{
+		Model:      model,
+		Messages:   messages,
+		SessionKey: sessionKey,
+		SpeakerID:  speakerID,
+	})
+	if err != nil {
+		return "", fmt.Errorf("create llm stream: %w", err)
+	}
+	defer stream.Close()
+
+	var fullReply strings.Builder
+	var sentenceBuf strings.Builder
+	prefixPlayed := false
+
+	flushSentence := func(sentence string) error {
+		sentence = strings.TrimSpace(sentence)
+		if sentence == "" {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !prefixPlayed {
+			prefixPlayed = true
+			if prefix := strings.TrimSpace(cfg.ReplyPrefix); prefix != "" {
+				log.Printf("🤖 [chat] prefix: %s", prefix)
+				if err := playSentence(ctx, sess, prefix); err != nil {
+					return err
+				}
+			}
+		}
+		log.Printf("🤖 [chat] ai: %s", sentence)
+		return playSentence(ctx, sess, sentence)
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return fullReply.String(), err
+		}
+
+		chunk, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			if err := flushSentence(sentenceBuf.String()); err != nil {
+				return fullReply.String(), err
+			}
+			break
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return fullReply.String(), ctx.Err()
+			}
+			return fullReply.String(), fmt.Errorf("stream recv: %w", err)
+		}
+		if chunk.Content == "" {
+			continue
+		}
+
+		fullReply.WriteString(chunk.Content)
+		sentenceBuf.WriteString(chunk.Content)
+
+		for {
+			sentence, rest, ok := popSentence(sentenceBuf.String())
+			if !ok {
+				break
+			}
+			sentenceBuf.Reset()
+			sentenceBuf.WriteString(rest)
+			if err := flushSentence(sentence); err != nil {
+				return fullReply.String(), err
+			}
+		}
+	}
+
+	return fullReply.String(), nil
+}
+
+func playSentence(ctx context.Context, sess *device.Session, text string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if sess == nil {
+		return fmt.Errorf("device session is nil")
+	}
+	return sess.PlayTTSContext(ctx, text, device.DefaultPlayTTSTimeoutMs)
+}
+
+func popSentence(s string) (sentence, rest string, ok bool) {
+	for i, r := range s {
+		if isSentenceEnd(r) {
+			end := i + len(string(r))
+			return s[:end], s[end:], true
+		}
+	}
+	return "", s, false
+}
+
+func isSentenceEnd(r rune) bool {
+	switch r {
+	case '。', '！', '？', '；', '\n', '.', '!', '?':
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *ChatSkill) buildMessages(ctx context.Context, cfg *gateway.Config, mem *memory.Store, speakerID, userText string) []provider.ChatMessage {
+	now := c.nowFunc().In(loadTZ(cfg.Prompt.Timezone))
+	timeLine := ""
+	if cfg.Prompt.InjectTime {
+		timeLine = currentTimeLine(now)
+	}
+
+	sys := cfg.Prompt.System
+	if timeLine != "" {
+		if sys != "" {
+			sys += "\n"
+		}
+		sys += timeLine
+	}
+	if strings.Contains(sys, "{{now}}") || strings.Contains(sys, "{{date}}") {
+		sys = strings.ReplaceAll(sys, "{{now}}", now.Format("2006年1月2日 15:04"))
+		sys = strings.ReplaceAll(sys, "{{date}}", now.Format("2006年1月2日"))
+	}
+
+	if mem != nil && cfg.Memory.Enabled {
+		factsLimit := cfg.Memory.FactsMaxInPrompt
+		if factsLimit <= 0 {
+			factsLimit = 20
+		}
+		if facts, err := mem.ListFacts(ctx, speakerID, factsLimit, 0); err == nil && len(facts) > 0 {
+			if block := memory.FormatFactsPrompt(speakerID, facts); block != "" {
+				if sys != "" {
+					sys += "\n\n"
+				}
+				sys += block
+			}
+		}
+	}
+
+	var hist []provider.ChatMessage
+	if cfg.Context.HistoryMaxLength > 0 {
+		if mem != nil && cfg.Memory.Enabled {
+			if records, err := mem.RecentMessages(ctx, speakerID, cfg.Context.HistoryMaxLength); err == nil {
+				hist = make([]provider.ChatMessage, 0, len(records))
+				for _, r := range records {
+					hist = append(hist, provider.ChatMessage{Role: r.Role, Content: r.Content})
+				}
+			}
+		} else {
+			c.historyMu.Lock()
+			src := c.histories[speakerID]
+			hist = append([]provider.ChatMessage(nil), src...)
+			if len(hist) > cfg.Context.HistoryMaxLength {
+				hist = hist[len(hist)-cfg.Context.HistoryMaxLength:]
+			}
+			c.historyMu.Unlock()
+		}
+	}
+
+	msgs := make([]provider.ChatMessage, 0, len(hist)+2)
+	if sys != "" {
+		msgs = append(msgs, provider.ChatMessage{Role: provider.RoleSystem, Content: sys})
+	}
+	msgs = append(msgs, hist...)
+
+	userContent := userText
+	if timeLine != "" {
+		userContent = timeLine + "\n" + userText
+	}
+	msgs = append(msgs, provider.ChatMessage{Role: provider.RoleUser, Content: userContent})
+	return msgs
+}
+
+func (c *ChatSkill) appendHistory(speakerID, role, content string, maxLen int) {
+	if maxLen <= 0 {
+		return
+	}
+	c.historyMu.Lock()
+	defer c.historyMu.Unlock()
+	if c.histories == nil {
+		c.histories = make(map[string][]provider.ChatMessage)
+	}
+	h := append(c.histories[speakerID], provider.ChatMessage{Role: role, Content: content})
+	if len(h) > maxLen {
+		h = h[len(h)-maxLen:]
+	}
+	c.histories[speakerID] = h
+}
+
+func loadTZ(name string) *time.Location {
+	if name == "" {
+		name = "Asia/Shanghai"
+	}
+	if loc, err := time.LoadLocation(name); err == nil {
+		return loc
+	}
+	return time.FixedZone("CST", 8*3600)
+}
+
+func currentTimeLine(now time.Time) string {
+	wd := [...]string{"日", "一", "二", "三", "四", "五", "六"}[now.Weekday()]
+	return fmt.Sprintf("[当前时间：%d年%d月%d日 星期%s %02d:%02d]",
+		now.Year(), int(now.Month()), now.Day(), wd, now.Hour(), now.Minute())
+}

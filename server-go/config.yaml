@@ -1,0 +1,124 @@
+# 服务端监听配置
+server:
+  host: "0.0.0.0"
+  port: 4399
+
+# WebSocket HTTP Basic 认证（users 为空则跳过验证）
+auth:
+  users: []
+  # users:
+  #   - username: "admin"
+  #     password: "change-me"
+
+# HTTP / SOCKS5 代理（可选）
+# proxy: "http://127.0.0.1:7890"
+
+# LLM 配置（OpenAI 兼容 Chat Completions，内置端点表见 internal/provider/llm_defaults.go）
+# 支持的 provider 预设：
+#   deepseek  -> https://api.deepseek.com/v1                  (默认模型: deepseek-chat)
+#   dashscope -> https://dashscope.aliyuncs.com/compatible-mode/v1 (默认模型: qwen-plus)
+#   moonshot  -> https://api.moonshot.cn/v1                   (默认模型: moonshot-v1-8k)
+#   ark       -> https://ark.cn-beijing.volces.com/api/v3     (默认模型: doubao-1-5-pro-32k-250115 或 ep-...)
+#   zhipu     -> https://open.bigmodel.cn/api/paas/v4         (默认模型: glm-4-flash)
+#   qianfan   -> https://qianfan.baidubce.com/v2              (默认模型: ernie-4.0-turbo-8k)
+#   minimax   -> https://api.minimaxi.com/v1                  (默认模型: MiniMax-Text-01)
+# base_url / model 留空时自动取 provider 默认值；填写则覆盖默认值。
+llm:
+  provider: "deepseek"
+  base_url: ""
+  api_key: "sk-replace-me"
+  model: ""
+
+# 系统提示词
+prompt:
+  system: "你是一个智能助手，请用简洁口语化的中文回答用户的问题。"
+  inject_time: true
+  timezone: "Asia/Shanghai"
+
+# 对话历史最大消息数（0 = 不携带历史）
+context:
+  history_max_length: 10
+
+# 打断配置
+interrupt:
+  keywords:
+    - "闭嘴"
+    - "停止"
+    - "暂停"
+    - "停一下"
+    - "不要说了"
+    - "别说了"
+  match_mode: "prefix"   # exact | prefix | contains
+  kws_interrupt: true
+
+# 触发 AI 回复的前缀词（为空则匹配所有消息）
+call_ai_keywords:
+  - "请"
+  - "你"
+
+# 连接成功后播报的欢迎语（留空 "" 关闭）
+greeting: "已连接"
+
+# LLM 出错时的提示语
+error_message: "出错了，请稍后再试吧！"
+
+# AI 首句 TTS 前播报的前缀（留空 "" 关闭）
+reply_prefix: "AI回复"
+
+# 自定义精确匹配回复（跳过 LLM）
+custom_replies:
+  - match: "测试播放文字"
+    text: "你好，很高兴认识你！"
+
+# ZeroClaw Gateway Agent 配置（enabled=true 或 llm.provider="zeroclaw" 时启用）
+zeroclaw:
+  enabled: false
+  base_url: "http://127.0.0.1:42617"
+  api_key: ""
+  mode: "webhook"          # webhook | openai
+  webhook_path: "/webhook"
+  model: ""
+  timeout_sec: 60
+
+# SQLite 说话人记忆配置（纯 Go modernc.org/sqlite，无需 CGO）
+memory:
+  enabled: true
+  db_path: "data/yinxiang.db"
+  facts_max_in_prompt: 20
+
+# 管理台 Web UI 与 REST API（挂载于主端口 /admin/，若配置 auth.users 则自动受 Basic Auth 保护）
+admin:
+  enabled: true
+
+# 天气示例 Skill（插件 API 演示，默认走免 Key 的 Open-Meteo 接口）
+weather:
+  enabled: true
+  default_city: "北京"
+  timeout_sec: 8
+
+# 本地音乐模块（移植自 .refs/open-xiaoai/pkg/music，播放队列经 device RPC 操控音箱）
+music:
+  enabled: false
+  dirs: []
+  # dirs:
+  #   - "/path/to/music"
+  http:
+    port: 18080
+    base_url: ""
+  search:
+    max_results: 20
+    dir_watch_interval_sec: 5   # 仅 stat 目录 mtime，增量更新索引；0 关闭
+    # aliases:
+    #   jay: ["周杰伦"]
+  history:
+    state_db: "data/music_state.db"  # SQLite 队列与播放进度持久化（重启自动恢复）
+  lx:
+    enabled: false
+    base_url: ""
+    # 注：内嵌 pkg/lx-go (goja JS 引擎) 未随 server-go 打包，如需在线兜底请配置外部 LX 服务 base_url
+    source: "kw"
+    quality: "128k"
+    download: false
+    download_dir: ""
+  commands:
+    abort_xiaoai_on_play: true
