@@ -513,7 +513,9 @@ pub const OxRuntime = struct {
         defer self.cfg_mu.unlock(io);
         if (!self.switch_mode or self.url_count <= 1) return false;
         const kws = self.switch_kw_buf[0..self.switch_kw_len];
-        var it = std.mem.tokenizeAny(u8, kws, ",，");
+        // 码点感知切分（tokenizeAny 会把 '，' EF BC 8C 当字节集合，
+        // 切坏含 BC/8C/EF 字节的汉字关键词——e2e P2-4）
+        var it = ox.splitKeywords(kws);
         while (it.next()) |kw| {
             const k = std.mem.trim(u8, kw, " \t");
             if (k.len > 0 and std.mem.indexOf(u8, text, k) != null) return true;

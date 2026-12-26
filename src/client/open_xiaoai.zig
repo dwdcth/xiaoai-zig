@@ -69,8 +69,7 @@ pub fn parseWsUrl(url: []const u8) !ParsedWsUrl {
         const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
         const k = kv[0..eq];
         const v = kv[eq + 1 ..];
-        if (std.mem.eql(u8, k, "u") or std.mem.eql(u8, k, "username")) user = v
-        else if (std.mem.eql(u8, k, "p") or std.mem.eql(u8, k, "password")) pass = v;
+        if (std.mem.eql(u8, k, "u") or std.mem.eql(u8, k, "username")) user = v else if (std.mem.eql(u8, k, "p") or std.mem.eql(u8, k, "password")) pass = v;
     }
 
     return .{
@@ -126,7 +125,7 @@ pub fn encodeWsClientFrame(
     const hdr_len: usize = 2 + (if (payload.len < 126) @as(usize, 0) else if (payload.len <= 0xFFFF) @as(usize, 2) else @as(usize, 8)) + 4;
     if (hdr_len + payload.len > out.len) return error.NoSpaceLeft;
 
-    out[pos] = 0x80 | @as(u8, @intFromEnum(opcode));
+    out[pos] = 0x80 | @as(u8, @backingInt(opcode));
     pos += 1;
     if (payload.len < 126) {
         out[pos] = 0x80 | @as(u8, @intCast(payload.len));
@@ -152,7 +151,7 @@ pub fn encodeWsClientFrame(
 pub fn decodeWsFrame(buf: []u8) !struct { frame: WsFrame, consumed: usize } {
     if (buf.len < 2) return error.IncompleteFrame;
     const fin = (buf[0] & 0x80) != 0;
-    const opcode: WsOpcode = @enumFromInt(@as(u4, @truncate(buf[0] & 0x0F)));
+    const opcode: WsOpcode = @fromBackingInt(@intCast(@as(u4, @truncate(buf[0] & 0x0F))));
     const masked = (buf[1] & 0x80) != 0;
     var plen: u64 = buf[1] & 0x7F;
     var pos: usize = 2;
@@ -439,6 +438,50 @@ fn appendJsonEscaped(list: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []cons
     try list.append(gpa, '"');
 }
 
+/// 分隔符在 `buf[i]`（须为码点边界）处的字节长度：ASCII `,` 为 1、
+/// 全角 `，`（EF BC 8C）为 3；非分隔符返回 0。
+fn sepLenAt(buf: []const u8, i: usize) usize {
+    if (buf[i] == ',') return 1;
+    if (buf.len - i >= 3 and std.mem.eql(u8, buf[i .. i + 3], "，")) return 3;
+    return 0;
+}
+
+/// 以 `,` / `，` 切分关键词列表的码点感知迭代器。
+///
+/// 取代 `std.mem.tokenizeAny(u8, list, ",，")`：后者把分隔符当**字节
+/// 集合**——`，` = EF BC 8C 的三个字节散入集合后，任何含这些字节的
+/// 汉字（如「式」E5 BC 8F、「区」E5 8C BA）都会被从中间切开，产生
+/// 「…模\xE5」「\x8F」这类残缺 token，切换词匹配随之错乱（e2e P2-4
+/// 唯一 FAIL 的根因）。本迭代器沿码点边界扫描，只在完整码点处比较
+/// 分隔符，多字节字符永不被切开；非法引导字节退化为单字节前进
+/// （容错不 panic，尾部截断序列钳制到缓冲末尾）。
+pub const KeywordIter = struct {
+    buf: []const u8,
+    i: usize = 0,
+
+    /// 下一个 token（未 trim，调用方按需 trim " \t"）；耗尽返回 null。
+    /// 连续分隔符视为一个，不产出空 token（与 tokenizeAny 语义一致）。
+    pub fn next(self: *KeywordIter) ?[]const u8 {
+        while (self.i < self.buf.len) {
+            const s = sepLenAt(self.buf, self.i);
+            if (s == 0) break;
+            self.i += s;
+        }
+        if (self.i >= self.buf.len) return null;
+        const start = self.i;
+        while (self.i < self.buf.len) {
+            if (sepLenAt(self.buf, self.i) > 0) break;
+            const step = std.unicode.utf8ByteSequenceLength(self.buf[self.i]) catch 1;
+            self.i = @min(self.buf.len, self.i + step);
+        }
+        return self.buf[start..self.i];
+    }
+};
+
+pub fn splitKeywords(list: []const u8) KeywordIter {
+    return .{ .buf = list };
+}
+
 /// 客户端管理器（支持 `-switch` 多端点切换与 1s→30s 重连退避）。
 pub const Client = struct {
     server_url: []const u8 = "",
@@ -459,7 +502,7 @@ pub const Client = struct {
     /// 本地匹配 `-switch-keywords`（默认「小智模式,对话模式」）；命中返回 true 并切到下一个服务端。
     pub fn checkSwitchInstruction(self: *Client, user_text: []const u8) bool {
         if (!self.switch_mode or self.servers.len <= 1) return false;
-        var it = std.mem.tokenizeAny(u8, self.switch_keywords, ",，");
+        var it = splitKeywords(self.switch_keywords);
         while (it.next()) |kw| {
             const k = std.mem.trim(u8, kw, " \t");
             if (k.len > 0 and std.mem.indexOf(u8, user_text, k) != null) {
@@ -575,4 +618,42 @@ test "Client -switch rotates endpoints on keyword and applies exponential backof
     try std.testing.expectEqual(@as(u32, 2000), c.nextBackoffMs());
     c.onConnectSuccess();
     try std.testing.expectEqual(@as(u32, 1000), c.nextBackoffMs());
+}
+
+test "splitKeywords：中英文逗号混合列表按码点切分不产生残字节" {
+    // 「式」E5 BC 8F 与「，」EF BC 8C 共享字节 BC——旧 tokenizeAny 按
+    // 字节匹配分隔符，会把「小智模式」切成「小智模\xE5」+「\x8F」
+    // （e2e P2-4 根因）。码点感知切分必须产出完整关键词。
+    var it = splitKeywords("小智模式，对话模式, 唤醒小明，");
+    try std.testing.expectEqualStrings("小智模式", it.next().?);
+    try std.testing.expectEqualStrings("对话模式", it.next().?);
+    try std.testing.expectEqualStrings(" 唤醒小明", it.next().?); // 前导空格保留：trim 是调用方职责
+    try std.testing.expectEqual(@as(?[]const u8, null), it.next());
+
+    // 连续分隔符 / 纯分隔符 / 空列表：不产出任何 token
+    var it2 = splitKeywords("，，,,");
+    try std.testing.expectEqual(@as(?[]const u8, null), it2.next());
+    var it3 = splitKeywords("");
+    try std.testing.expectEqual(@as(?[]const u8, null), it3.next());
+}
+
+test "checkSwitchInstruction 回归：两个汉字服务器的切换词不被字节级切开（e2e P2-4）" {
+    // e2e 二阶段 P2-4 实测场景：切换词列表经 tokenizeAny 按字节切分后
+    // 产生「\x8F」残片，识别文本里「叫」（E5 8F 8A，含 8F 字节）这类
+    // 普通汉字即误命中切换词（错切到另一台服务器）。码点感知切分后：
+    // 该命中的命中，普通对话不再误触发。
+    const urls = [_][]const u8{ "ws://192.168.1.10:4399", "ws://192.168.1.11:4399" };
+    var c = Client{
+        .servers = &urls,
+        .switch_mode = true,
+        .switch_keywords = "切换到客厅模式，切换到书房模式",
+    };
+    try std.testing.expect(c.checkSwitchInstruction("好的，切换到客厅模式"));
+    try std.testing.expectEqualStrings("ws://192.168.1.11:4399", c.activeUrl());
+    // 「叫」E5 8F 8A 含 8F 字节：旧实现在此误命中残片「\x8F」而切换
+    try std.testing.expect(!c.checkSwitchInstruction("帮我叫个闹钟"));
+    try std.testing.expectEqualStrings("ws://192.168.1.11:4399", c.activeUrl());
+    // 全角逗号分隔的第二个关键词完整可命中
+    try std.testing.expect(c.checkSwitchInstruction("请帮我切换到书房模式"));
+    try std.testing.expectEqualStrings("ws://192.168.1.10:4399", c.activeUrl());
 }

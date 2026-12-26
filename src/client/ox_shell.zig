@@ -64,6 +64,9 @@ pub const ShellTask = struct {
     killed: bool = false,
     reaped: bool = false,
     exit_code_store: u32 = 0,
+    /// 内部派生脚本（如 stop_tts 的 <id>-sys 系统停播）：完成不回发
+    /// Response（ShellCompletion.internal 透传，Bridge.pump 过滤）。
+    internal: bool = false,
     /// 累积输出（gpa 增长，OUTPUT_MAX 截断）。
     out: std.ArrayList(u8) = .empty,
     err: std.ArrayList(u8) = .empty,
@@ -82,6 +85,8 @@ pub const ShellCompletion = struct {
     exit_code: i32,
     timed_out: bool,
     class: ShellClass,
+    /// 内部派生脚本标记（submitInternal 提交）：上层不回发 Response。
+    internal: bool = false,
 };
 
 /// 异步 shell 执行器：submit 立即返回、pump 非阻塞推进。
@@ -143,6 +148,15 @@ pub const ShellRunner = struct {
         t.id_len = @min(id.len, t.id.len);
         @memcpy(t.id[0..t.id_len], id[0..t.id_len]);
         self.submitted += 1;
+        return idx;
+    }
+
+    /// 提交内部派生脚本：同 submit，但完成任务不回发 Response（Bridge
+    /// 侧按 ShellCompletion.internal 静默丢弃——服务端不再打
+    /// 「unexpected response dropped」容忍日志）。
+    pub fn submitInternal(self: *ShellRunner, id: []const u8, script: []const u8) !usize {
+        const idx = try self.submit(id, script, null);
+        self.tasks[idx].internal = true;
         return idx;
     }
 
@@ -245,6 +259,7 @@ pub const ShellRunner = struct {
         @memcpy(self.comp_id[0..id_n], t.id[0..id_n]);
         const timed_out = t.timed_out;
         const class = t.class;
+        const internal = t.internal;
         var code: i32 = @intCast(t.exit_code_store);
         if (timed_out) code = -1; // audit §9.4 行 452：取消时 exit_code=-1
         if (t.killed) self.killed_count += 1;
@@ -259,6 +274,7 @@ pub const ShellRunner = struct {
             .exit_code = code,
             .timed_out = timed_out,
             .class = class,
+            .internal = internal,
         };
     }
 

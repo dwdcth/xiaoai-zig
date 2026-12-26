@@ -61,8 +61,10 @@ pub const Bridge = struct {
 
     /// 主循环每轮调用：推进异步 shell 完成事件并回发 Response。
     /// **不得**在 request_sink 回调内调用（读循环重入，audit §2.4 行 123）。
+    /// 内部派生脚本（`<id>-sys`，ShellCompletion.internal）静默丢弃。
     pub fn pump(self: *Bridge, conn: *ox_conn.Conn) void {
         while (self.runner.pump()) |c| {
+            if (c.internal) continue; // 内部脚本不回包（服务端曾容忍丢弃并打日志）
             self.sendShellResponse(conn, c) catch |err| {
                 // 发送失败 = 连接已断；丢弃完成事件（pending 已由 conn 侧清理）
                 std.log.debug("ox_rpc: shell response send failed: {s}", .{@errorName(err)});
@@ -145,14 +147,14 @@ pub const Bridge = struct {
             self.last_stop_tts_system = had_tts and self.exec_shell;
             if (self.last_stop_tts_system) {
                 // 有管理中的播放才追加系统停播（audit §2.5 行 133 + §8.5）。
-                // 契约「一 id 一 Response」：系统停播脚本改用派生 id（<id>-sys）
-                // 提交——完成 Response 由 sendShellResponse 以该派生 id 回发，
-                // 不再与下方 stop_tts 本体的 encodeResponseOk(id) 撞车（服务端
-                // dupResp 告警）。id 过长放不下派生缓冲时放弃系统停播脚本
-                // （本地杀进程已生效，仅缺系统侧轻打断）。
+                // 契约「一 id 一 Response」：系统停播脚本以派生 id（<id>-sys）
+                // 经 submitInternal 静默提交——完成不回发 Response，不再与
+                // 下方 stop_tts 本体的 encodeResponseOk(id) 撞车。id 过长放
+                // 不下派生缓冲时放弃系统停播脚本（本地杀进程已生效，仅缺
+                // 系统侧轻打断）。
                 var sys_id_buf: [42]u8 = undefined;
                 if (std.fmt.bufPrint(&sys_id_buf, "{s}-sys", .{id})) |sys_id| {
-                    _ = try self.runner.submit(sys_id, ox_shell.STOP_TTS_SYSTEM_SCRIPT, null);
+                    _ = try self.runner.submitInternal(sys_id, ox_shell.STOP_TTS_SYSTEM_SCRIPT);
                 } else |_| {
                     std.log.debug("ox_rpc: stop_tts id 过长（{d}B），放弃系统停播脚本", .{id.len});
                 }
@@ -524,13 +526,18 @@ test "stop_tts 有 tts 任务时：系统停播脚本用派生 id 提交（一 i
     try std.testing.expectEqual(@as(u64, 2), bridge.runner.submitted); // tts-hold + 系统停播
     var sys_seen = false;
     var orig_seen = false;
+    var sys_internal = false;
     for (&bridge.runner.tasks) |*t| {
         if (!t.active) continue;
-        if (std.mem.eql(u8, t.idSlice(), "req-9-sys")) sys_seen = true;
+        if (std.mem.eql(u8, t.idSlice(), "req-9-sys")) {
+            sys_seen = true;
+            sys_internal = t.internal; // 内部脚本须带静默标记（不回发 Response）
+        }
         if (std.mem.eql(u8, t.idSlice(), "req-9")) orig_seen = true;
     }
     try std.testing.expect(sys_seen);
     try std.testing.expect(!orig_seen);
+    try std.testing.expect(sys_internal);
 
     // 场景 2：超长 id（45B + "-sys" 放不下 [42] 派生缓冲）→ 放弃系统停播脚本
     bridge.onRequest(&conn, "{\"Request\":{\"id\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",\"command\":\"stop_tts\"}}");
