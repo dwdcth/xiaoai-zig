@@ -1106,8 +1106,9 @@ const MockServer = struct {
             else => return err,
         }
 
-        // ---- 3) 发 binary Stream（勘误 #7 载荷：JSON+base64 PCM） ----
-        try m.sendServerFrame(st, .binary, "{\"Stream\":{\"id\":\"s1\",\"tag\":\"play\",\"bytes\":\"AAECAwQ=\"}}");
+        // ---- 3) 发 binary Stream（勘误 #7 / Round 2 裁决：裸 Stream 本体 + base64 PCM，
+        //         与 server-go / Go 客户端 ParseStreamMessage 一致） ----
+        try m.sendServerFrame(st, .binary, "{\"id\":\"s1\",\"tag\":\"play\",\"bytes\":\"AAECAwQ=\"}");
 
         if (m.hard_drop) {
             // 模拟被顶替：直接断 TCP 不发 close（服务端 CloseNow 语义，audit:63）

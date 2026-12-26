@@ -3,7 +3,9 @@
 //! 严格对齐 `docs/audit/open-xiaoai-protocol.md` 与勘误 #7：
 //!   - 根路径 WebSocket（默认 `:4399`），URL query `?u=&p=` / `?username=&password=` 提取 HTTP Basic Auth
 //!   - 单键顶层信封：`{"Request":...}` / `{"Response":...}` / `{"Event":...}` / `{"Stream":...}`
-//!   - **勘误 #7**：`Stream` 走 WebSocket **Binary 帧**，但载荷仍是 **JSON 文本，音频 base64 在 `bytes` 字段**！
+//!   - **勘误 #7**：`Stream` 走 WebSocket **Binary 帧**，载荷是 **JSON 文本、音频 base64 在
+//!     `bytes` 字段、线格式为裸 Stream 本体（无 `{"Stream":{...}}` 外层信封，
+//!     `.refs/.../connect/data.go:113-120` `ParseStreamMessage` 只解裸本体；解码侧双格式兼容）**
 //!   - 完整支持 9 个客户端 RPC command（`get_version`/`run_shell`/`stop_tts`/`start_play`/`stop_play`/
 //!     `start_recording`/`stop_recording`/`continue_dialog`/`finish_dialog`）
 //!   - 完整支持 `-switch` 多服务端语音切换（默认切换词 `小智模式,对话模式`）与 1s→30s 指数退避
@@ -244,7 +246,12 @@ pub fn encodeEventPlaying(id: []const u8, st: PlayingState, out: []u8) ![]const 
     );
 }
 
-/// 编码 Stream（用于 WebSocket **Binary 帧**，内容仍是 JSON + base64 `bytes`，勘误 #7）。
+/// 编码 Stream（用于 WebSocket **Binary 帧**，内容是 JSON + base64 `bytes`，勘误 #7）。
+///
+/// 线格式为**裸 Stream 本体**：`{"id":...,"tag":...,"bytes":"<base64>"}`——
+/// Go 端 binary 帧直接 json 序列化 `Stream` 结构体，不经 AppMessage 信封
+/// （`.refs/open-xiaoai/apps/client/services/connect/data.go:113-120`
+/// `ParseStreamMessage` 只解裸本体；发送侧对称）。
 pub fn encodeStreamJson(id: []const u8, tag: []const u8, raw_bytes: []const u8, gpa: std.mem.Allocator) ![]u8 {
     const b64_len = std.base64.standard.Encoder.calcSize(raw_bytes.len);
     const b64 = try gpa.alloc(u8, b64_len);
@@ -252,7 +259,7 @@ pub fn encodeStreamJson(id: []const u8, tag: []const u8, raw_bytes: []const u8, 
     _ = std.base64.standard.Encoder.encode(b64, raw_bytes);
     return std.fmt.allocPrint(
         gpa,
-        "{{\"Stream\":{{\"id\":\"{s}\",\"tag\":\"{s}\",\"bytes\":\"{s}\"}}}}",
+        "{{\"id\":\"{s}\",\"tag\":\"{s}\",\"bytes\":\"{s}\"}}",
         .{ id, tag, b64 },
     );
 }
@@ -268,12 +275,14 @@ pub const DecodedStream = struct {
 };
 
 /// 解码 Binary 帧中的 Stream JSON 并把 base64 `bytes` 还原为裸 PCM。
+/// 双格式兼容接收：裸本体 `{"id":...}`（契约/服务端现行）或旧外层
+/// `{"Stream":{...}}`（本仓库历史格式）。
 pub fn decodeStreamJson(json_bytes: []const u8, gpa: std.mem.Allocator) !DecodedStream {
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_bytes, .{});
     defer parsed.deinit();
+    if (parsed.value != .object) return error.NotAStreamMessage;
     const root = parsed.value.object;
-    const st_val = root.get("Stream") orelse return error.MissingStreamKey;
-    const st_obj = st_val.object;
+    const st_obj = if (root.get("Stream")) |st_val| st_val.object else root;
     const tag_str = (st_obj.get("tag") orelse return error.MissingTag).string;
     const b64_str = (st_obj.get("bytes") orelse return error.MissingBytes).string;
 
@@ -506,6 +515,11 @@ test "WebSocket Binary Stream encodes JSON with base64 bytes (Erratum #7)" {
     const json_payload = try encodeStreamJson(id, "record", &sample_pcm, gpa);
     defer gpa.free(json_payload);
 
+    // 裸 Stream 本体：不得带 {"Stream":{...}} 外层信封（Round 2 协议裁决，
+    // 与 Go 端 ParseStreamMessage 对齐）
+    try std.testing.expect(std.mem.indexOf(u8, json_payload, "\"Stream\"") == null);
+    try std.testing.expect(std.mem.startsWith(u8, json_payload, "{\"id\":\""));
+
     // 封装成 RFC 6455 Binary 帧并回环解码
     var wire: [512]u8 = undefined;
     const n = try encodeWsClientFrame(.binary, json_payload, .{ 0x12, 0x34, 0x56, 0x78 }, &wire);
@@ -516,6 +530,14 @@ test "WebSocket Binary Stream encodes JSON with base64 bytes (Erratum #7)" {
     defer st.deinit(gpa);
     try std.testing.expectEqualStrings("record", st.tag);
     try std.testing.expectEqualSlices(u8, &sample_pcm, st.bytes);
+
+    // 解码侧双格式兼容：旧外层 {"Stream":{...}} 也能解
+    var legacy_buf: [256]u8 = undefined;
+    const legacy = try std.fmt.bufPrint(&legacy_buf, "{{\"Stream\":{{\"id\":\"x\",\"tag\":\"play\",\"bytes\":\"AAEC\"}}}}", .{});
+    var st2 = try decodeStreamJson(legacy, gpa);
+    defer st2.deinit(gpa);
+    try std.testing.expectEqualStrings("play", st2.tag);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 1, 2 }, st2.bytes);
 }
 
 test "dispatchRequest handles all 9 RPC commands and rejects unknown command" {

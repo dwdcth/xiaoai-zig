@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const ox_conn = @import("client/ox_conn.zig");
+const oxp = @import("client/open_xiaoai.zig");
 const log = @import("log.zig");
 
 const SmokeOptions = struct {
@@ -13,6 +14,8 @@ const SmokeOptions = struct {
     reconnect_rounds: u32 = 1,
     rpc: bool = true,
     shell: bool = false,
+    /// 连接后发 3 个上行 record Stream（裸格式，Round 2 契约）验证服务端接收路径。
+    send_stream: bool = false,
 };
 
 fn parseSmokeArgs(args: std.process.Args) SmokeOptions {
@@ -28,6 +31,8 @@ fn parseSmokeArgs(args: std.process.Args) SmokeOptions {
             o.rpc = false;
         } else if (std.mem.eql(u8, a, "--shell")) {
             o.shell = true;
+        } else if (std.mem.eql(u8, a, "--send-stream")) {
+            o.send_stream = true;
         } else if (o.url.len == 0) {
             o.url = a;
         }
@@ -85,6 +90,26 @@ pub fn main(init: std.process.Init) u8 {
             };
             defer gpa.free(resp);
             log.print("ox-smoke: get_version -> {s}\n", .{resp});
+        }
+
+        if (opts.send_stream) {
+            // 上行 record Stream：裸格式 {"id","tag","bytes"}（Round 2 契约，
+            // 与 server-go ParseStreamMessage 对齐），2880B = 90ms@16kHz S16LE。
+            var pcm: [2880]u8 = undefined;
+            @memset(&pcm, 0xAB);
+            var n: usize = 0;
+            while (n < 3) : (n += 1) {
+                var id_buf: [36]u8 = undefined;
+                var seed_bytes: [8]u8 = undefined;
+                io.random(&seed_bytes);
+                const sid = oxp.formatUuidV4(std.mem.readInt(u64, &seed_bytes, .little), &id_buf);
+                conn.sendStreamPcm(sid, "record", &pcm) catch |err| {
+                    log.print("ox-smoke: 上行 Stream 发送失败: {s}\n", .{@errorName(err)});
+                    exit_code = 1;
+                    break;
+                };
+                log.print("ox-smoke: -> Stream tag=record {d}B（裸格式 round {d}）\n", .{ pcm.len, n });
+            }
         }
 
         // 事件循环
