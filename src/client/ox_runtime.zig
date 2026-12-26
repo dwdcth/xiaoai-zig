@@ -187,7 +187,7 @@ pub const OxRuntime = struct {
 
     /// 主循环：play 环是否已有数据（播放启动判定用）。
     pub fn playHasData(self: *const OxRuntime) bool {
-        self.play_ring.readable() > 0;
+        return self.play_ring.readable() > 0;
     }
 
     /// 主循环：上报本地播放状态（playing 变化边沿事件的源）。
@@ -820,6 +820,24 @@ test "OxRuntime idle：未请求连接时线程空转且 shutdown 干净退出" 
     var v: OxView = .{};
     rt.viewNow(io, &v);
     try std_testing.expect(!v.connected);
+}
+
+test "playHasData：play 环空→false，写入→true，读空→false" {
+    // 二阶段只读检查 #3 回归：playHasData 曾缺 return（bool 表达式做语句，
+    // 恒返回未定义值），此处锁死「环有无数据」的真值语义。
+    const io = std_testing.io;
+    const gpa = std_testing.allocator;
+
+    var rt: OxRuntime = undefined;
+    try rt.init(io, gpa);
+    defer rt.deinitBacking();
+
+    try std_testing.expect(!rt.playHasData());
+    _ = rt.play_ring.write(&[_]u8{ 0x01, 0x02, 0x03, 0x04 });
+    try std_testing.expect(rt.playHasData());
+    var out: [8]u8 = undefined;
+    try std_testing.expectEqual(@as(usize, 4), rt.readPlayPcm(&out));
+    try std_testing.expect(!rt.playHasData());
 }
 
 test "OxRuntime dispose 后不再自动重连（连接意图清除）" {

@@ -48,6 +48,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        // musl 纯静态链接 libc：Round 2 ox 栈的进程组原语引用了 std.c.waitpid
+        // （std.c.* 符号要求构建命令显式声明 libc 依赖，native/macOS 隐式满足、
+        // musl 交叉构建必须显式 link_libc=true）
+        .link_libc = true,
         .strip = true, // 体积预算：去符号表
         .unwind_tables = if (optimize == .debug) .sync else .none, // 剥离 .eh_frame + .eh_frame_hdr (-38.6 KB)
         .error_tracing = if (optimize == .debug) true else false, // 剥离错误返回轨迹表
@@ -115,4 +119,21 @@ pub fn build(b: *std.Build) void {
     const ox_smoke = b.addExecutable(.{ .name = "ox-smoke", .root_module = ox_smoke_mod });
     const ox_smoke_step = b.step("ox-smoke", "Build open-xiaoai connection smoke client (host native)");
     ox_smoke_step.dependOn(&b.addInstallArtifact(ox_smoke, .{}).step);
+
+    // ---------------- ox-host：完整客户端宿主机联调产物（host native，--ox-only） ----------------
+    // 用法：zig build ox-host && ./zig-out/bin/ox-host --ox-only "ws://host:port"
+    // 与 ox-smoke（仅连接运行时冒烟）不同：这是**完整 main.zig** 的 native
+    // Debug 构建——KWS 资产走 build/packed 三级探测兜底路径；--ox-only 跳过
+    // arecord 直连 server-go 二阶段对端（媒体下行泵/网页/遥测照常跑）。
+    // aarch64 交叉产物在 macOS 宿主机跑不了的空缺由此补上；Debug 级别下
+    // main.zig 的 panic 用默认实现，日志与错误轨迹全开。
+    const ox_host_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = host_target,
+        .optimize = .Debug, // 联调产物：日志与错误轨迹全开，不进体积预算
+    });
+    ox_host_mod.addImport("hot_kernels", host_hot_kernels); // kws/graph.zig 依赖
+    const ox_host = b.addExecutable(.{ .name = "ox-host", .root_module = ox_host_mod });
+    const ox_host_step = b.step("ox-host", "Build full xiaoai-zig for host-native ox-only integration (Debug)");
+    ox_host_step.dependOn(&b.addInstallArtifact(ox_host, .{}).step);
 }
