@@ -18,6 +18,9 @@ pub const TIMEOUT_NORMAL_MS: i64 = 10_000; // audit §2.5
 pub const TIMEOUT_TTS_MS: i64 = 10 * 60_000; // audit §2.5
 pub const OUTPUT_MAX: usize = 512 * 1024; // audit §9.4 行 453（stdout/stderr 各自）
 pub const MAX_CONCURRENT: usize = 8;
+/// 主进程已收尸后输出管的 EOF 宽限（评审 P0-3）：孙进程继承管道占住写端
+/// 时，超时即杀进程组强制回收，防槽位与 fd 永久泄漏。
+pub const PIPE_GRACE_MS: i64 = 2_000;
 
 /// 脚本三态分类。
 pub const ShellClass = enum {
@@ -63,6 +66,10 @@ pub const ShellTask = struct {
     timed_out: bool = false,
     killed: bool = false,
     reaped: bool = false,
+    /// 主进程收尸时刻（PIPE_GRACE_MS 计时起点；0 = 未收）。
+    reaped_at_ns: i128 = 0,
+    /// 输出管道已成功置 O_NONBLOCK（失败时读路径退化为单读 + revents 检查）。
+    nb_pipes: bool = false,
     exit_code_store: u32 = 0,
     /// 内部派生脚本（如 stop_tts 的 <id>-sys 系统停播）：完成不回发
     /// Response（ShellCompletion.internal 透传，Bridge.pump 过滤）。
@@ -96,15 +103,18 @@ pub const ShellRunner = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     tasks: [MAX_CONCURRENT]ShellTask = @splat(.{}),
-    /// 完成事件的稳定输出缓冲（上层立即消费；超出截断）。
-    comp_stdout: [8192]u8 = undefined,
-    comp_stderr: [2048]u8 = undefined,
+    /// 完成事件的动态输出缓冲（评审 P1-5：原 8192/2048 静态缓冲把契约
+    /// 512KB 上限悄悄截到 8KB——改为按需堆分配，布局 [stdout][stderr]，
+    /// 上次完成视图仅在下一次 finishTask/deinit 前有效）。
+    comp_buf: ?[]u8 = null,
     comp_id: [64]u8 = undefined,
     /// 供测试观察的计数。
     submitted: u64 = 0,
     completed: u64 = 0,
     timed_out_count: u64 = 0,
     killed_count: u64 = 0,
+    /// 占管强制回收计数（PIPE_GRACE_MS 超时杀组，测试观察）。
+    pipe_reclaimed: u64 = 0,
 
     pub fn init(io: std.Io, gpa: std.mem.Allocator) ShellRunner {
         return .{ .io = io, .gpa = gpa };
@@ -145,6 +155,12 @@ pub const ShellRunner = struct {
             .deadline_ns = self.nowNs() +
                 (timeout_override_ms orelse timeoutForClass(class)) * std.time.ns_per_ms,
         };
+        // 输出管道非阻塞化（评审 P0-3）：读循环可放心读到 EAGAIN，
+        // 杜绝「poll 只有一管就绪、另一管阻塞读」卡死整个 ox 线程。
+        var nb_ok = true;
+        if (t.stdout_fd >= 0 and !lx06.setNonblocking(t.stdout_fd)) nb_ok = false;
+        if (t.stderr_fd >= 0 and !lx06.setNonblocking(t.stderr_fd)) nb_ok = false;
+        t.nb_pipes = nb_ok;
         t.id_len = @min(id.len, t.id.len);
         @memcpy(t.id[0..t.id_len], id[0..t.id_len]);
         self.submitted += 1;
@@ -177,6 +193,7 @@ pub const ShellRunner = struct {
                 if (lx06.tryReap(t.pid)) |code| {
                     t.reaped = true;
                     t.exit_code_store = code;
+                    t.reaped_at_ns = self.nowNs();
                 } else {
                     continue; // 仍在运行（含 kill 后收尸延迟），下轮再看
                 }
@@ -188,7 +205,10 @@ pub const ShellRunner = struct {
         return null;
     }
 
-    /// poll 两个输出管，把就绪数据并入任务缓冲（OUTPUT_MAX 截断）。
+    /// poll 两个输出管，把就绪数据并入任务缓冲。
+    /// 只读 revents 就绪的管（未就绪的管阻塞读会卡死 ox 线程，评审 P0-3）；
+    /// 满 OUTPUT_MAX 后继续读并丢弃——停读会让子进程写满内核管道阻塞到
+    /// 超时（评审 P0-3）。非阻塞管循环读到 EAGAIN，一轮读尽。
     fn collectOutput(self: *ShellRunner, t: *ShellTask) void {
         var fds: [2]std.posix.pollfd = undefined;
         var n_fds: usize = 0;
@@ -207,16 +227,39 @@ pub const ShellRunner = struct {
         for (fds[0..n_fds]) |pfd| {
             if (pfd.revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR) == 0) continue;
             const list: *std.ArrayList(u8) = if (pfd.fd == t.stdout_fd) &t.out else &t.err;
-            if (list.items.len >= OUTPUT_MAX) continue;
-            const n = lx06.readReady(pfd.fd, &buf) catch 0;
-            if (n == 0) continue;
-            const take = @min(n, OUTPUT_MAX - list.items.len);
-            list.appendSlice(self.gpa, buf[0..take]) catch {};
+            while (true) {
+                const n = lx06.readReady(pfd.fd, &buf) catch break; // EAGAIN：本轮读尽
+                if (n == 0) break; // EOF（HUP 后排干）
+                if (list.items.len < OUTPUT_MAX) {
+                    const take = @min(n, OUTPUT_MAX - list.items.len);
+                    list.appendSlice(self.gpa, buf[0..take]) catch {};
+                }
+                // 已满 OUTPUT_MAX：丢弃继续读（子进程不被管道背压卡死）
+                if (!t.nb_pipes) break; // 阻塞管只保证 poll 后一读不阻塞
+            }
         }
     }
 
     /// 进程已死后逐管读到 EOF 并关闭；两管全关返回 true。
+    /// 只对 revents 就绪的管读（评审 P0-3：不看 revents 的阻塞读 = ox 线程
+    /// 卡死）。孙进程占管兜底（评审 P0-3）：主进程收尸后 PIPE_GRACE_MS
+    /// 仍未全 EOF → 杀进程组（孙进程与组长同 pgid）并强制关管完成回收。
     fn drainClosedPipes(self: *ShellRunner, t: *ShellTask) bool {
+        if (t.reaped_at_ns != 0 and self.nowNs() -% t.reaped_at_ns >=
+            PIPE_GRACE_MS * std.time.ns_per_ms)
+        {
+            lx06.killProcessGroup(t.pid);
+            if (t.stdout_fd >= 0) {
+                _ = std.posix.system.close(t.stdout_fd);
+                t.stdout_fd = -1;
+            }
+            if (t.stderr_fd >= 0) {
+                _ = std.posix.system.close(t.stderr_fd);
+                t.stderr_fd = -1;
+            }
+            self.pipe_reclaimed += 1;
+            return true;
+        }
         var fds: [2]std.posix.pollfd = undefined;
         var n_fds: usize = 0;
         if (t.stdout_fd >= 0) {
@@ -229,32 +272,48 @@ pub const ShellRunner = struct {
         }
         if (n_fds == 0) return true;
         const ready = lx06.pollReadable(fds[0..n_fds], 0) catch return false;
-        if (ready == 0) return false; // 缓冲里还有数据没到（管未 EOF）
-        var buf: [256]u8 = undefined;
+        if (ready == 0) return false; // 无一就绪：管未 EOF（或数据未到）
+        var buf: [4096]u8 = undefined;
         for (fds[0..n_fds]) |pfd| {
-            const n = lx06.readReady(pfd.fd, &buf) catch 0;
-            if (n > 0) {
+            if (pfd.revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR) == 0) continue;
+            var eof = false;
+            while (true) {
+                const n = lx06.readReady(pfd.fd, &buf) catch break; // EAGAIN：本轮读尽
+                if (n == 0) {
+                    eof = true;
+                    break;
+                }
                 const list: *std.ArrayList(u8) = if (pfd.fd == t.stdout_fd) &t.out else &t.err;
                 if (list.items.len < OUTPUT_MAX) {
                     const take = @min(n, OUTPUT_MAX - list.items.len);
                     list.appendSlice(self.gpa, buf[0..take]) catch {};
                 }
-                return false; // 还有余量，下轮确认 EOF
+                if (!t.nb_pipes) break; // 阻塞管：poll 只保证一读不阻塞
             }
-            // n == 0：EOF，关闭该管
-            _ = std.posix.system.close(pfd.fd);
-            if (pfd.fd == t.stdout_fd) t.stdout_fd = -1 else t.stderr_fd = -1;
+            if (eof) {
+                _ = std.posix.system.close(pfd.fd);
+                if (pfd.fd == t.stdout_fd) t.stdout_fd = -1 else t.stderr_fd = -1;
+            }
         }
         return t.stdout_fd < 0 and t.stderr_fd < 0;
     }
 
     fn finishTask(self: *ShellRunner, t: *ShellTask) ShellCompletion {
-        const stdout = t.out.items;
-        const stderr = t.err.items;
-        const out_n = @min(stdout.len, self.comp_stdout.len);
-        const err_n = @min(stderr.len, self.comp_stderr.len);
-        @memcpy(self.comp_stdout[0..out_n], stdout[0..out_n]);
-        @memcpy(self.comp_stderr[0..err_n], stderr[0..err_n]);
+        // 动态完成缓冲（评审 P1-5）：按输出实际长度堆分配（上限 OUTPUT_MAX），
+        // 上一次的完成视图到此失效（契约：仅在下一次 pump 前有效）。
+        if (self.comp_buf) |b| self.gpa.free(b);
+        self.comp_buf = null;
+        const out_n = @min(t.out.items.len, OUTPUT_MAX);
+        const err_n = @min(t.err.items.len, OUTPUT_MAX);
+        var stdout_view: []const u8 = "";
+        var stderr_view: []const u8 = "";
+        if (self.gpa.alloc(u8, out_n + err_n)) |buf| {
+            @memcpy(buf[0..out_n], t.out.items[0..out_n]);
+            @memcpy(buf[out_n..][0..err_n], t.err.items[0..err_n]);
+            self.comp_buf = buf;
+            stdout_view = buf[0..out_n];
+            stderr_view = buf[out_n..][0..err_n];
+        } else |_| {} // OOM：退化为空视图（不崩；上层 Response 携带空输出）
         const id_n = t.id_len;
         @memcpy(self.comp_id[0..id_n], t.id[0..id_n]);
         const timed_out = t.timed_out;
@@ -269,8 +328,8 @@ pub const ShellRunner = struct {
         self.completed += 1;
         return .{
             .id = self.comp_id[0..id_n],
-            .stdout = self.comp_stdout[0..out_n],
-            .stderr = self.comp_stderr[0..err_n],
+            .stdout = stdout_view,
+            .stderr = stderr_view,
             .exit_code = code,
             .timed_out = timed_out,
             .class = class,
@@ -316,10 +375,16 @@ pub const ShellRunner = struct {
             if (!t.active) continue;
             if (t.stdout_fd >= 0) _ = std.posix.system.close(t.stdout_fd);
             if (t.stderr_fd >= 0) _ = std.posix.system.close(t.stderr_fd);
-            _ = lx06.tryReap(t.pid);
+            // 阻塞收尸（评审 P1-4：killAll 后必须 waitpid 收尸，防僵尸；
+            // ECHILD（pump 已收）立即返回，绝不挂死）
+            lx06.reapBlocking(t.pid);
             t.out.deinit(self.gpa);
             t.err.deinit(self.gpa);
             t.* = .{};
+        }
+        if (self.comp_buf) |b| {
+            self.gpa.free(b);
+            self.comp_buf = null;
         }
     }
 };
@@ -439,6 +504,97 @@ test "stopTtsShell 无 tts 任务时返回 0" {
     var runner = ShellRunner.init(io, gpa);
     defer runner.deinit();
     try std.testing.expectEqual(@as(usize, 0), stopTtsShell(&runner));
+}
+
+test "孙进程占管：主 sh 退出后宽限杀组回收，不永久泄漏槽位/fd（P0-3 回归）" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var runner = ShellRunner.init(io, gpa);
+    defer runner.deinit();
+
+    // 后台 sleep 继承 stdout/stderr 管道写端：主 sh 立即 exit 0，管道
+    // 迟迟不 EOF——老实现该任务永不完成（槽位/fd 永久泄漏）。
+    _ = try runner.submit("orphan-1", "sleep 10 & exit 0", null);
+
+    var completion: ?ShellCompletion = null;
+    var spins: usize = 0;
+    while (spins < 1200) : (spins += 1) { // 6s 预算 @5ms（PIPE_GRACE_MS=2s）
+        completion = runner.pump();
+        if (completion != null) break;
+        ox_sleep(5);
+    }
+    const c = completion orelse return error.OrphanPipeNotReclaimed;
+    try std.testing.expectEqualStrings("orphan-1", c.id);
+    try std.testing.expectEqual(@as(i32, 0), c.exit_code); // 主 sh 正常退出
+    try std.testing.expect(!c.timed_out); // 不是超时路径
+    try std.testing.expectEqual(@as(u64, 1), runner.completed);
+    try std.testing.expectEqual(@as(u64, 1), runner.pipe_reclaimed);
+}
+
+test "超 OUTPUT_MAX 输出继续读并丢弃：不阻塞子进程到超时（P0-3 回归）" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var runner = ShellRunner.init(io, gpa);
+    defer runner.deinit();
+
+    // 1MB stdout > 512KB 契约上限（head+tr 瞬时完成，不占 CPU 影响后续
+    // 线程类测试的时序）。老实现满 512KB 即停读 → 子进程写满 64KB 内核
+    // 管道阻塞 → 10s 超时杀组（timed_out）。修复后持续读并丢弃，脚本
+    // 跑完即完成。
+    _ = try runner.submit("bigout-1", "head -c 1048576 /dev/zero | tr '\\0' x", null);
+
+    var completion: ?ShellCompletion = null;
+    var spins: usize = 0;
+    while (spins < 2400) : (spins += 1) { // 12s 预算 @5ms
+        completion = runner.pump();
+        if (completion != null) break;
+        ox_sleep(5);
+    }
+    const c = completion orelse return error.BigOutputDidNotComplete;
+    try std.testing.expect(!c.timed_out); // 关键：不是超时路径
+    try std.testing.expectEqual(@as(i32, 0), c.exit_code);
+    try std.testing.expectEqual(OUTPUT_MAX, c.stdout.len); // 恰好截到契约上限
+    // 丢读计数证据：产物 2.4MB >> 512KB 且未超时，说明读从未停
+    try std.testing.expectEqual(@as(u64, 0), runner.timed_out_count);
+}
+
+test "完成事件动态缓冲：stdout 超 8192B 不再被静态缓冲截断（P1-5 回归）" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var runner = ShellRunner.init(io, gpa);
+    defer runner.deinit();
+
+    // 12KB 'x' > 旧 comp_stdout 8192B（head+tr 瞬时完成）
+    _ = try runner.submit("wide-1", "head -c 12000 /dev/zero | tr '\\0' x", null);
+
+    var completion: ?ShellCompletion = null;
+    var spins: usize = 0;
+    while (spins < 1200) : (spins += 1) {
+        completion = runner.pump();
+        if (completion != null) break;
+        ox_sleep(5);
+    }
+    const c = completion orelse return error.WideOutputDidNotComplete;
+    try std.testing.expect(c.stdout.len > 8192);
+    try std.testing.expect(c.stdout[c.stdout.len - 1] == 'x'); // 尾部数据未丢
+    // testing.allocator 在 deinit 时校验 comp_buf 已释放（泄漏即报错）
+}
+
+test "deinit：killAll 后阻塞收尸无僵尸残留（P1-4 回归）" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var runner = ShellRunner.init(io, gpa);
+
+    const idx = try runner.submit("zomb-1", "sleep 30", null);
+    const pid = runner.tasks[idx].pid;
+    ox_sleep(30); // 等子进程真正起来
+    runner.deinit();
+
+    // 已被阻塞 waitpid 收掉：再 waitpid(WNOHANG) 应得 ECHILD（rc < 0）；
+    // 若残留僵尸则返回 pid 本身（rc == pid）——断言收尸确实发生。
+    var st: c_int = 0;
+    const rc = std.c.waitpid(pid, &st, std.c.W.NOHANG);
+    try std.testing.expect(rc < 0);
 }
 
 /// 测试用毫秒睡眠（0.17 无 std.Thread.sleep，走 Io.Timeout.sleep）。

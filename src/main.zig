@@ -425,13 +425,20 @@ fn runMain(init: std.process.Init) !void {
     //   std.Thread.spawn 起独立线程（ReconnectDriver 退避重连 + Bridge 9 命令
     //   RPC 服务端角色 + watcher 三件套 + RecordUplink 分块上行）；
     //   主循环只走原子命令与 SPSC 环（pushRecordPcm / readPlayPcm），热路径无锁。
+    // init 失败路径（评审 P0-2）：完整 defer（shutdown/deinitBacking/destroy）
+    // 绝不能在 `try ox_rt.init` 之前挂——init OOM 时对未初始化内存执行
+    // join/释放野指针。改为 init 前仅 errdefer destroy（配合 init 内部的
+    // errdefer free 环缓冲），init 成功后再挂完整 defer。
     var ox_rt = try gpa.create(ox_runtime_mod.OxRuntime);
+    var ox_rt_inited = false;
+    errdefer if (!ox_rt_inited) gpa.destroy(ox_rt);
+    try ox_rt.init(io, gpa);
+    ox_rt_inited = true;
     defer {
         ox_rt.shutdown();
         ox_rt.deinitBacking();
         gpa.destroy(ox_rt);
     }
-    try ox_rt.init(io, gpa);
     ox_rt.exec_shell = true; // 真机：run_shell 真起子进程（停止脚本/系统联控）
     ox_rt.applyConfig(io, &cfg);
     try ox_rt.start();
@@ -502,6 +509,7 @@ fn runMain(init: std.process.Init) !void {
     var dec_total_ms: u64 = 0;
     var kws_steps: u64 = 0;
     var play_gen: u32 = 0; // ox play 流的 AplayPlayer 播放代（start 时取，interrupt 后作废）
+    var applied_play_rate: u32 = 0; // 当前 aplay 已对齐的采样率（变化即重启，评审 P1-7）
     var play_read_buf: [4096]u8 = undefined; // play 环 → AplayPlayer 读出段
     var play_scratch: [2048]i16 = undefined; // writePcmS16 软限幅 scratch
 
@@ -716,9 +724,22 @@ fn runMain(init: std.process.Init) !void {
         if (ox_rt.media_stop_request.swap(false, .acq_rel)) {
             _ = aplay.interrupt();
         }
+        // 采样率变化重启 aplay（评审 P1-7：连续 start_play 换采样率而无
+        // stop_play 边沿时，playing 不翻转、rate 已变——须主动重启对齐）
+        const want_rate = ox_rt.play_rate.load(.acquire);
+        if (aplay.playing.load(.acquire) and want_rate != applied_play_rate) {
+            _ = aplay.interrupt();
+            log.print("[ox] play 采样率变化 {d} -> {d}：重启 aplay\n", .{ applied_play_rate, want_rate });
+        }
+        // 仅在 play_active 且需播时起 aplay；透传完整 AudioConfig（评审 P1-7）
         if (!aplay.playing.load(.acquire)) {
             if (ox_rt.play_active.load(.acquire) and ox_rt.playHasData()) {
-                aplay.cfg.sample_rate = ox_rt.play_rate.load(.acquire);
+                aplay.cfg.sample_rate = want_rate;
+                aplay.cfg.channels = ox_rt.play_channels.load(.acquire);
+                aplay.cfg.bits_per_sample = ox_rt.play_bits.load(.acquire);
+                aplay.cfg.period_size = ox_rt.play_period.load(.acquire);
+                aplay.cfg.buffer_size = ox_rt.play_buffer.load(.acquire);
+                applied_play_rate = want_rate;
                 aplay.start(io) catch {};
                 play_gen = aplay.generation.load(.acquire);
             }

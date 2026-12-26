@@ -148,6 +148,9 @@ pub fn encodeWsClientFrame(
 }
 
 /// 解码完整单帧（返回消耗字节数与帧视图；若带 mask 就地解掩码）。
+/// `plen` 先判上界：防伪造 64 位长度做 `pos + len` 溢出/超额分配（评审 P2-11）。
+pub const MAX_WS_PAYLOAD: u64 = 16 * 1024 * 1024;
+
 pub fn decodeWsFrame(buf: []u8) !struct { frame: WsFrame, consumed: usize } {
     if (buf.len < 2) return error.IncompleteFrame;
     const fin = (buf[0] & 0x80) != 0;
@@ -164,6 +167,7 @@ pub fn decodeWsFrame(buf: []u8) !struct { frame: WsFrame, consumed: usize } {
         plen = std.mem.readInt(u64, buf[pos..][0..8], .big);
         pos += 8;
     }
+    if (plen > MAX_WS_PAYLOAD) return error.FrameTooLarge;
     var mask_key: [4]u8 = .{ 0, 0, 0, 0 };
     if (masked) {
         if (buf.len < pos + 4) return error.IncompleteFrame;
@@ -217,32 +221,75 @@ pub fn formatUuidV4(seed: u64, out: *[36]u8) []const u8 {
     return out[0..36];
 }
 
+/// JSON 字符串字面量转义写入（id/msg/keyword 等插值域，评审 P1-9：含引号/
+/// 反斜杠/控制字符的插值原样 `{s}` 进串会产出非法 JSON）。
+pub fn writeJsonStr(w: *std.Io.Writer, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => if (c < 0x20) {
+                try w.print("\\u{x:0>4}", .{c});
+            } else {
+                try w.writeByte(c);
+            },
+        }
+    }
+    try w.writeByte('"');
+}
+
 pub fn encodeResponseOk(id: []const u8, out: []u8) ![]const u8 {
-    return std.fmt.bufPrint(out, "{{\"Response\":{{\"id\":\"{s}\",\"code\":0,\"msg\":\"success\"}}}}", .{id});
+    var fbs = std.Io.Writer.fixed(out);
+    const w = &fbs;
+    try w.writeAll("{\"Response\":{\"id\":");
+    try writeJsonStr(w, id);
+    try w.writeAll(",\"code\":0,\"msg\":\"success\"}}");
+    return out[0..fbs.end];
 }
 
 pub fn encodeResponseErr(id: []const u8, msg: []const u8, out: []u8) ![]const u8 {
-    return std.fmt.bufPrint(out, "{{\"Response\":{{\"id\":\"{s}\",\"code\":-1,\"msg\":\"{s}\"}}}}", .{ id, msg });
+    var fbs = std.Io.Writer.fixed(out);
+    const w = &fbs;
+    try w.writeAll("{\"Response\":{\"id\":");
+    try writeJsonStr(w, id);
+    try w.writeAll(",\"code\":-1,\"msg\":");
+    try writeJsonStr(w, msg);
+    try w.writeAll("}}");
+    return out[0..fbs.end];
 }
 
 pub fn encodeResponseDataRaw(id: []const u8, raw_json_data: []const u8, out: []u8) ![]const u8 {
-    return std.fmt.bufPrint(out, "{{\"Response\":{{\"id\":\"{s}\",\"data\":{s}}}}}", .{ id, raw_json_data });
+    var fbs = std.Io.Writer.fixed(out);
+    const w = &fbs;
+    try w.writeAll("{\"Response\":{\"id\":");
+    try writeJsonStr(w, id);
+    try w.print(",\"data\":{s}}}}}", .{raw_json_data});
+    return out[0..fbs.end];
 }
 
 pub fn encodeEventKws(id: []const u8, keyword: []const u8, out: []u8) ![]const u8 {
-    return std.fmt.bufPrint(
-        out,
-        "{{\"Event\":{{\"id\":\"{s}\",\"event\":\"kws\",\"data\":{{\"Type\":\"Keyword\",\"Keyword\":\"{s}\"}}}}}}",
-        .{ id, keyword },
-    );
+    var fbs = std.Io.Writer.fixed(out);
+    const w = &fbs;
+    try w.writeAll("{\"Event\":{\"id\":");
+    try writeJsonStr(w, id);
+    try w.writeAll(",\"event\":\"kws\",\"data\":{\"Type\":\"Keyword\",\"Keyword\":");
+    try writeJsonStr(w, keyword);
+    try w.writeAll("}}}");
+    return out[0..fbs.end];
 }
 
 pub fn encodeEventPlaying(id: []const u8, st: PlayingState, out: []u8) ![]const u8 {
-    return std.fmt.bufPrint(
-        out,
-        "{{\"Event\":{{\"id\":\"{s}\",\"event\":\"playing\",\"data\":\"{s}\"}}}}",
-        .{ id, @tagName(st) },
-    );
+    var fbs = std.Io.Writer.fixed(out);
+    const w = &fbs;
+    try w.writeAll("{\"Event\":{\"id\":");
+    try writeJsonStr(w, id);
+    // @tagName 是受控枚举字面量（Playing/Paused/Idle），无需转义
+    try w.print(",\"event\":\"playing\",\"data\":\"{s}\"}}}}", .{@tagName(st)});
+    return out[0..fbs.end];
 }
 
 /// 编码 Stream（用于 WebSocket **Binary 帧**，内容是 JSON + base64 `bytes`，勘误 #7）。
@@ -256,11 +303,17 @@ pub fn encodeStreamJson(id: []const u8, tag: []const u8, raw_bytes: []const u8, 
     const b64 = try gpa.alloc(u8, b64_len);
     defer gpa.free(b64);
     _ = std.base64.standard.Encoder.encode(b64, raw_bytes);
-    return std.fmt.allocPrint(
-        gpa,
-        "{{\"id\":\"{s}\",\"tag\":\"{s}\",\"bytes\":\"{s}\"}}",
-        .{ id, tag, b64 },
-    );
+    // id/tag 走统一 JSON 转义（评审 P1-9）
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, "{\"id\":");
+    try appendJsonEscaped(&out, gpa, id);
+    try out.appendSlice(gpa, ",\"tag\":");
+    try appendJsonEscaped(&out, gpa, tag);
+    try out.appendSlice(gpa, ",\"bytes\":\"");
+    try out.appendSlice(gpa, b64);
+    try out.appendSlice(gpa, "\"}");
+    return out.toOwnedSlice(gpa);
 }
 
 pub const DecodedStream = struct {
@@ -360,7 +413,11 @@ pub fn dispatchRequest(io: ?std.Io, req_json: []const u8, gpa: std.mem.Allocator
         try appendJsonEscaped(&out_json, gpa, sr.stdout);
         try out_json.appendSlice(gpa, ",\"stderr\":");
         try appendJsonEscaped(&out_json, gpa, sr.stderr);
-        try out_json.print(gpa, ",\"exit_code\":{d}}}}}", .{sr.exit_code});
+        // Zig 格式串里 `}}` 转义为字面 `}`：data/Response/根三层闭合需 3 个
+        // `}`（{d} 收尾 1 个 + 6 个花括号字符，与 ox_rpc.sendShellResponse
+        // 同构）。此前漏第 3 个 `}`——输出 JSON 在 exit_code 后截断，对端
+        // json.Unmarshal 报 "unexpected end of JSON input"（评审 P0-1）。
+        try out_json.print(gpa, ",\"exit_code\":{d}}}}}}}", .{sr.exit_code});
         return .{ .response_json = try out_json.toOwnedSlice(gpa) };
     }
     if (std.mem.eql(u8, cmd, "stop_tts")) {
@@ -400,24 +457,26 @@ pub fn dispatchRequest(io: ?std.Io, req_json: []const u8, gpa: std.mem.Allocator
     return .{ .response_json = try gpa.dupe(u8, s) };
 }
 
-fn parseAudioConfig(val_opt: ?std.json.Value, default_rate: u32) AudioConfig {
+/// 从 payload Value 提取 AudioConfig（数值带上界防护，超界保留默认）。
+pub fn parseAudioConfig(val_opt: ?std.json.Value, default_rate: u32) AudioConfig {
     var ac = AudioConfig{ .sample_rate = default_rate };
     const v = val_opt orelse return ac;
     if (v != .object) return ac;
     const o = v.object;
-    if (o.get("channels")) |x| if (x == .integer and x.integer > 0) {
+    // 数值上界防护（评审 P2-11）：非法大数保留默认值，而非 @intCast 溢出 panic
+    if (o.get("channels")) |x| if (x == .integer and x.integer > 0 and x.integer <= std.math.maxInt(u16)) {
         ac.channels = @intCast(x.integer);
     };
-    if (o.get("bits_per_sample")) |x| if (x == .integer and x.integer > 0) {
+    if (o.get("bits_per_sample")) |x| if (x == .integer and x.integer > 0 and x.integer <= std.math.maxInt(u16)) {
         ac.bits_per_sample = @intCast(x.integer);
     };
-    if (o.get("sample_rate")) |x| if (x == .integer and x.integer > 0) {
+    if (o.get("sample_rate")) |x| if (x == .integer and x.integer > 0 and x.integer <= std.math.maxInt(u32)) {
         ac.sample_rate = @intCast(x.integer);
     };
-    if (o.get("period_size")) |x| if (x == .integer and x.integer > 0) {
+    if (o.get("period_size")) |x| if (x == .integer and x.integer > 0 and x.integer <= std.math.maxInt(u32)) {
         ac.period_size = @intCast(x.integer);
     };
-    if (o.get("buffer_size")) |x| if (x == .integer and x.integer > 0) {
+    if (o.get("buffer_size")) |x| if (x == .integer and x.integer > 0 and x.integer <= std.math.maxInt(u32)) {
         ac.buffer_size = @intCast(x.integer);
     };
     return ac;
@@ -656,4 +715,99 @@ test "checkSwitchInstruction 回归：两个汉字服务器的切换词不被字
     // 全角逗号分隔的第二个关键词完整可命中
     try std.testing.expect(c.checkSwitchInstruction("请帮我切换到书房模式"));
     try std.testing.expectEqualStrings("ws://192.168.1.10:4399", c.activeUrl());
+}
+
+test "dispatchRequest run_shell 真执行路径输出合法 JSON（std.json 往返，P0-1 回归）" {
+    const gpa = std.testing.allocator;
+    // 真 shell 路径（io != null）：老代码格式串漏第 3 个 `}`，输出在
+    // exit_code 后截断——std.json 解析必失败
+    var r = try dispatchRequest(
+        std.testing.io,
+        "{\"Request\":{\"id\":\"rs-1\",\"command\":\"run_shell\",\"payload\":\"echo p0fix\"}}",
+        gpa,
+    );
+    defer r.deinit(gpa);
+    try std.testing.expect(std.mem.endsWith(u8, r.response_json, "}}}"));
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r.response_json, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value == .object);
+    const resp = parsed.value.object.get("Response").?;
+    try std.testing.expectEqualStrings("rs-1", resp.object.get("id").?.string);
+    const data = resp.object.get("data").?.object;
+    try std.testing.expect(std.mem.indexOf(u8, data.get("stdout").?.string, "p0fix") != null);
+    try std.testing.expectEqual(@as(i64, 0), data.get("exit_code").?.integer);
+
+    // 空 shell 路径（io == null）同做往返校验
+    var r2 = try dispatchRequest(null, "{\"Request\":{\"id\":\"rs-2\",\"command\":\"run_shell\",\"payload\":\"x\"}}", gpa);
+    defer r2.deinit(gpa);
+    const parsed2 = try std.json.parseFromSlice(std.json.Value, gpa, r2.response_json, .{});
+    defer parsed2.deinit();
+    const resp2 = parsed2.value.object.get("Response").?;
+    try std.testing.expectEqualStrings("rs-2", resp2.object.get("id").?.string);
+    try std.testing.expectEqual(@as(i64, 0), resp2.object.get("data").?.object.get("exit_code").?.integer);
+}
+
+test "Response/Event 编码器插值统一 JSON 转义（P1-9 回归）" {
+    const gpa = std.testing.allocator;
+    var buf: [256]u8 = undefined;
+
+    // id/msg 含引号、反斜杠、换行：老代码 {s} 直插产出非法 JSON
+    const j_err = try encodeResponseErr("i\"d", "ms\"g\\x\ny", &buf);
+    const p1 = try std.json.parseFromSlice(std.json.Value, gpa, j_err, .{});
+    defer p1.deinit();
+    const resp = p1.value.object.get("Response").?;
+    try std.testing.expectEqualStrings("i\"d", resp.object.get("id").?.string);
+    try std.testing.expectEqualStrings("ms\"g\\x\ny", resp.object.get("msg").?.string);
+    try std.testing.expectEqual(@as(i64, -1), resp.object.get("code").?.integer);
+
+    const j_kws = try encodeEventKws("id1", "唤\"醒\\词", &buf);
+    const p2 = try std.json.parseFromSlice(std.json.Value, gpa, j_kws, .{});
+    defer p2.deinit();
+    const ev = p2.value.object.get("Event").?;
+    try std.testing.expectEqualStrings("kws", ev.object.get("event").?.string);
+    try std.testing.expectEqualStrings("唤\"醒\\词", ev.object.get("data").?.object.get("Keyword").?.string);
+
+    const j_ok = try encodeResponseOk("plain", &buf);
+    const p3 = try std.json.parseFromSlice(std.json.Value, gpa, j_ok, .{});
+    defer p3.deinit();
+    try std.testing.expectEqual(@as(i64, 0), p3.value.object.get("Response").?.object.get("code").?.integer);
+
+    // Stream 编码器 id/tag 转义往返
+    const j_stream = try encodeStreamJson("i\"d", "ta\"g", &[_]u8{ 1, 2 }, gpa);
+    defer gpa.free(j_stream);
+    const p4 = try std.json.parseFromSlice(std.json.Value, gpa, j_stream, .{});
+    defer p4.deinit();
+    try std.testing.expectEqualStrings("i\"d", p4.value.object.get("id").?.string);
+    try std.testing.expectEqualStrings("ta\"g", p4.value.object.get("tag").?.string);
+}
+
+test "decodeWsFrame 巨型 plen 上界防护（P2-11 回归）" {
+    // 伪造 64 位长度 2^40：先于 IncompleteFrame/溢出报 FrameTooLarge
+    var frame: [10]u8 = undefined;
+    frame[0] = 0x82;
+    frame[1] = 0x80 | 127;
+    var huge: u64 = 1 << 40;
+    std.mem.writeInt(u64, frame[2..10], huge, .big);
+    try std.testing.expectError(error.FrameTooLarge, decodeWsFrame(&frame));
+    huge = 4;
+    std.mem.writeInt(u64, frame[2..10], huge, .big);
+    try std.testing.expectError(error.IncompleteFrame, decodeWsFrame(&frame));
+}
+
+test "parseAudioConfig 数值上界防护（P2-11 回归）" {
+    // 非法大数（超 u16/u32）保留默认值，不 panic
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        std.testing.allocator,
+        "{\"channels\":70000,\"bits_per_sample\":99999,\"sample_rate\":5000000000,\"period_size\":4294967296,\"buffer_size\":3}",
+        .{},
+    );
+    defer parsed.deinit();
+    const ac = parseAudioConfig(parsed.value, 24000);
+    try std.testing.expectEqual(@as(u16, 1), ac.channels);
+    try std.testing.expectEqual(@as(u16, 16), ac.bits_per_sample);
+    try std.testing.expectEqual(@as(u32, 24000), ac.sample_rate);
+    try std.testing.expectEqual(@as(u32, 320), ac.period_size);
+    try std.testing.expectEqual(@as(u32, 3), ac.buffer_size);
 }

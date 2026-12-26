@@ -410,7 +410,11 @@ fn buildStatusJson(io: std.Io, state: *SharedState, out: []u8) ![]const u8 {
             if (m.ox_recording) "true" else "false",
         },
     );
-    try writeJsonStr(w, m.ox_url_buf[0..m.ox_url_len]);
+    // ox_url 输出脱敏（评审 P2-11）：剥掉 query 里的 Basic Auth 凭据
+    // （ws://host:port/?u=admin&p=secret → ws://host:port/）
+    var ox_url_view: []const u8 = m.ox_url_buf[0..m.ox_url_len];
+    if (std.mem.indexOfScalar(u8, ox_url_view, '?')) |qi| ox_url_view = ox_url_view[0..qi];
+    try writeJsonStr(w, ox_url_view);
     try w.print(
         "\",\"ox_backoff_ms\":{d},\"ox_reconnects\":{d},\"ox_record_frames\":{d},\"ox_play_frames\":{d}}}",
         .{ m.ox_backoff_ms, m.ox_reconnects, m.ox_record_frames, m.ox_play_frames },
@@ -498,26 +502,7 @@ fn handleSaveConfig(io: std.Io, state: *SharedState, body: []const u8, out: []u8
         const val = urlDecodeInto(raw_v, pool[pool_pos..]) catch continue;
         pool_pos += val.len;
 
-        if (std.mem.eql(u8, k, "api_key")) cfg.doubao_api_key = val
-        else if (std.mem.eql(u8, k, "app_key")) cfg.doubao_appkey = val
-        else if (std.mem.eql(u8, k, "voice")) cfg.doubao_voice = val
-        else if (std.mem.eql(u8, k, "bot_name")) cfg.doubao_bot_name = val
-        else if (std.mem.eql(u8, k, "system_role")) cfg.doubao_system_role = val
-        else if (std.mem.eql(u8, k, "speaking_style")) cfg.doubao_speaking_style = val
-        else if (std.mem.eql(u8, k, "websearch_api_key")) cfg.doubao_websearch_api_key = val
-        else if (std.mem.eql(u8, k, "end_smooth_window_ms")) cfg.doubao_end_smooth_window_ms = std.fmt.parseInt(u32, val, 10) catch cfg.doubao_end_smooth_window_ms
-        else if (std.mem.eql(u8, k, "s32_shift")) cfg.s32_shift = std.fmt.parseInt(u5, val, 10) catch cfg.s32_shift
-        else if (std.mem.eql(u8, k, "kws_agc")) cfg.kws_agc = isTruthy(val)
-        else if (std.mem.eql(u8, k, "kws_threshold")) cfg.kws_threshold = std.fmt.parseFloat(f32, val) catch cfg.kws_threshold
-        else if (std.mem.eql(u8, k, "kws_score")) cfg.kws_score = std.fmt.parseFloat(f32, val) catch cfg.kws_score
-        else if (std.mem.eql(u8, k, "exit_playback_threshold")) cfg.exit_playback_threshold = std.fmt.parseFloat(f32, val) catch cfg.exit_playback_threshold
-        else if (std.mem.eql(u8, k, "say_hello")) cfg.say_hello = val
-        else if (std.mem.eql(u8, k, "keywords")) cfg.keywords = val
-        else if (std.mem.eql(u8, k, "playback_gain")) cfg.playback_gain = std.fmt.parseFloat(f32, val) catch cfg.playback_gain
-        else if (std.mem.eql(u8, k, "idle_seconds")) cfg.idle_seconds = std.fmt.parseInt(u32, val, 10) catch cfg.idle_seconds
-        else if (std.mem.eql(u8, k, "smart_turn")) cfg.smart_turn = isTruthy(val)
-        else if (std.mem.eql(u8, k, "smart_turn_complete_ms")) cfg.smart_turn_complete_ms = std.fmt.parseInt(u32, val, 10) catch cfg.smart_turn_complete_ms
-        else if (std.mem.eql(u8, k, "servers")) {
+        if (std.mem.eql(u8, k, "api_key")) cfg.doubao_api_key = val else if (std.mem.eql(u8, k, "app_key")) cfg.doubao_appkey = val else if (std.mem.eql(u8, k, "voice")) cfg.doubao_voice = val else if (std.mem.eql(u8, k, "bot_name")) cfg.doubao_bot_name = val else if (std.mem.eql(u8, k, "system_role")) cfg.doubao_system_role = val else if (std.mem.eql(u8, k, "speaking_style")) cfg.doubao_speaking_style = val else if (std.mem.eql(u8, k, "websearch_api_key")) cfg.doubao_websearch_api_key = val else if (std.mem.eql(u8, k, "end_smooth_window_ms")) cfg.doubao_end_smooth_window_ms = std.fmt.parseInt(u32, val, 10) catch cfg.doubao_end_smooth_window_ms else if (std.mem.eql(u8, k, "s32_shift")) cfg.s32_shift = std.fmt.parseInt(u5, val, 10) catch cfg.s32_shift else if (std.mem.eql(u8, k, "kws_agc")) cfg.kws_agc = isTruthy(val) else if (std.mem.eql(u8, k, "kws_threshold")) cfg.kws_threshold = std.fmt.parseFloat(f32, val) catch cfg.kws_threshold else if (std.mem.eql(u8, k, "kws_score")) cfg.kws_score = std.fmt.parseFloat(f32, val) catch cfg.kws_score else if (std.mem.eql(u8, k, "exit_playback_threshold")) cfg.exit_playback_threshold = std.fmt.parseFloat(f32, val) catch cfg.exit_playback_threshold else if (std.mem.eql(u8, k, "say_hello")) cfg.say_hello = val else if (std.mem.eql(u8, k, "keywords")) cfg.keywords = val else if (std.mem.eql(u8, k, "playback_gain")) cfg.playback_gain = std.fmt.parseFloat(f32, val) catch cfg.playback_gain else if (std.mem.eql(u8, k, "idle_seconds")) cfg.idle_seconds = std.fmt.parseInt(u32, val, 10) catch cfg.idle_seconds else if (std.mem.eql(u8, k, "smart_turn")) cfg.smart_turn = isTruthy(val) else if (std.mem.eql(u8, k, "smart_turn_complete_ms")) cfg.smart_turn_complete_ms = std.fmt.parseInt(u32, val, 10) catch cfg.smart_turn_complete_ms else if (std.mem.eql(u8, k, "servers")) {
             cfg.open_xiaoai_server_count = 0;
             var it = std.mem.tokenizeAny(u8, val, ", ");
             while (it.next()) |u| {
@@ -526,13 +511,7 @@ fn handleSaveConfig(io: std.Io, state: *SharedState, body: []const u8, out: []u8
                     cfg.open_xiaoai_server_count += 1;
                 }
             }
-        } else if (std.mem.eql(u8, k, "switch")) cfg.switch_mode = isTruthy(val)
-        else if (std.mem.eql(u8, k, "switch_keywords")) cfg.switch_keywords = val
-        else if (std.mem.eql(u8, k, "voiceprint_enabled")) cfg.voiceprint_enabled = isTruthy(val)
-        else if (std.mem.eql(u8, k, "voiceprint_threshold")) cfg.voiceprint_threshold = std.fmt.parseFloat(f32, val) catch cfg.voiceprint_threshold
-        else if (std.mem.eql(u8, k, "voiceprint_auto_prompt")) cfg.voiceprint_auto_prompt = isTruthy(val)
-        else if (std.mem.eql(u8, k, "web_port")) cfg.web_port = std.fmt.parseInt(u16, val, 10) catch cfg.web_port
-        else if (std.mem.eql(u8, k, "web_password")) cfg.web_password = val;
+        } else if (std.mem.eql(u8, k, "switch")) cfg.switch_mode = isTruthy(val) else if (std.mem.eql(u8, k, "switch_keywords")) cfg.switch_keywords = val else if (std.mem.eql(u8, k, "voiceprint_enabled")) cfg.voiceprint_enabled = isTruthy(val) else if (std.mem.eql(u8, k, "voiceprint_threshold")) cfg.voiceprint_threshold = std.fmt.parseFloat(f32, val) catch cfg.voiceprint_threshold else if (std.mem.eql(u8, k, "voiceprint_auto_prompt")) cfg.voiceprint_auto_prompt = isTruthy(val) else if (std.mem.eql(u8, k, "web_port")) cfg.web_port = std.fmt.parseInt(u16, val, 10) catch cfg.web_port else if (std.mem.eql(u8, k, "web_password")) cfg.web_password = val;
     }
 
     cfg.validate() catch |err| {
@@ -629,9 +608,7 @@ fn handleEnrollVoiceprint(io: std.Io, state: *SharedState, body: []const u8, out
         const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
         const k = pair[0..eq];
         const v = pair[eq + 1 ..];
-        if (std.mem.eql(u8, k, "name")) name = urlDecodeInto(v, &name_buf) catch ""
-        else if (std.mem.eql(u8, k, "group")) group_s = urlDecodeInto(v, &group_buf) catch "unknown"
-        else if (std.mem.eql(u8, k, "prompt")) prompt = urlDecodeInto(v, &prompt_buf) catch "";
+        if (std.mem.eql(u8, k, "name")) name = urlDecodeInto(v, &name_buf) catch "" else if (std.mem.eql(u8, k, "group")) group_s = urlDecodeInto(v, &group_buf) catch "unknown" else if (std.mem.eql(u8, k, "prompt")) prompt = urlDecodeInto(v, &prompt_buf) catch "";
     }
     if (name.len == 0) return "{\"ok\":false,\"error\":\"请填写成员姓名\"}";
 

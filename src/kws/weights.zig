@@ -101,10 +101,10 @@ pub const Weights = struct {
             w.records[i] = .{
                 .name = w.names[noff .. noff + nlen],
                 .dtype = dtype,
-                .ndim = std.mem.readInt(u32, blob[base + 12..][0..4], .little),
+                .ndim = std.mem.readInt(u32, blob[base + 12 ..][0..4], .little),
                 .dims = dims,
-                .offset = std.mem.readInt(u64, blob[base + 40..][0..8], .little),
-                .size = std.mem.readInt(u64, blob[base + 48..][0..8], .little),
+                .offset = std.mem.readInt(u64, blob[base + 40 ..][0..8], .little),
+                .size = std.mem.readInt(u64, blob[base + 48 ..][0..8], .little),
             };
         }
         return w;

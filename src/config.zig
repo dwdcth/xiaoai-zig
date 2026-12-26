@@ -112,38 +112,15 @@ pub const Config = struct {
             }
 
             if (std.mem.eql(u8, section, "realtime")) {
-                if (std.mem.eql(u8, key, "protocol")) cfg.doubao_protocol = val
-                else if (std.mem.eql(u8, key, "url")) cfg.doubao_url = val
-                else if (std.mem.eql(u8, key, "api_key")) cfg.doubao_api_key = val
-                else if (std.mem.eql(u8, key, "app_key")) cfg.doubao_appkey = val
-                else if (std.mem.eql(u8, key, "voice")) cfg.doubao_voice = val
-                else if (std.mem.eql(u8, key, "bot_name")) cfg.doubao_bot_name = val
-                else if (std.mem.eql(u8, key, "system_role")) cfg.doubao_system_role = val
-                else if (std.mem.eql(u8, key, "speaking_style")) cfg.doubao_speaking_style = val
-                else if (std.mem.eql(u8, key, "ca_cert")) cfg.ca_cert_path = val;
+                if (std.mem.eql(u8, key, "protocol")) cfg.doubao_protocol = val else if (std.mem.eql(u8, key, "url")) cfg.doubao_url = val else if (std.mem.eql(u8, key, "api_key")) cfg.doubao_api_key = val else if (std.mem.eql(u8, key, "app_key")) cfg.doubao_appkey = val else if (std.mem.eql(u8, key, "voice")) cfg.doubao_voice = val else if (std.mem.eql(u8, key, "bot_name")) cfg.doubao_bot_name = val else if (std.mem.eql(u8, key, "system_role")) cfg.doubao_system_role = val else if (std.mem.eql(u8, key, "speaking_style")) cfg.doubao_speaking_style = val else if (std.mem.eql(u8, key, "ca_cert")) cfg.ca_cert_path = val;
             } else if (std.mem.eql(u8, section, "realtime.o2")) {
-                if (std.mem.eql(u8, key, "voice")) cfg.doubao_voice = val
-                else if (std.mem.eql(u8, key, "end_smooth_window_ms")) cfg.doubao_end_smooth_window_ms = try std.fmt.parseInt(u32, val, 10)
-                else if (std.mem.eql(u8, key, "websearch_api_key")) cfg.doubao_websearch_api_key = val
-                else if (std.mem.eql(u8, key, "websearch_type")) cfg.doubao_websearch_type = val;
+                if (std.mem.eql(u8, key, "voice")) cfg.doubao_voice = val else if (std.mem.eql(u8, key, "end_smooth_window_ms")) cfg.doubao_end_smooth_window_ms = try std.fmt.parseInt(u32, val, 10) else if (std.mem.eql(u8, key, "websearch_api_key")) cfg.doubao_websearch_api_key = val else if (std.mem.eql(u8, key, "websearch_type")) cfg.doubao_websearch_type = val;
             } else if (std.mem.eql(u8, section, "wakeup")) {
-                if (std.mem.eql(u8, key, "kws_agc")) cfg.kws_agc = parseBool(val)
-                else if (std.mem.eql(u8, key, "say_hello")) cfg.say_hello = val
-                else if (std.mem.eql(u8, key, "keywords")) cfg.keywords = val
-                else if (std.mem.eql(u8, key, "keywords_file")) cfg.keywords_file = val
-                else if (std.mem.eql(u8, key, "s32_shift")) cfg.s32_shift = try std.fmt.parseInt(u5, val, 10)
-                else if (std.mem.eql(u8, key, "kws_threshold")) cfg.kws_threshold = try std.fmt.parseFloat(f32, val)
-                else if (std.mem.eql(u8, key, "kws_score")) cfg.kws_score = try std.fmt.parseFloat(f32, val)
-                else if (std.mem.eql(u8, key, "exit_playback_threshold")) cfg.exit_playback_threshold = try std.fmt.parseFloat(f32, val)
-                else if (std.mem.eql(u8, key, "weights_path")) cfg.weights_path = val
-                else if (std.mem.eql(u8, key, "graph_path")) cfg.graph_path = val;
+                if (std.mem.eql(u8, key, "kws_agc")) cfg.kws_agc = parseBool(val) else if (std.mem.eql(u8, key, "say_hello")) cfg.say_hello = val else if (std.mem.eql(u8, key, "keywords")) cfg.keywords = val else if (std.mem.eql(u8, key, "keywords_file")) cfg.keywords_file = val else if (std.mem.eql(u8, key, "s32_shift")) cfg.s32_shift = try std.fmt.parseInt(u5, val, 10) else if (std.mem.eql(u8, key, "kws_threshold")) cfg.kws_threshold = try std.fmt.parseFloat(f32, val) else if (std.mem.eql(u8, key, "kws_score")) cfg.kws_score = try std.fmt.parseFloat(f32, val) else if (std.mem.eql(u8, key, "exit_playback_threshold")) cfg.exit_playback_threshold = try std.fmt.parseFloat(f32, val) else if (std.mem.eql(u8, key, "weights_path")) cfg.weights_path = val else if (std.mem.eql(u8, key, "graph_path")) cfg.graph_path = val;
             } else if (std.mem.eql(u8, section, "conversation")) {
-                if (std.mem.eql(u8, key, "idle_seconds")) cfg.idle_seconds = try std.fmt.parseInt(u32, val, 10)
-                else if (std.mem.eql(u8, key, "smart_turn")) cfg.smart_turn = parseBool(val)
-                else if (std.mem.eql(u8, key, "smart_turn_complete_ms")) cfg.smart_turn_complete_ms = try std.fmt.parseInt(u32, val, 10);
+                if (std.mem.eql(u8, key, "idle_seconds")) cfg.idle_seconds = try std.fmt.parseInt(u32, val, 10) else if (std.mem.eql(u8, key, "smart_turn")) cfg.smart_turn = parseBool(val) else if (std.mem.eql(u8, key, "smart_turn_complete_ms")) cfg.smart_turn_complete_ms = try std.fmt.parseInt(u32, val, 10);
             } else if (std.mem.eql(u8, section, "audio")) {
-                if (std.mem.eql(u8, key, "alsa_device")) cfg.alsa_device = val
-                else if (std.mem.eql(u8, key, "playback_gain")) cfg.playback_gain = try std.fmt.parseFloat(f32, val);
+                if (std.mem.eql(u8, key, "alsa_device")) cfg.alsa_device = val else if (std.mem.eql(u8, key, "playback_gain")) cfg.playback_gain = try std.fmt.parseFloat(f32, val);
             } else if (std.mem.eql(u8, section, "open_xiaoai")) {
                 if (std.mem.eql(u8, key, "server") or std.mem.eql(u8, key, "servers")) {
                     var it = std.mem.tokenizeAny(u8, val, ", ");
@@ -153,17 +130,11 @@ pub const Config = struct {
                             cfg.open_xiaoai_server_count += 1;
                         }
                     }
-                } else if (std.mem.eql(u8, key, "switch")) cfg.switch_mode = parseBool(val)
-                else if (std.mem.eql(u8, key, "switch_keywords")) cfg.switch_keywords = val;
+                } else if (std.mem.eql(u8, key, "switch")) cfg.switch_mode = parseBool(val) else if (std.mem.eql(u8, key, "switch_keywords")) cfg.switch_keywords = val;
             } else if (std.mem.eql(u8, section, "voiceprint")) {
-                if (std.mem.eql(u8, key, "enabled")) cfg.voiceprint_enabled = parseBool(val)
-                else if (std.mem.eql(u8, key, "file")) cfg.voiceprint_file = val
-                else if (std.mem.eql(u8, key, "threshold")) cfg.voiceprint_threshold = try std.fmt.parseFloat(f32, val)
-                else if (std.mem.eql(u8, key, "auto_prompt")) cfg.voiceprint_auto_prompt = parseBool(val);
+                if (std.mem.eql(u8, key, "enabled")) cfg.voiceprint_enabled = parseBool(val) else if (std.mem.eql(u8, key, "file")) cfg.voiceprint_file = val else if (std.mem.eql(u8, key, "threshold")) cfg.voiceprint_threshold = try std.fmt.parseFloat(f32, val) else if (std.mem.eql(u8, key, "auto_prompt")) cfg.voiceprint_auto_prompt = parseBool(val);
             } else if (std.mem.eql(u8, section, "web")) {
-                if (std.mem.eql(u8, key, "enabled")) cfg.web_enabled = parseBool(val)
-                else if (std.mem.eql(u8, key, "port")) cfg.web_port = try std.fmt.parseInt(u16, val, 10)
-                else if (std.mem.eql(u8, key, "password")) cfg.web_password = val;
+                if (std.mem.eql(u8, key, "enabled")) cfg.web_enabled = parseBool(val) else if (std.mem.eql(u8, key, "port")) cfg.web_port = try std.fmt.parseInt(u16, val, 10) else if (std.mem.eql(u8, key, "password")) cfg.web_password = val;
             }
         }
         try cfg.validate();

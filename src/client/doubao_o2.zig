@@ -102,12 +102,12 @@ pub fn encodeFrame(
 
     var p: usize = 0;
     out[p] = 0x11; // version=1, header_size=1*4B
-    out[p + 1] = (@as(u8, @intFromEnum(msg_type)) << 4) | 0x04; // flags=0x4 (has event)
-    out[p + 2] = (@as(u8, @intFromEnum(serialization)) << 4) | 0x00; // compression=none
+    out[p + 1] = (@as(u8, @backingInt(msg_type)) << 4) | 0x04; // flags=0x4 (has event)
+    out[p + 2] = (@as(u8, @backingInt(serialization)) << 4) | 0x00; // compression=none
     out[p + 3] = 0x00;
     p += 4;
 
-    std.mem.writeInt(u32, out[p..][0..4], @intFromEnum(event_id), .big);
+    std.mem.writeInt(u32, out[p..][0..4], @backingInt(event_id), .big);
     p += 4;
 
     if (need_sid) {
@@ -130,10 +130,10 @@ pub fn decodeFrame(data: []const u8) !DecodedFrame {
     const hdr_bytes: usize = @as(usize, data[0] & 0x0F) * 4;
     if (hdr_bytes < 4 or data.len < hdr_bytes) return error.BadHeader;
 
-    const msg_type: MessageType = @enumFromInt(@as(u4, @truncate(data[1] >> 4)));
+    const msg_type: MessageType = @fromBackingInt(@intCast(@as(u4, @truncate(data[1] >> 4))));
     const flags: u4 = @truncate(data[1] & 0x0F);
-    const serialization: Serialization = @enumFromInt(@as(u4, @truncate(data[2] >> 4)));
-    const compression: Compression = @enumFromInt(@as(u4, @truncate(data[2] & 0x0F)));
+    const serialization: Serialization = @fromBackingInt(@intCast(@as(u4, @truncate(data[2] >> 4))));
+    const compression: Compression = @fromBackingInt(@intCast(@as(u4, @truncate(data[2] & 0x0F))));
 
     var p: usize = hdr_bytes;
     var err_code: u32 = 0;
@@ -163,10 +163,10 @@ pub fn decodeFrame(data: []const u8) !DecodedFrame {
         p += 4;
     }
 
-    var event_id: EventId = @enumFromInt(0);
+    var event_id: EventId = @fromBackingInt(@intCast(0));
     if ((flags & 0x04) != 0) {
         if (p + 4 > data.len) return error.FrameTooShort;
-        event_id = @enumFromInt(std.mem.readInt(u32, data[p..][0..4], .big));
+        event_id = @fromBackingInt(@intCast(std.mem.readInt(u32, data[p..][0..4], .big)));
         p += 4;
     }
 
@@ -453,7 +453,7 @@ pub const Session = struct {
                 return .session_closed;
             },
             .connection_failed, .session_failed, .dialog_common_error => {
-                return .{ .err = @intFromEnum(f.event_id) };
+                return .{ .err = @backingInt(f.event_id) };
             },
             .asr_info => {
                 // 新一轮用户提问到达：解除取消围栏

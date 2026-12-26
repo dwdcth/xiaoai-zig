@@ -112,16 +112,25 @@ pub fn parseHandshakeResponse(buf: []const u8) !HandshakeInfo {
 // ---------------------------------------------------------------------------
 
 /// 构造客户端 → 服务端的 Request 信封（audit:97 `data.go:33-44`，payload omitempty）。
+/// id/command 走统一 JSON 转义（评审 P1-9）。
 pub fn encodeRequestJson(
     id: []const u8,
     command: []const u8,
     payload_json: ?[]const u8,
     out: []u8,
 ) ![]const u8 {
+    var fbs = std.Io.Writer.fixed(out);
+    const w = &fbs;
+    try w.writeAll("{\"Request\":{\"id\":");
+    try ox.writeJsonStr(w, id);
+    try w.writeAll(",\"command\":");
+    try ox.writeJsonStr(w, command);
     if (payload_json) |p| {
-        return std.fmt.bufPrint(out, "{{\"Request\":{{\"id\":\"{s}\",\"command\":\"{s}\",\"payload\":{s}}}}}", .{ id, command, p });
+        try w.print(",\"payload\":{s}}}}}", .{p});
+    } else {
+        try w.writeAll("}}");
     }
-    return std.fmt.bufPrint(out, "{{\"Request\":{{\"id\":\"{s}\",\"command\":\"{s}\"}}}}", .{ id, command });
+    return out[0..fbs.end];
 }
 
 /// 构造 Event 信封（audit:115 `data.go:65-93`；`data` 可为裸 JSON 字符串/对象）。
@@ -131,10 +140,18 @@ pub fn encodeEventJson(
     data_json: ?[]const u8,
     out: []u8,
 ) ![]const u8 {
+    var fbs = std.Io.Writer.fixed(out);
+    const w = &fbs;
+    try w.writeAll("{\"Event\":{\"id\":");
+    try ox.writeJsonStr(w, id);
+    try w.writeAll(",\"event\":");
+    try ox.writeJsonStr(w, event);
     if (data_json) |d| {
-        return std.fmt.bufPrint(out, "{{\"Event\":{{\"id\":\"{s}\",\"event\":\"{s}\",\"data\":{s}}}}}", .{ id, event, d });
+        try w.print(",\"data\":{s}}}}}", .{d});
+    } else {
+        try w.writeAll("}}");
     }
-    return std.fmt.bufPrint(out, "{{\"Event\":{{\"id\":\"{s}\",\"event\":\"{s}\"}}}}", .{ id, event });
+    return out[0..fbs.end];
 }
 
 /// 零分配提取 JSON 顶层简单字符串字段（`"key":"value"`，与 doubao_o2 同款策略）。
@@ -621,11 +638,13 @@ pub const Conn = struct {
             // 媒体动作真实执行）；未挂载时回落同步 dispatchRequest
             if (self.request_sink) |sink| {
                 sink(self.request_sink_ctx.?, self, payload);
-                return .{ .handled_request = .{
-                    .id = self.req_id_buf[0..self.req_id_len],
-                    .command = self.req_cmd_buf[0..self.req_cmd_len],
-                    .action = .none, // action 已由 Bridge 直接执行
-                } };
+                return .{
+                    .handled_request = .{
+                        .id = self.req_id_buf[0..self.req_id_len],
+                        .command = self.req_cmd_buf[0..self.req_cmd_len],
+                        .action = .none, // action 已由 Bridge 直接执行
+                    },
+                };
             }
             var r = try ox.dispatchRequest(
                 if (self.exec_shell) self.io else null,
@@ -646,15 +665,10 @@ pub const Conn = struct {
             @memcpy(self.resp_id_buf[0..self.resp_id_len], id[0..self.resp_id_len]);
             // 配对 pending（audit:109：无匹配 id 的响应直接丢弃）
             var matched = false;
-            if (id.len == 36) {
-                for (&self.pending) |*e| {
-                    if (e.active and !e.done and !e.timed_out and std.mem.eql(u8, id, &e.id)) {
-                        e.resp = try self.gpa.dupe(u8, payload);
-                        e.done = true;
-                        matched = true;
-                        break;
-                    }
-                }
+            if (self.matchPending(id)) |idx| {
+                self.pending[idx].resp = try self.gpa.dupe(u8, payload);
+                self.pending[idx].done = true;
+                matched = true;
             }
             return .{ .response = .{
                 .id = self.resp_id_buf[0..self.resp_id_len],
@@ -673,6 +687,20 @@ pub const Conn = struct {
     }
 
     // ---- pending RPC（先注册再发送，audit:108）----
+
+    /// Response → pending 配对：精确 id 匹配；兼容旧服务端固定回 "0" 的
+    /// 响应（评审 P2-11：id=="0" 时配对最早一笔等待中的调用）。
+    fn matchPending(self: *Conn, id: []const u8) ?usize {
+        for (&self.pending, 0..) |*e, i| {
+            if (e.active and !e.done and !e.timed_out and std.mem.eql(u8, id, &e.id)) return i;
+        }
+        if (std.mem.eql(u8, id, "0")) {
+            for (&self.pending, 0..) |*e, i| {
+                if (e.active and !e.done and !e.timed_out) return i;
+            }
+        }
+        return null;
+    }
 
     /// 发起一次 RPC：生成 UUID v4 id → **先**登记 pending 表 **再**写 socket
     /// （防快响应竞态，audit:108 `rpc.go:119-125`）。返回 pending 索引。
@@ -702,6 +730,9 @@ pub const Conn = struct {
             .deadline_ns = self.nowNs() + timeout_ms * std.time.ns_per_ms,
         };
         @memcpy(self.pending[idx].id[0..36], id[0..36]);
+        // 发送失败即清槽（评审 P2-11：errdefer 防 pending 槽位泄漏——
+        // 槽满错误 TooManyPendingRpcs 会随后所有 RPC 全部拒发）
+        errdefer self.pending[idx] = .{};
         // 2) 再发送
         var req_buf: [512]u8 = undefined;
         const req = try encodeRequestJson(self.pending[idx].id[0..36], command, payload_json, &req_buf);
@@ -814,7 +845,6 @@ pub fn backoffSleep(io: std.Io, ms: u32) void {
     t.sleep(io) catch {};
 }
 
-
 // ---------------------------------------------------------------------------
 // 单元测试：纯函数 + loopback mock 服务端全链路
 // ---------------------------------------------------------------------------
@@ -886,6 +916,53 @@ test "encodeRequestJson / encodeEventJson 信封形态" {
     );
 }
 
+test "encodeRequestJson / encodeEventJson 插值转义产出合法 JSON（P1-9 回归）" {
+    const gpa = std.testing.allocator;
+    var buf: [512]u8 = undefined;
+    const j = try encodeRequestJson("i\"d\\x", "cm\"d", null, &buf);
+    const p = try std.json.parseFromSlice(std.json.Value, gpa, j, .{});
+    defer p.deinit();
+    const req = p.value.object.get("Request").?;
+    try std.testing.expectEqualStrings("i\"d\\x", req.object.get("id").?.string);
+    try std.testing.expectEqualStrings("cm\"d", req.object.get("command").?.string);
+
+    const j2 = try encodeEventJson("e\"v", "instruction", "\"d\"", &buf);
+    const p2 = try std.json.parseFromSlice(std.json.Value, gpa, j2, .{});
+    defer p2.deinit();
+    try std.testing.expectEqualStrings("e\"v", p2.value.object.get("Event").?.object.get("id").?.string);
+}
+
+test "beginRemoteCall 发送失败 errdefer 清 pending 槽（P2-11 回归）" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var conn = Conn.init(io, gpa, 0xE11);
+    defer conn.deinit();
+    // 未连接：sendText → NotConnected，注册的 pending 槽必须被 errdefer 清掉
+    try std.testing.expectError(error.NotConnected, conn.beginRemoteCall("get_version", null, 1000));
+    try std.testing.expect(!conn.hasPendingRpc());
+}
+
+test "matchPending：精确 id 匹配 + 旧服务端 \"0\" 兼容（P2-11 回归）" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var conn = Conn.init(io, gpa, 0xE12);
+    defer conn.deinit();
+
+    // 手工登记一笔 pending（id 全 0 的 UUID 形态）
+    conn.pending[0] = .{ .active = true, .deadline_ns = 0 };
+    @memset(&conn.pending[0].id, '0');
+
+    // 精确匹配（36 个 '0'）
+    try std.testing.expectEqual(@as(?usize, 0), conn.matchPending(&conn.pending[0].id));
+    // 错误 id → null
+    try std.testing.expectEqual(@as(?usize, null), conn.matchPending("no-such-id-12345678901234567890ab"));
+    // 旧服务端固定回 "0"：配对最早等待中的调用
+    try std.testing.expectEqual(@as(?usize, 0), conn.matchPending("0"));
+    // 已完成/超时的槽不参与
+    conn.pending[0].done = true;
+    try std.testing.expectEqual(@as(?usize, null), conn.matchPending("0"));
+}
+
 test "jsonStringField 提取与缺失" {
     try std.testing.expectEqualStrings(
         "abc-123",
@@ -943,7 +1020,7 @@ pub const MockServer = struct {
     fn sendServerFrame(m: *MockServer, st: std.Io.net.Stream, opcode: ox.WsOpcode, payload: []const u8) !void {
         var hdr: [10]u8 = undefined;
         var hlen: usize = 0;
-        hdr[0] = 0x80 | @as(u8, @intFromEnum(opcode));
+        hdr[0] = 0x80 | @as(u8, @backingInt(opcode));
         if (payload.len < 126) {
             hdr[1] = @intCast(payload.len);
             hlen = 2;

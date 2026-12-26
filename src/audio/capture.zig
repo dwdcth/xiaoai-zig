@@ -96,13 +96,10 @@ pub const ArecordCapture = struct {
         const psz_s = try std.fmt.bufPrint(&psz_buf, "{d}", .{self.params.period_size});
 
         const argv = [_][]const u8{
-            "/usr/bin/arecord", "--quiet", "-t", "raw",
-            "-D",               self.params.alsa_device,
-            "-f",               "S32_LE",
-            "-r",               rate_s,
-            "-c",               ch_s,
-            "--buffer-size",    bsz_s,
-            "--period-size",    psz_s,
+            "/usr/bin/arecord", "--quiet",               "-t",            "raw",
+            "-D",               self.params.alsa_device, "-f",            "S32_LE",
+            "-r",               rate_s,                  "-c",            ch_s,
+            "--buffer-size",    bsz_s,                   "--period-size", psz_s,
         };
         var child = try std.process.spawn(io, .{
             .argv = &argv,

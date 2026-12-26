@@ -761,7 +761,7 @@ pub const VoiceprintBank = struct {
             if (!p.used) continue;
             var rec: [4 + MAX_NAME_LEN + MAX_PROMPT_LEN + 8 + EMBED_DIM * 4]u8 = @splat(0);
             rec[0] = p.name_len;
-            rec[1] = @intFromEnum(p.group);
+            rec[1] = @backingInt(p.group);
             rec[2] = p.prompt_len;
             rec[3] = if (p.has_neural) 1 else 0;
             @memcpy(rec[4..][0..MAX_NAME_LEN], &p.name_buf);
@@ -800,7 +800,7 @@ pub const VoiceprintBank = struct {
             pos += rec_len;
             var p = Profile{ .used = true };
             p.name_len = @min(rec[0], MAX_NAME_LEN);
-            p.group = if (rec[1] <= 4) @enumFromInt(rec[1]) else .unknown;
+            p.group = if (rec[1] <= 4) @fromBackingInt(@intCast(rec[1])) else .unknown;
             p.prompt_len = @min(rec[2], MAX_PROMPT_LEN);
             p.has_neural = rec[3] != 0;
             @memcpy(&p.name_buf, rec[4..][0..MAX_NAME_LEN]);

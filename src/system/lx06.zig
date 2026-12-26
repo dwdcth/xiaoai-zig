@@ -59,10 +59,10 @@ pub const LedController = struct {
             execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "shut", "{\"L\":3}" });
         } else {
             if (self.current != .off) {
-                const old_json = layerJson(@intFromEnum(self.current));
+                const old_json = layerJson(@backingInt(self.current));
                 execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "shut", old_json });
             }
-            const new_json = layerJson(@intFromEnum(mode));
+            const new_json = layerJson(@backingInt(mode));
             execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "show", new_json });
         }
         self.current = mode;
@@ -151,13 +151,10 @@ pub const AplayPlayer = struct {
         const psz_s = try std.fmt.bufPrint(&psz_b, "{d}", .{self.cfg.period_size});
 
         const argv = [_][]const u8{
-            "/usr/bin/aplay", "--quiet", "-t", "raw",
-            "-D",             self.cfg.pcm_device,
-            "-f",             fmt_s,
-            "-r",             rate_s,
-            "-c",             ch_s,
-            "--buffer-size",  bsz_s,
-            "--period-size",  psz_s,
+            "/usr/bin/aplay", "--quiet",           "-t",            "raw",
+            "-D",             self.cfg.pcm_device, "-f",            fmt_s,
+            "-r",             rate_s,              "-c",            ch_s,
+            "--buffer-size",  bsz_s,               "--period-size", psz_s,
             "-",
         };
         const child = try std.process.spawn(io, .{
@@ -448,6 +445,29 @@ pub fn tryReap(pid: std.posix.pid_t) ?u32 {
     if (s == 0) return 0;
     if (std.c.W.IFEXITED(s)) return std.c.W.EXITSTATUS(s);
     return 0xFF;
+}
+
+/// 阻塞收尸（deinit/退出路径专用；评审 P1-4 防僵尸）。EINTR 重试，
+/// ECHILD（已被 pump 收掉）等其余情况直接返回，绝不挂死。
+pub fn reapBlocking(pid: std.posix.pid_t) void {
+    if (pid <= 0) return;
+    var status: c_int = 0;
+    while (true) {
+        const rc = std.c.waitpid(pid, &status, 0);
+        if (rc == pid) return; // 收到了
+        if (rc < 0 and std.posix.errno(rc) == .INTR) continue;
+        return; // ECHILD 等：无此子进程（已收）或不可等待
+    }
+}
+
+/// 把 fd 置 O_NONBLOCK（评审 P0-3：输出管道非阻塞化，杜绝未就绪阻塞读
+/// 卡死 ox 线程）。失败返回 false（调用方退化为「严格 revents 检查 + 单读」路径）。
+pub fn setNonblocking(fd: std.posix.fd_t) bool {
+    const rc = std.c.fcntl(fd, std.posix.F.GETFL);
+    if (rc < 0) return false;
+    // 全平台 O 均为 packed struct(u32)：位掩码经 bitCast 取出
+    const nb: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
+    return std.c.fcntl(fd, std.posix.F.SETFL, @as(c_int, @truncate(rc)) | nb) >= 0;
 }
 
 /// 等待任一 fd 可读（posix.poll 薄封装），返回就绪 fd 数。

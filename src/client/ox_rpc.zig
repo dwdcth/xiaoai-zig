@@ -37,6 +37,13 @@ pub const Bridge = struct {
     recording: bool = false,
     playing: bool = false,
 
+    /// stop_tts 单调计数（评审 P1-6：bool 只能触发一次本地打断，服务端
+    /// 连发两次 stop_tts 时第二次会被吞；上层比对计数差触发）。
+    stop_tts_count: u64 = 0,
+    /// 系统停播脚本（mphelper pause）已提交、待 ox 线程按需探测
+    /// mute_stat 上报 Paused（评审 P1-7）。
+    system_pause_pending: bool = false,
+
     /// 测试观察：最近一次收到的媒体动作。
     last_action: ?ox.RpcAction = null,
     /// 测试观察：stop_tts 杀掉的 tts 任务数。
@@ -82,7 +89,7 @@ pub const Bridge = struct {
     pub fn onRequest(self: *Bridge, conn: *ox_conn.Conn, req_json: []const u8) void {
         self.onRequestInner(conn, req_json) catch |err| {
             // 兜底：出错也回 code=-1（audit §2.3 行 105 handler 出错语义）
-            const id = ox_conn.jsonStringField(req_json, "id") orelse "";
+            const id = bridgeErrRequestId(self.gpa, req_json) orelse "";
             var buf: [256]u8 = undefined;
             var msg_buf: [128]u8 = undefined;
             const msg = std.fmt.bufPrint(&msg_buf, "{s}", .{@errorName(err)}) catch "internal error";
@@ -92,8 +99,17 @@ pub const Bridge = struct {
     }
 
     fn onRequestInner(self: *Bridge, conn: *ox_conn.Conn, req_json: []const u8) !void {
-        const cmd = ox_conn.jsonStringField(req_json, "command") orelse "";
-        const id = ox_conn.jsonStringField(req_json, "id") orelse "";
+        // 顶层字段解析走 std.json（评审 P1-9：jsonStringField 全文搜「首个
+        // "id"」——payload 脚本里含 "\"id\":" 字样会劫持提取，且匹配依赖
+        // 键出现顺序；结构化解析一并解除）
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.gpa, req_json, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.NotARequest;
+        const req_val = parsed.value.object.get("Request") orelse return error.NotARequest;
+        if (req_val != .object) return error.NotARequest;
+        const req = req_val.object;
+        const id = jsonStr(req, "id") orelse "";
+        const cmd = jsonStr(req, "command") orelse "";
 
         // 纯编码路径：get_version 与未知命令（audit §2.5 行 141 not found）
         if (std.mem.eql(u8, cmd, "get_version") or
@@ -113,27 +129,17 @@ pub const Bridge = struct {
                 try conn.sendText(r.response_json);
                 return;
             }
-            const raw = ox_conn.jsonStringField(req_json, "payload") orelse "";
-            if (raw.len == 0) {
+            // payload 已由 std.json 完整反转义（\n、\"、\uXXXX 代理对等），
+            // 直接作为脚本送 /bin/sh -c（取代手写 unescapeJson 链）
+            const script: []const u8 = if (req.get("payload")) |pv| switch (pv) {
+                .string => |st| st,
+                else => "",
+            } else "";
+            if (script.len == 0) {
                 var buf: [256]u8 = undefined;
                 try conn.sendText(try ox.encodeResponseErr(id, "empty script", &buf));
                 return;
             }
-            // 反转义（二阶段只读检查 #2）：jsonStringField 只跳过转义序列不
-            // 还原（返回切片保留字面 `\n`/`\"` 两字符），脚本须还原真实字节
-            // 再送 /bin/sh -c——否则 player_play_url '{"url":...}' 的内嵌转义
-            // 引号会带字面反斜杠进 shell。转义恒不扩张：常规脚本走栈缓冲零
-            // 分配，超长（>1KB）脚本退堆兜底。
-            var sbuf: [1024]u8 = undefined;
-            var heap: ?[]u8 = null;
-            defer {
-                if (heap) |h| self.gpa.free(h);
-            }
-            const script: []const u8 = unescapeJson(&sbuf, raw) orelse blk: {
-                const hb = try self.gpa.alloc(u8, raw.len);
-                heap = hb;
-                break :blk hb[0..unescapeInto(hb, raw)];
-            };
             // 异步提交：先登记再返回（audit §2.4 行 123：读循环内绝不等待）
             _ = try self.runner.submit(id, script, null);
             return;
@@ -145,30 +151,35 @@ pub const Bridge = struct {
             const had_tts = self.runner.hasTtsActive();
             self.last_stop_tts_killed = ox_shell.stopTtsShell(&self.runner);
             self.last_stop_tts_system = had_tts and self.exec_shell;
+            // 本地打断先行且必达（评审 P1-6：旧序里 submitInternal 抛错会
+            // 连本地 interrupt 一起跳过）；单调计数取代 bool，连发不吞
+            if (self.aplay) |p| _ = p.interrupt();
+            self.stop_tts_count += 1;
+            self.last_action = .stop_tts;
             if (self.last_stop_tts_system) {
                 // 有管理中的播放才追加系统停播（audit §2.5 行 133 + §8.5）。
                 // 契约「一 id 一 Response」：系统停播脚本以派生 id（<id>-sys）
-                // 经 submitInternal 静默提交——完成不回发 Response，不再与
-                // 下方 stop_tts 本体的 encodeResponseOk(id) 撞车。id 过长放
-                // 不下派生缓冲时放弃系统停播脚本（本地杀进程已生效，仅缺
-                // 系统侧轻打断）。
+                // 经 submitInternal 静默提交——完成不回发 Response。best-effort：
+                // 8 槽满时放弃（本地杀进程已生效），不再让错误冒泡吞掉
+                // code=0 回复；id 过长放不下派生缓冲同样放弃。
                 var sys_id_buf: [42]u8 = undefined;
                 if (std.fmt.bufPrint(&sys_id_buf, "{s}-sys", .{id})) |sys_id| {
-                    _ = try self.runner.submitInternal(sys_id, ox_shell.STOP_TTS_SYSTEM_SCRIPT);
+                    if (self.runner.submitInternal(sys_id, ox_shell.STOP_TTS_SYSTEM_SCRIPT)) |_| {
+                        self.system_pause_pending = true; // 供 playing 上报按需探测 Paused
+                    } else |_| {
+                        std.log.debug("ox_rpc: stop_tts 系统停播脚本提交失败（槽满），跳过", .{});
+                    }
                 } else |_| {
                     std.log.debug("ox_rpc: stop_tts id 过长（{d}B），放弃系统停播脚本", .{id.len});
                 }
             }
-            // 与本地 AplayPlayer.interrupt 并存
-            if (self.aplay) |p| _ = p.interrupt();
-            self.last_action = .stop_tts;
             try conn.sendText(try ox.encodeResponseOk(id, &resp_buf));
             return;
         }
         if (std.mem.eql(u8, cmd, "start_play")) {
             self.playing = true;
             if (self.aplay) |p| p.playing.store(true, .release);
-            self.last_action = .{ .start_play = parseAudioConfigFromJson(req_json, 24000) };
+            self.last_action = .{ .start_play = ox.parseAudioConfig(req.get("payload"), 24000) };
             try conn.sendText(try ox.encodeResponseOk(id, &resp_buf));
             return;
         }
@@ -182,7 +193,7 @@ pub const Bridge = struct {
         }
         if (std.mem.eql(u8, cmd, "start_recording")) {
             self.recording = true;
-            self.last_action = .{ .start_recording = parseAudioConfigFromJson(req_json, 16000) };
+            self.last_action = .{ .start_recording = ox.parseAudioConfig(req.get("payload"), 16000) };
             try conn.sendText(try ox.encodeResponseOk(id, &resp_buf));
             return;
         }
@@ -207,9 +218,10 @@ pub const Bridge = struct {
     fn sendShellResponse(self: *Bridge, conn: *ox_conn.Conn, c: ox_shell.ShellCompletion) !void {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
-        try out.appendSlice(self.gpa, "{\"Response\":{\"id\":\"");
-        try out.appendSlice(self.gpa, c.id);
-        try out.appendSlice(self.gpa, "\",\"data\":{\"stdout\":");
+        try out.appendSlice(self.gpa, "{\"Response\":{\"id\":");
+        // id 统一 JSON 转义（评审 P1-9：含引号的 id 原样直插产出非法 JSON）
+        try appendJsonEscaped(&out, self.gpa, c.id);
+        try out.appendSlice(self.gpa, ",\"data\":{\"stdout\":");
         try appendJsonEscaped(&out, self.gpa, c.stdout);
         try out.appendSlice(self.gpa, ",\"stderr\":");
         try appendJsonEscaped(&out, self.gpa, c.stderr);
@@ -222,6 +234,23 @@ pub const Bridge = struct {
     }
 };
 
+/// ObjectMap 字符串字段提取（std.json 结构化路径）。
+fn jsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    if (v != .string) return null;
+    return v.string;
+}
+
+/// 错误兜底回包的 id 尽力提取（std.json；失败返回 null 用空 id）。
+fn bridgeErrRequestId(gpa: std.mem.Allocator, req_json: []const u8) ?[]const u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, req_json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const req_val = parsed.value.object.get("Request") orelse return null;
+    if (req_val != .object) return null;
+    return jsonStr(req_val.object, "id");
+}
+
 fn isMediaCommand(cmd: []const u8) bool {
     const media_cmds = [_][]const u8{
         "stop_tts",       "start_play",      "stop_play",     "start_recording",
@@ -231,40 +260,6 @@ fn isMediaCommand(cmd: []const u8) bool {
         if (std.mem.eql(u8, cmd, m)) return true;
     }
     return false;
-}
-
-/// 从请求 JSON 的 payload 提取 AudioConfig（零依赖复刻 open_xiaoai.parseAudioConfig
-/// 语义；这里只看得到原始 req JSON 而非解析后的 Value）。
-fn parseAudioConfigFromJson(req_json: []const u8, default_rate: u32) ox.AudioConfig {
-    var ac = ox.AudioConfig{ .sample_rate = default_rate };
-    // 粗提取数字字段（payload 里非负整数）
-    const fields = [_]struct { key: []const u8, set: enum { ch, bits, rate, period, buf } }{
-        .{ .key = "channels", .set = .ch },
-        .{ .key = "bits_per_sample", .set = .bits },
-        .{ .key = "sample_rate", .set = .rate },
-        .{ .key = "period_size", .set = .period },
-        .{ .key = "buffer_size", .set = .buf },
-    };
-    for (fields) |f| {
-        var kb: [32]u8 = undefined;
-        const pat = std.fmt.bufPrint(&kb, "\"{s}\":", .{f.key}) catch continue;
-        const p = std.mem.indexOf(u8, req_json, pat) orelse continue;
-        var j = p + pat.len;
-        while (j < req_json.len and (req_json[j] == ' ' or req_json[j] == '\t')) : (j += 1) {}
-        const start = j;
-        while (j < req_json.len and req_json[j] >= '0' and req_json[j] <= '9') : (j += 1) {}
-        if (j == start) continue;
-        const v = std.fmt.parseInt(u32, req_json[start..j], 10) catch continue;
-        if (v == 0) continue;
-        switch (f.set) {
-            .ch => ac.channels = @intCast(v),
-            .bits => ac.bits_per_sample = @intCast(v),
-            .rate => ac.sample_rate = v,
-            .period => ac.period_size = v,
-            .buf => ac.buffer_size = v,
-        }
-    }
-    return ac;
 }
 
 /// JSON 字符串转义追加（与 open_xiaoai.appendJsonEscaped 同构；后者为私有 fn）。
@@ -283,146 +278,100 @@ fn appendJsonEscaped(list: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []cons
     try list.append(gpa, '"');
 }
 
-/// JSON 字符串字面量反转义：`jsonStringField` 只跳过转义序列不还原，返回
-/// 切片保留字面 `\n`/`\"` 两字符——本函数补上还原。覆盖 `\" \\ \/ \b \f
-/// \n \r \t \uXXXX`（含 UTF-16 代理对合并；未配对代理按 U+FFFD）；未知
-/// 转义与孤立尾部 `\` 原样保留（shell 脚本里另有意图的反斜杠写法不误伤）。
-/// 转义恒不扩张：输出长度 ≤ 输入长度。`buf.len < s.len` 时返回 null
-/// （放不下，调用方退堆兜底）。
-fn unescapeJson(buf: []u8, s: []const u8) ?[]const u8 {
-    if (buf.len < s.len) return null;
-    return buf[0..unescapeInto(buf, s)];
-}
-
-fn unescapeInto(buf: []u8, s: []const u8) usize {
-    var w: usize = 0;
-    var r: usize = 0;
-    while (r < s.len) {
-        const c = s[r];
-        if (c != '\\' or r + 1 >= s.len) { // 孤立尾部 '\' 原样保留
-            buf[w] = c;
-            w += 1;
-            r += 1;
-            continue;
-        }
-        r += 1; // 消费转义符 '\'，s[r] 为被转义字符
-        switch (s[r]) {
-            '"', '\\', '/' => {
-                buf[w] = s[r];
-                w += 1;
-                r += 1;
-            },
-            'b' => {
-                buf[w] = 0x08;
-                w += 1;
-                r += 1;
-            },
-            'f' => {
-                buf[w] = 0x0C;
-                w += 1;
-                r += 1;
-            },
-            'n' => {
-                buf[w] = '\n';
-                w += 1;
-                r += 1;
-            },
-            'r' => {
-                buf[w] = '\r';
-                w += 1;
-                r += 1;
-            },
-            't' => {
-                buf[w] = '\t';
-                w += 1;
-                r += 1;
-            },
-            'u' => {
-                // \uXXXX：4 位十六进制；高代理后跟 \uDC00-DFFF 时合并为
-                // 4 字节 UTF-8；残缺/非法十六进制原样保留（'\' + 'u'）。
-                if (r + 5 <= s.len) {
-                    if (std.fmt.parseInt(u16, s[r + 1 .. r + 5], 16)) |cp| {
-                        if (tryPairSurrogate(s, r + 5, cp)) |lo| {
-                            appendUtf8(buf, &w, 0x10000 + (@as(u21, cp - 0xD800) << 10) + (lo - 0xDC00));
-                            r += 11; // 两个 \uXXXX 共 12 字节（首 '\' 已消费）
-                            continue;
-                        }
-                        if (cp >= 0xD800 and cp <= 0xDFFF) {
-                            appendUtf8(buf, &w, 0xFFFD); // 未配对代理：替换字符
-                            r += 5;
-                            continue;
-                        }
-                        appendUtf8(buf, &w, cp);
-                        r += 5;
-                        continue;
-                    } else |_| {}
-                }
-                buf[w] = '\\';
-                buf[w + 1] = 'u';
-                w += 2;
-                r += 1;
-            },
-            else => { // 未知转义：原样保留（'\' + 字符）
-                buf[w] = '\\';
-                buf[w + 1] = s[r];
-                w += 2;
-                r += 1;
-            },
-        }
-    }
-    return w;
-}
-
-/// `\uXXXX`（高代理）后紧跟 `\uDC00-DFFF`（低代理）时返回低代理值。
-fn tryPairSurrogate(s: []const u8, pos: usize, hi: u16) ?u16 {
-    if (hi < 0xD800 or hi > 0xDBFF) return null;
-    if (pos + 6 > s.len) return null;
-    if (s[pos] != '\\' or s[pos + 1] != 'u') return null;
-    const lo = std.fmt.parseInt(u16, s[pos + 2 .. pos + 6], 16) catch return null;
-    if (lo < 0xDC00 or lo > 0xDFFF) return null;
-    return lo;
-}
-
-fn appendUtf8(buf: []u8, w: *usize, cp: u21) void {
-    if (cp <= 0x7F) {
-        buf[w.*] = @intCast(cp);
-        w.* += 1;
-    } else if (cp <= 0x7FF) {
-        buf[w.*] = @intCast(0xC0 | (cp >> 6));
-        buf[w.* + 1] = @intCast(0x80 | (cp & 0x3F));
-        w.* += 2;
-    } else if (cp <= 0xFFFF) {
-        buf[w.*] = @intCast(0xE0 | (cp >> 12));
-        buf[w.* + 1] = @intCast(0x80 | ((cp >> 6) & 0x3F));
-        buf[w.* + 2] = @intCast(0x80 | (cp & 0x3F));
-        w.* += 3;
-    } else {
-        buf[w.*] = @intCast(0xF0 | (cp >> 18));
-        buf[w.* + 1] = @intCast(0x80 | ((cp >> 12) & 0x3F));
-        buf[w.* + 2] = @intCast(0x80 | ((cp >> 6) & 0x3F));
-        buf[w.* + 3] = @intCast(0x80 | (cp & 0x3F));
-        w.* += 4;
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 单元测试
 // ---------------------------------------------------------------------------
 
-test "isMediaCommand 与 parseAudioConfigFromJson 粗提取" {
+test "isMediaCommand 全表" {
     try std.testing.expect(isMediaCommand("stop_tts"));
     try std.testing.expect(isMediaCommand("finish_dialog"));
     try std.testing.expect(!isMediaCommand("get_version"));
     try std.testing.expect(!isMediaCommand("run_shell"));
+}
 
-    const req = "{\"Request\":{\"id\":\"1\",\"command\":\"start_recording\",\"payload\":{\"channels\":1,\"bits_per_sample\":16,\"sample_rate\":16000,\"period_size\":360,\"buffer_size\":1440}}}";
-    const ac = parseAudioConfigFromJson(req, 16000);
-    try std.testing.expectEqual(@as(u32, 360), ac.period_size);
-    try std.testing.expectEqual(@as(u32, 1440), ac.buffer_size);
-    try std.testing.expectEqual(@as(u16, 16), ac.bits_per_sample);
+test "start_play payload 结构化解析进 last_action（P1-9）" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var bridge = Bridge.init(io, gpa);
+    defer bridge.deinit();
+    var conn = ox_conn.Conn.init(io, gpa, 0xB1A);
+    defer conn.deinit();
+    bridge.attach(&conn);
 
-    const ac2 = parseAudioConfigFromJson("{\"Request\":{\"id\":\"1\",\"command\":\"start_play\"}}", 24000);
-    try std.testing.expectEqual(@as(u32, 24000), ac2.sample_rate);
+    // 键序任意、数值齐全（连接未建立 sendText 失败走 err 兜底，但
+    // playing/last_action 在发送前已置位，可观察）
+    bridge.onRequest(
+        &conn,
+        "{\"Request\":{\"command\":\"start_play\",\"payload\":{\"channels\":2,\"bits_per_sample\":16,\"sample_rate\":22050,\"period_size\":441,\"buffer_size\":1764},\"id\":\"cfg-1\"}}",
+    );
+    const ac = bridge.last_action.?.start_play;
+    try std.testing.expectEqual(@as(u32, 22050), ac.sample_rate);
+    try std.testing.expectEqual(@as(u16, 2), ac.channels);
+    try std.testing.expectEqual(@as(u32, 441), ac.period_size);
+    try std.testing.expectEqual(@as(u32, 1764), ac.buffer_size);
+    try std.testing.expect(bridge.playing);
+
+    bridge.onRequest(&conn, "{\"Request\":{\"id\":\"cfg-2\",\"command\":\"start_play\"}}");
+    try std.testing.expectEqual(@as(u32, 24000), bridge.last_action.?.start_play.sample_rate);
+}
+
+test "run_shell 顶层 id 提取不受 payload 内嵌字段干扰（P1-9 回归）" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var bridge = Bridge.init(io, gpa);
+    defer bridge.deinit();
+    bridge.exec_shell = true;
+    var conn = ox_conn.Conn.init(io, gpa, 0xB1B);
+    defer conn.deinit();
+    bridge.attach(&conn);
+
+    // payload 脚本内嵌 "\"id\":\"fake\"" 字样：jsonStringField 全文搜索
+    // 会把 id 提取成 "fake"；std.json 结构化解析不受影响
+    bridge.onRequest(
+        &conn,
+        "{\"Request\":{\"command\":\"run_shell\",\"payload\":\"echo \\\"id\\\":\\\"fake\\\"\",\"id\":\"real-1\"}}",
+    );
+    var task_id: ?[]const u8 = null;
+    for (&bridge.runner.tasks) |*t| {
+        if (t.active) task_id = t.idSlice();
+    }
+    try std.testing.expectEqualStrings("real-1", task_id.?);
+}
+
+test "stop_tts：8 槽满 submitInternal 失败不吞本地打断与计数（P1-6 回归）" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var bridge = Bridge.init(io, gpa);
+    defer bridge.deinit();
+    bridge.exec_shell = true;
+    var player = lx06.AplayPlayer.init(.{});
+    bridge.aplay = &player;
+    const gen0 = player.generation.load(.acquire);
+
+    // 1 个 tts + 7 个 quiet = 8 槽全满（killed 的 tts 任务仍占槽至收尸）
+    _ = try bridge.runner.submit("tts-hold", "sleep 30 # tts_play.sh", 60_000);
+    for (0..7) |i| {
+        var idb: [16]u8 = undefined;
+        const fid = try std.fmt.bufPrint(&idb, "fill-{d}", .{i});
+        _ = try bridge.runner.submit(fid, "sleep 30 # mphelper mute_stat", 60_000);
+    }
+
+    var conn = ox_conn.Conn.init(io, gpa, 0xB1C);
+    defer conn.deinit();
+    bridge.attach(&conn);
+    bridge.onRequest(&conn, "{\"Request\":{\"id\":\"st-1\",\"command\":\"stop_tts\"}}");
+
+    // 旧序：try submitInternal 先抛 TooManyShellTasks → aplay.interrupt/
+    // last_action 全被跳过。新序：本地打断与计数必达，系统停播脚本跳过。
+    try std.testing.expect(player.generation.load(.acquire) > gen0);
+    try std.testing.expectEqual(@as(u64, 1), bridge.stop_tts_count);
+    try std.testing.expect(bridge.last_action != null);
+    try std.testing.expect(bridge.last_action.? == .stop_tts);
+    try std.testing.expectEqual(@as(u64, 8), bridge.runner.submitted); // 槽满未新增
+
+    // 单调计数：连发第二次 stop_tts 计数递增（bool 实现只会触发一次）
+    bridge.onRequest(&conn, "{\"Request\":{\"id\":\"st-2\",\"command\":\"stop_tts\"}}");
+    try std.testing.expectEqual(@as(u64, 2), bridge.stop_tts_count);
 }
 
 test "Bridge loopback：run_shell 异步执行 → Response 含 stdout（真子进程）" {
@@ -545,18 +494,16 @@ test "stop_tts 有 tts 任务时：系统停播脚本用派生 id 提交（一 i
     try std.testing.expectEqual(@as(u64, 2), bridge.runner.submitted); // 未新增提交
 }
 
-test "Bridge loopback：run_shell 转义脚本反转义后真实执行（真子进程）" {
-    // 二阶段只读检查 #2 回归：payload 的 \n 不反转义时 /bin/sh -c 收到
-    // 的是字面反斜杠+n（单行「echo Anecho B」）；反转义后成为两行命令，
-    // stdout 是真实两行（Response 里再序列化为 A\nB）。
+test "Bridge loopback：run_shell 转义脚本经 std.json 还原后真实执行（真子进程）" {
+    // payload 的 \n 由 std.json 结构化解析还原成真实换行送 /bin/sh -c
+    // （原手写 unescapeJson 链的等价行为），stdout 是真实两行。
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
     var m = ox_conn.MockServer{
         .io = io,
         .gpa = gpa,
-        // JSON 字面量里的 \n（两字符）：jsonStringField 保留原样，
-        // Bridge 反转义后才送 /bin/sh -c
+        // JSON 字面量里的 \n（两字符）：std.json 解析还原为换行
         .rpc_script = "\"echo A\\necho B\"",
         .response_marker = "A\\nB",
     };
@@ -585,28 +532,4 @@ test "Bridge loopback：run_shell 转义脚本反转义后真实执行（真子�
     try std.testing.expect(m.got_pong);
     try std.testing.expect(m.got_response);
     try std.testing.expect(bridge.runner.completed >= 1);
-}
-
-test "unescapeJson：标准转义表、内嵌引号、代理对、未知转义、放不下返回 null" {
-    var buf: [256]u8 = undefined;
-
-    // 标准转义表
-    try std.testing.expectEqualStrings("a\nb\tc\rd", unescapeJson(&buf, "a\\nb\\tc\\rd").?);
-    try std.testing.expectEqualStrings("x\x08y\x0Cz\"q\\w/", unescapeJson(&buf, "x\\by\\fz\\\"q\\\\w\\/").?);
-    // 内嵌转义引号（player_play_url 用例，二阶段只读检查 #2 原文场景）
-    try std.testing.expectEqualStrings(
-        "player_play_url '{\"url\":\"http://a/b.wav\",\"type\":1}'",
-        unescapeJson(&buf, "player_play_url '{\\\"url\\\":\\\"http://a/b.wav\\\",\\\"type\\\":1}'").?,
-    );
-    // \uXXXX BMP 与代理对合并（U+1F600）；未配对代理 → U+FFFD
-    try std.testing.expectEqualStrings(&[_]u8{ 0xE6, 0x97, 0xA5 }, unescapeJson(&buf, "\\u65e5").?);
-    try std.testing.expectEqualStrings(&[_]u8{ 0xF0, 0x9F, 0x98, 0x80 }, unescapeJson(&buf, "\\ud83d\\ude00").?);
-    try std.testing.expectEqualStrings(&[_]u8{ 0xEF, 0xBF, 0xBD }, unescapeJson(&buf, "\\ud83d").?);
-    // 残缺/非法十六进制：原样保留
-    try std.testing.expectEqualStrings("\\uzzzz", unescapeJson(&buf, "\\uzzzz").?);
-    // 未知转义与孤立尾部 '\' 原样保留
-    try std.testing.expectEqualStrings("a\\xb\\", unescapeJson(&buf, "a\\xb\\").?);
-    // 放不下（buf.len < s.len）→ null
-    var tiny: [3]u8 = undefined;
-    try std.testing.expect(unescapeJson(&tiny, "abcd") == null);
 }

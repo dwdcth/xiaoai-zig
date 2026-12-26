@@ -707,9 +707,17 @@ pub fn conv2d(
     w: []const f32, // [Co,Ci,KH,KW]
     b: []const f32, // [Co]
     y: []f32, // [N,Co,Ho,Wo]
-    n: usize, ci: usize, co: usize,
-    h: usize, ww: usize, kh: usize, kw: usize,
-    sh: usize, sw: usize, ph: usize, pw: usize,
+    n: usize,
+    ci: usize,
+    co: usize,
+    h: usize,
+    ww: usize,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    ph: usize,
+    pw: usize,
 ) void {
     const ho = (h + 2 * ph - kh) / sh + 1;
     const wo = (ww + 2 * pw - kw) / sw + 1;

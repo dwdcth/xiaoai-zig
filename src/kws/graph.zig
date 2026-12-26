@@ -18,13 +18,51 @@ pub const Error = error{ BadMagic, Malformed, WeightNotFound, Unsupported, OutOf
 pub const DType = enum(u8) { f32 = 0, u8 = 1, i8 = 2, i32 = 3, i64 = 4, bool = 5 };
 
 pub const Op = enum(u8) {
-    MatMul, MatMulInteger, Gemm, DynamicQuantizeLinear, Conv,
-    Add, Sub, Mul, Div, Neg, Abs, Exp, Log, Sqrt,
-    Sigmoid, Tanh, Relu, Softmax, Max, Min, Clip, Pow,
-    Where, Equal, Greater, GreaterOrEqual, Less, LessOrEqual,
-    Cast, Transpose, Reshape, Unsqueeze, Squeeze, Concat,
-    Slice, Gather, GatherElements, Expand, Tile, Shape,
-    Range, ConstantOfShape, ReduceMean, ReduceSum, Identity,
+    MatMul,
+    MatMulInteger,
+    Gemm,
+    DynamicQuantizeLinear,
+    Conv,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Neg,
+    Abs,
+    Exp,
+    Log,
+    Sqrt,
+    Sigmoid,
+    Tanh,
+    Relu,
+    Softmax,
+    Max,
+    Min,
+    Clip,
+    Pow,
+    Where,
+    Equal,
+    Greater,
+    GreaterOrEqual,
+    Less,
+    LessOrEqual,
+    Cast,
+    Transpose,
+    Reshape,
+    Unsqueeze,
+    Squeeze,
+    Concat,
+    Slice,
+    Gather,
+    GatherElements,
+    Expand,
+    Tile,
+    Shape,
+    Range,
+    ConstantOfShape,
+    ReduceMean,
+    ReduceSum,
+    Identity,
 };
 
 const Src = enum(u8) { input = 0, xz = 1, inline_data = 2, runtime = 3 };
@@ -108,7 +146,7 @@ pub const Section = struct {
             const t0 = std.Io.Clock.awake.now(io).nanoseconds;
             try execNode(self, nd);
             const t1 = std.Io.Clock.awake.now(io).nanoseconds;
-            if (t1 > t0) ns_by_op[@intFromEnum(nd.op)] += @intCast(t1 - t0);
+            if (t1 > t0) ns_by_op[@backingInt(nd.op)] += @intCast(t1 - t0);
         }
     }
 };
@@ -484,11 +522,10 @@ fn copyVal(a: std.mem.Allocator, dt: DType, bytes: []const u8, n: usize) Error!V
     };
 }
 
-
 fn toEnum(comptime E: type, v: u8) ?E {
     // 本项目所有负载枚举均为稠密 0..n-1
     if (v >= @typeInfo(E).@"enum".field_values.len) return null;
-    return @enumFromInt(v);
+    return @fromBackingInt(@intCast(v));
 }
 
 fn upF16ToF32(a: std.mem.Allocator, bytes: []const u8, n: usize) Error!Val {
@@ -516,7 +553,12 @@ fn upPcI8ToF32(a: std.mem.Allocator, bytes: []const u8, co: usize, n: usize) Err
 
 fn dtypeSize(dt: DType) usize {
     return switch (dt) {
-        .f32 => 4, .u8 => 1, .i8 => 1, .i32 => 4, .i64 => 8, .bool => 1,
+        .f32 => 4,
+        .u8 => 1,
+        .i8 => 1,
+        .i32 => 4,
+        .i64 => 8,
+        .bool => 1,
     };
 }
 
@@ -1437,7 +1479,7 @@ fn execConcat(s: *Section, nd: *Node) Error!void {
     var outer: usize = 1;
     for (0..axu) |k| outer *= od[k];
     var inner: usize = 1;
-    for (axu + 1 .. 4) |k| inner *= od[k];
+    for (axu + 1..4) |k| inner *= od[k];
     const out_stride = od[axu] * inner;
 
     var offset: usize = 0;

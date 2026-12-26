@@ -107,15 +107,21 @@ pub const FileTail = struct {
 // ---------------------------------------------------------------------------
 
 pub const KwsLogMonitor = struct {
+    /// 同轮多命中小队列深度（评审 P1-8：单暂存槽在同轮多条命中时丢行）。
+    pub const PENDING_SLOTS: usize = 8;
+
     tail: FileTail,
     last_ts: [24]u8 = undefined,
     last_ts_len: usize = 0,
     kw_buf: [64]u8 = undefined,
     kw_len: usize = 0,
-    /// 上轮文件轮询中暂存的未上报命中（一轮 poll 只返回一个，
-    /// 其余命中留到下轮——不丢行）。
-    pending_kw_buf: [64]u8 = undefined,
-    pending_kw_len: usize = 0,
+    /// 未上报命中小队列（FIFO；一轮 poll 只返回一个，其余留到后续轮次）。
+    pending_kw_bufs: [PENDING_SLOTS][64]u8 = undefined,
+    pending_kw_lens: [PENDING_SLOTS]usize = @splat(0),
+    pending_head: usize = 0,
+    pending_count: usize = 0,
+    /// 队列满后丢弃计数（测试观察）。
+    pending_dropped: u64 = 0,
     /// 去重计数（测试观察）。
     deduped: u64 = 0,
 
@@ -151,34 +157,45 @@ pub const KwsLogMonitor = struct {
 
     /// 轮询一次文件；有未上报命中时返回关键词视图（一轮一个，不丢行）。
     pub fn poll(self: *KwsLogMonitor, io: std.Io) ?[]const u8 {
-        // 先吐出上轮暂存
-        if (self.pending_kw_len > 0) {
-            @memcpy(self.kw_buf[0..self.pending_kw_len], self.pending_kw_buf[0..self.pending_kw_len]);
-            self.kw_len = self.pending_kw_len;
-            self.pending_kw_len = 0;
+        // 先吐出队列头部
+        if (self.pending_count > 0) {
+            const n = self.pending_kw_lens[self.pending_head];
+            @memcpy(self.kw_buf[0..n], self.pending_kw_bufs[self.pending_head][0..n]);
+            self.kw_len = n;
+            self.pending_kw_lens[self.pending_head] = 0;
+            self.pending_head = (self.pending_head + 1) % PENDING_SLOTS;
+            self.pending_count -= 1;
             return self.kw_buf[0..self.kw_len];
         }
         const Ctx = struct {
             mon: *KwsLogMonitor,
             fn onLine(c: @This(), line: []const u8) void {
-                if (c.mon.pending_kw_len > 0) {
-                    _ = c.mon.feedLine(line); // 仍推进去重状态
-                    return;
-                }
-                if (c.mon.feedLine(line)) |kw| {
-                    @memcpy(c.mon.pending_kw_buf[0..kw.len], kw);
-                    c.mon.pending_kw_len = kw.len;
-                }
+                if (c.mon.feedLine(line)) |kw| c.mon.enqueuePending(kw);
             }
         };
         self.tail.pollLines(io, Ctx{ .mon = self }, Ctx.onLine);
-        if (self.pending_kw_len > 0) {
-            @memcpy(self.kw_buf[0..self.pending_kw_len], self.pending_kw_buf[0..self.pending_kw_len]);
-            self.kw_len = self.pending_kw_len;
-            self.pending_kw_len = 0;
+        if (self.pending_count > 0) {
+            const n = self.pending_kw_lens[self.pending_head];
+            @memcpy(self.kw_buf[0..n], self.pending_kw_bufs[self.pending_head][0..n]);
+            self.kw_len = n;
+            self.pending_kw_lens[self.pending_head] = 0;
+            self.pending_head = (self.pending_head + 1) % PENDING_SLOTS;
+            self.pending_count -= 1;
             return self.kw_buf[0..self.kw_len];
         }
         return null;
+    }
+
+    fn enqueuePending(self: *KwsLogMonitor, kw: []const u8) void {
+        if (self.pending_count >= PENDING_SLOTS) {
+            self.pending_dropped += 1;
+            return;
+        }
+        const tail = (self.pending_head + self.pending_count) % PENDING_SLOTS;
+        const n = @min(kw.len, self.pending_kw_bufs[tail].len);
+        @memcpy(self.pending_kw_bufs[tail][0..n], kw[0..n]);
+        self.pending_kw_lens[tail] = n;
+        self.pending_count += 1;
     }
 };
 
@@ -187,103 +204,146 @@ pub const KwsLogMonitor = struct {
 // ---------------------------------------------------------------------------
 
 pub const InstructionMonitor = struct {
+    /// 同轮多命中小队列深度（评审 P1-8：单暂存槽同轮多条最终识别行会丢行）。
+    pub const PENDING_SLOTS: usize = 8;
+
     tail: FileTail,
+    gpa: std.mem.Allocator,
     line_buf: [4096]u8 = undefined,
     line_len: usize = 0,
-    /// 上轮暂存的未上报命中行（一轮 poll 返回一个，不丢行）。
-    pending_buf: [4096]u8 = undefined,
-    pending_len: usize = 0,
+    /// 未上报命中行小队列（FIFO；一轮 poll 返回一个，不丢行）。
+    pending_bufs: [PENDING_SLOTS][4096]u8 = undefined,
+    pending_lens: [PENDING_SLOTS]usize = @splat(0),
+    pending_head: usize = 0,
+    pending_count: usize = 0,
+    /// 队列满后丢弃计数（测试观察）。
+    pending_dropped: u64 = 0,
     lines_seen: u64 = 0,
     lines_matched: u64 = 0,
 
-    pub fn init(path: []const u8) InstructionMonitor {
-        return .{ .tail = FileTail.init(path) };
+    pub fn init(path: []const u8, gpa: std.mem.Allocator) InstructionMonitor {
+        return .{ .tail = FileTail.init(path), .gpa = gpa };
     }
 
-    /// 判定固件识别日志行是否为最终识别结果：`namespace=SpeechRecognizer`
-    /// （忽略大小写）且 `name=RecognizeResult` 且 `is_final=true`（audit §4.2 行 243）。
-    pub fn isFinalInstructionLine(line: []const u8) bool {
-        // namespace 值忽略大小写匹配 SpeechRecognizer（audit §4.2 行 243）
-        var has_ns = false;
-        var i: usize = 0;
-        while (std.mem.indexOfPos(u8, line, i, "namespace")) |p| {
-            const rest = line[p + "namespace".len ..];
-            var j: usize = 0;
-            while (j < rest.len and (rest[j] == ' ' or rest[j] == ':' or rest[j] == '"' or rest[j] == '\'' or rest[j] == ',')) : (j += 1) {}
-            if (j + "SpeechRecognizer".len <= rest.len and
-                std.ascii.eqlIgnoreCase(rest[j .. j + "SpeechRecognizer".len], "SpeechRecognizer"))
-            {
-                has_ns = true;
-                break;
-            }
-            i = p + 1;
-        }
-        if (!has_ns) return false;
-        if (std.mem.indexOf(u8, line, "RecognizeResult") == null) return false;
-        // is_final 必须为 true
-        if (std.mem.indexOf(u8, line, "is_final")) |p| {
-            const rest = line[p..];
-            if (std.mem.indexOf(u8, rest, "true") == null) return false;
-        } else return false;
+    /// 判定固件识别日志行是否为最终识别结果（audit §4.2 行 243）：
+    /// `header.namespace == "SpeechRecognizer"`（忽略大小写）且
+    /// `header.name == "RecognizeResult"` 且 `payload.is_final == true`。
+    ///
+    /// std.json 结构化判定（评审 P1-8）：旧全文子串搜索会把**正文里**
+    /// 含 "true"/"is_final" 字样的行误判为最终识别结果。
+    pub fn isFinalInstructionLine(gpa: std.mem.Allocator, line: []const u8) bool {
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch return false;
+        defer parsed.deinit();
+        if (parsed.value != .object) return false;
+        const header_val = parsed.value.object.get("header") orelse return false;
+        if (header_val != .object) return false;
+        const header = header_val.object;
+        const ns = header.get("namespace") orelse return false;
+        if (ns != .string) return false;
+        if (!std.ascii.eqlIgnoreCase(ns.string, "SpeechRecognizer")) return false;
+        const name = header.get("name") orelse return false;
+        if (name != .string or !std.mem.eql(u8, name.string, "RecognizeResult")) return false;
+        const payload_val = parsed.value.object.get("payload") orelse return false;
+        if (payload_val != .object) return false;
+        const is_final = payload_val.object.get("is_final") orelse return false;
+        if (is_final != .bool or !is_final.bool) return false;
         return true;
     }
 
     /// 轮询一次文件；命中最终识别行返回**整行原文**视图（指向 line_buf，
     /// 下次 poll 失效），供 `newLineDataJson` 组装 Event。一轮只返回一个，
-    /// 其余命中行暂存到下轮——不丢行。
+    /// 其余命中行入小队列留待后续轮次——不丢行。
     pub fn poll(self: *InstructionMonitor, io: std.Io) ?[]const u8 {
-        if (self.pending_len > 0) {
-            const n = self.pending_len;
-            @memcpy(self.line_buf[0..n], self.pending_buf[0..n]);
+        if (self.pending_count > 0) {
+            const n = self.pending_lens[self.pending_head];
+            @memcpy(self.line_buf[0..n], self.pending_bufs[self.pending_head][0..n]);
             self.line_len = n;
-            self.pending_len = 0;
+            self.pending_lens[self.pending_head] = 0;
+            self.pending_head = (self.pending_head + 1) % PENDING_SLOTS;
+            self.pending_count -= 1;
             return self.line_buf[0..self.line_len];
         }
         const Ctx = struct {
             mon: *InstructionMonitor,
             fn onLine(c: @This(), line: []const u8) void {
                 c.mon.lines_seen += 1;
-                if (!isFinalInstructionLine(line)) return;
+                if (!isFinalInstructionLine(c.mon.gpa, line)) return;
                 c.mon.lines_matched += 1;
-                if (c.mon.pending_len > 0) return; // 已有暂存，本轮后续命中留待下轮
-                const n = @min(line.len, c.mon.pending_buf.len);
-                @memcpy(c.mon.pending_buf[0..n], line[0..n]);
-                c.mon.pending_len = n;
+                c.mon.enqueuePending(line);
             }
         };
         self.tail.pollLines(io, Ctx{ .mon = self }, Ctx.onLine);
-        if (self.pending_len > 0) {
-            const n = self.pending_len;
-            @memcpy(self.line_buf[0..n], self.pending_buf[0..n]);
+        if (self.pending_count > 0) {
+            const n = self.pending_lens[self.pending_head];
+            @memcpy(self.line_buf[0..n], self.pending_bufs[self.pending_head][0..n]);
             self.line_len = n;
-            self.pending_len = 0;
+            self.pending_lens[self.pending_head] = 0;
+            self.pending_head = (self.pending_head + 1) % PENDING_SLOTS;
+            self.pending_count -= 1;
             return self.line_buf[0..self.line_len];
         }
         return null;
     }
+
+    fn enqueuePending(self: *InstructionMonitor, line: []const u8) void {
+        if (self.pending_count >= PENDING_SLOTS) {
+            self.pending_dropped += 1;
+            return;
+        }
+        const tail = (self.pending_head + self.pending_count) % PENDING_SLOTS;
+        const n = @min(line.len, self.pending_bufs[tail].len);
+        @memcpy(self.pending_bufs[tail][0..n], line[0..n]);
+        self.pending_lens[tail] = n;
+        self.pending_count += 1;
+    }
 };
+
+/// 从 instruction.log 行 JSON 提取识别文本（payload.results[0].text），
+/// 供 `-switch` 切换词在**识别文本**而非整行原始 JSON 上匹配（评审 P1-7）。
+/// 解析失败或缺失返回 null（调用方回落整行匹配）。
+pub fn extractInstructionText(line: []const u8, gpa: std.mem.Allocator, out: []u8) ?[]const u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const payload_val = parsed.value.object.get("payload") orelse return null;
+    if (payload_val != .object) return null;
+    const results = payload_val.object.get("results") orelse return null;
+    if (results != .array or results.array.items.len == 0) return null;
+    const first = results.array.items[0];
+    if (first != .object) return null;
+    const text = first.object.get("text") orelse return null;
+    if (text != .string) return null;
+    const n = @min(text.string.len, out.len);
+    @memcpy(out[0..n], text.string[0..n]);
+    return out[0..n];
+}
 
 /// 组装 Event 的 data JSON：`{"NewLine":"<整行原文>"}`（audit §4.2 行 237；
 /// 行内引号/反斜杠/控制字符按 JSON 转义）。
+/// 空间不足时截断，但**只按 UTF-8 码点边界截**且保证输出是合法 JSON
+/// （评审 P1-8：按字节硬切会把多字节汉字切成残字节，破坏对端解码）。
 pub fn newLineDataJson(line: []const u8, out: []u8) ![]const u8 {
     if (out.len < 13) return error.NoSpaceLeft;
     @memcpy(out[0..12], "{\"NewLine\":\"");
     var pos: usize = 12;
-    for (line) |c| {
-        const esc: []const u8 = switch (c) {
-            '"' => "\\\"",
-            '\\' => "\\\\",
-            '\n' => "\\n",
-            '\r' => "\\r",
-            '\t' => "\\t",
-            else => "",
-        };
-        if (esc.len > 0) {
-            if (pos + esc.len + 2 > out.len) break;
-            @memcpy(out[pos..][0..esc.len], esc);
-            pos += esc.len;
-        } else {
-            if (c < 0x20) {
+    var i: usize = 0;
+    while (i < line.len) {
+        const c = line[i];
+        if (c < 0x80) {
+            i += 1;
+            const esc: []const u8 = switch (c) {
+                '"' => "\\\"",
+                '\\' => "\\\\",
+                '\n' => "\\n",
+                '\r' => "\\r",
+                '\t' => "\\t",
+                else => "",
+            };
+            if (esc.len > 0) {
+                if (pos + esc.len + 2 > out.len) break;
+                @memcpy(out[pos..][0..esc.len], esc);
+                pos += esc.len;
+            } else if (c < 0x20) {
                 if (pos + 6 + 2 > out.len) break;
                 const hex = "0123456789abcdef";
                 out[pos] = '\\';
@@ -298,7 +358,15 @@ pub fn newLineDataJson(line: []const u8, out: []u8) ![]const u8 {
                 out[pos] = c;
                 pos += 1;
             }
+            continue;
         }
+        // 多字节码点：整段放得下才拷，放不下即在码点边界截断
+        const seq: usize = std.unicode.utf8ByteSequenceLength(c) catch 1;
+        const avail = @min(seq, line.len - i); // 尾部残缺序列按实际长度处理
+        if (pos + avail + 2 > out.len) break;
+        @memcpy(out[pos..][0..avail], line[i..][0..avail]);
+        pos += avail;
+        i += avail;
     }
     if (pos + 2 > out.len) return error.NoSpaceLeft;
     out[pos] = '"';
@@ -344,7 +412,8 @@ test "KwsLogMonitor.feedLine：ts@kw 解析、同 ts 去重、STARTED 跳过、�
     try std.testing.expectEqual(@as(?[]const u8, null), m.feedLine("abc@非数字时间戳"));
 }
 
-test "InstructionMonitor.isFinalInstructionLine 与 newLineDataJson" {
+test "InstructionMonitor.isFinalInstructionLine（std.json 判定）与 newLineDataJson" {
+    const gpa = std.testing.allocator;
     const good =
         \\{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"is_final":true,"results":[{"text":"今天天气怎么样"}]}}
     ;
@@ -357,10 +426,21 @@ test "InstructionMonitor.isFinalInstructionLine 与 newLineDataJson" {
     const other_ns =
         \\{"header":{"namespace":"TTS","name":"Speak"},"payload":{}}
     ;
-    try std.testing.expect(InstructionMonitor.isFinalInstructionLine(good));
-    try std.testing.expect(InstructionMonitor.isFinalInstructionLine(ns_upper)); // 忽略大小写
-    try std.testing.expect(!InstructionMonitor.isFinalInstructionLine(not_final));
-    try std.testing.expect(!InstructionMonitor.isFinalInstructionLine(other_ns));
+    // 正文含 "true"/"is_final" 子串但 payload.is_final=false：旧全文搜索
+    // 误判为最终识别行（评审 P1-8 根因）
+    const text_contains_true =
+        \\{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"is_final":false,"results":[{"text":"把 is_final 设为 true 试试"}]}}
+    ;
+    const is_final_string_not_bool =
+        \\{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"is_final":"true"}}
+    ;
+    try std.testing.expect(InstructionMonitor.isFinalInstructionLine(gpa, good));
+    try std.testing.expect(InstructionMonitor.isFinalInstructionLine(gpa, ns_upper)); // 忽略大小写
+    try std.testing.expect(!InstructionMonitor.isFinalInstructionLine(gpa, not_final));
+    try std.testing.expect(!InstructionMonitor.isFinalInstructionLine(gpa, other_ns));
+    try std.testing.expect(!InstructionMonitor.isFinalInstructionLine(gpa, text_contains_true));
+    try std.testing.expect(!InstructionMonitor.isFinalInstructionLine(gpa, is_final_string_not_bool));
+    try std.testing.expect(!InstructionMonitor.isFinalInstructionLine(gpa, "not json at all"));
 
     var out: [256]u8 = undefined;
     const j = try newLineDataJson("plain", &out);
@@ -368,6 +448,60 @@ test "InstructionMonitor.isFinalInstructionLine 与 newLineDataJson" {
     const j2 = try newLineDataJson("含\"引号\"与\\反斜杠", &out);
     try std.testing.expect(std.mem.indexOf(u8, j2, "\\\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, j2, "\\\\") != null);
+}
+
+test "newLineDataJson 截断按 UTF-8 码点边界且输出合法 JSON（P1-8 回归）" {
+    const gpa = std.testing.allocator;
+    // 「汉」= E6 BC A2 三字节：out 卡在会切进码点中间的尺寸
+    var line_buf: [64]u8 = undefined;
+    var n: usize = 0;
+    while (n < 21) : (n += 1) {
+        @memcpy(line_buf[n * 3 ..][0..3], "汉");
+    }
+    const line = line_buf[0 .. 21 * 3];
+
+    var out: [13 + 3 * 10 + 2]u8 = undefined; // 前缀 12 + 10 个汉字 30B + 收尾 2 = 44B（out 留 1B 余量逼出截断分支）
+    const j = try newLineDataJson(line, &out);
+    // 恰好完整放下 10 个汉字后，第 11 个放不下（3+2 > 余量）在码点边界截断
+    const body = j[12 .. j.len - 2];
+    try std.testing.expectEqual(@as(usize, 30), body.len);
+    // 输出是合法 JSON（std.json 往返）且内容为合法 UTF-8——按字节硬切的
+    // 旧实现在此两处都会失败（残缺码点/对端解码错乱）
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, j, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(body, parsed.value.object.get("NewLine").?.string);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(body));
+
+    // 更小的 out：截得更短，仍是合法 JSON + 合法 UTF-8
+    var out2: [13 + 3 * 4 + 2]u8 = undefined;
+    const j2 = try newLineDataJson(line, &out2);
+    const body2 = j2[12 .. j2.len - 2];
+    try std.testing.expect(std.unicode.utf8ValidateSlice(body2));
+    const parsed2 = try std.json.parseFromSlice(std.json.Value, gpa, j2, .{});
+    defer parsed2.deinit();
+    try std.testing.expectEqualStrings(body2, parsed2.value.object.get("NewLine").?.string);
+}
+
+test "extractInstructionText：results[0].text 提取（P1-7 回归）" {
+    var buf: [256]u8 = undefined;
+    const line =
+        \\{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"is_final":true,"results":[{"text":"切换到客厅模式"}]}}
+    ;
+    const text = extractInstructionText(line, std.testing.allocator, &buf).?;
+    try std.testing.expectEqualStrings("切换到客厅模式", text);
+
+    // 切换词只出现在其他字段（非 text）：提取出的文本不含它——
+    // 整行原始 JSON 匹配会误命中，文本匹配不会
+    const line2 =
+        \\{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"is_final":true,"results":[{"text":"今天天气怎么样"}],"note":"切换到客厅模式"}}
+    ;
+    const text2 = extractInstructionText(line2, std.testing.allocator, &buf).?;
+    try std.testing.expect(std.mem.indexOf(u8, text2, "切换到") == null);
+
+    try std.testing.expect(extractInstructionText("not json", std.testing.allocator, &buf) == null);
+    try std.testing.expect(extractInstructionText(
+        \\{"payload":{"results":[]}}
+    , std.testing.allocator, &buf) == null);
 }
 
 test "FileTail 追加/轮转/部分行（真实文件 IO）" {
@@ -450,19 +584,22 @@ test "KwsLogMonitor.poll 全链路（真实文件 IO + ts 去重）" {
     try std.testing.expectEqual(@as(u64, 1), m.deduped);
 }
 
-test "InstructionMonitor.poll 全链路（真实文件 IO + 过滤）" {
+test "InstructionMonitor.poll 全链路（真实文件 IO + 过滤 + 同轮多行不丢）" {
     const io = std.testing.io;
+    const gpa = std.testing.allocator;
 
     var path_buf: [128]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "/tmp/ox_instr_test_{d}.log", .{std.Thread.getCurrentId()});
     const dir = std.Io.Dir.cwd();
     defer dir.deleteFile(io, path) catch {};
 
-    var m = InstructionMonitor.init(path);
+    var m = InstructionMonitor.init(path, gpa);
     try std.testing.expectEqual(@as(?[]const u8, null), m.poll(io));
 
     const noise = "{\"header\":{\"namespace\":\"TTS\",\"name\":\"Speak\"},\"payload\":{}}";
     const final_line = "{\"header\":{\"namespace\":\"SpeechRecognizer\",\"name\":\"RecognizeResult\"},\"payload\":{\"is_final\":true,\"results\":[{\"text\":\"播放周杰伦\"}]}}";
+    const final_line2 = "{\"header\":{\"namespace\":\"SpeechRecognizer\",\"name\":\"RecognizeResult\"},\"payload\":{\"is_final\":true,\"results\":[{\"text\":\"来一首七里香\"}]}}";
+    const final_line3 = "{\"header\":{\"namespace\":\"SpeechRecognizer\",\"name\":\"RecognizeResult\"},\"payload\":{\"is_final\":true,\"results\":[{\"text\":\"停一下\"}]}}";
     // 噪声行先做历史基线（首开跳尾），识别行随后追加
     try rotateFile(io, path, noise ++ "\n");
     try std.testing.expectEqual(@as(?[]const u8, null), m.poll(io));
@@ -472,6 +609,17 @@ test "InstructionMonitor.poll 全链路（真实文件 IO + 过滤）" {
     try std.testing.expect(std.mem.indexOf(u8, line, "播放周杰伦") != null);
     try std.testing.expectEqual(@as(u64, 1), m.lines_seen); // 噪声行在跳尾基线中，未被读
     try std.testing.expectEqual(@as(u64, 1), m.lines_matched);
+
+    // 同一轮追加多条最终识别行：一次 poll 只吐一个，其余进小队列，
+    // 后续 poll 逐条吐出——绝不丢行（评审 P1-8 回归；旧单暂存槽直接丢）
+    try appendToFile(io, path, final_line2 ++ "\n" ++ final_line3 ++ "\n");
+    const l2 = m.poll(io).?;
+    try std.testing.expect(std.mem.indexOf(u8, l2, "来一首七里香") != null);
+    const l3 = m.poll(io).?;
+    try std.testing.expect(std.mem.indexOf(u8, l3, "停一下") != null);
+    try std.testing.expectEqual(@as(?[]const u8, null), m.poll(io));
+    try std.testing.expectEqual(@as(u64, 0), m.pending_dropped);
+    try std.testing.expectEqual(@as(u64, 3), m.lines_matched);
 
     // NewLine Event 组装：整行原文转义
     var out: [2048]u8 = undefined;
