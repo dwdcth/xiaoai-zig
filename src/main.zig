@@ -31,6 +31,7 @@ const fbank_mod = @import("kws/fbank.zig");
 const voiceprint_mod = @import("kws/voiceprint.zig");
 const lx06_mod = @import("system/lx06.zig");
 const open_xiaoai_mod = @import("client/open_xiaoai.zig");
+const ox_runtime_mod = @import("client/ox_runtime.zig");
 const doubao_mod = @import("client/doubao_o2.zig");
 const router_mod = @import("client/router.zig");
 const web_mod = @import("web.zig");
@@ -412,11 +413,21 @@ fn runMain(init: std.process.Init) !void {
         .websearch_api_key = cfg.doubao_websearch_api_key,
         .websearch_type = cfg.doubao_websearch_type,
     }, nowMs(io));
-    var ox_client = open_xiaoai_mod.Client{
-        .servers = cfg.servers(),
-        .switch_mode = cfg.switch_mode,
-        .switch_keywords = cfg.switch_keywords,
-    };
+
+    // open-xiaoai 客户端独立线程运行时（Round 4 最终集成）：
+    //   std.Thread.spawn 起独立线程（ReconnectDriver 退避重连 + Bridge 9 命令
+    //   RPC 服务端角色 + watcher 三件套 + RecordUplink 分块上行）；
+    //   主循环只走原子命令与 SPSC 环（pushRecordPcm / readPlayPcm），热路径无锁。
+    var ox_rt = try gpa.create(ox_runtime_mod.OxRuntime);
+    defer {
+        ox_rt.shutdown();
+        ox_rt.deinitBacking();
+        gpa.destroy(ox_rt);
+    }
+    try ox_rt.init(io, gpa);
+    ox_rt.exec_shell = true; // 真机：run_shell 真起子进程（停止脚本/系统联控）
+    ox_rt.applyConfig(io, &cfg);
+    try ox_rt.start();
 
     // 4.5 初始化声纹库与内置局域网网页配置后台（独立线程，不阻塞音频主循环）
     var web_state = try gpa.create(web_mod.SharedState);
@@ -474,9 +485,12 @@ fn runMain(init: std.process.Init) !void {
     var enc_total_ms: u64 = 0;
     var dec_total_ms: u64 = 0;
     var kws_steps: u64 = 0;
+    var play_gen: u32 = 0; // ox play 流的 AplayPlayer 播放代（start 时取，interrupt 后作废）
+    var play_read_buf: [4096]u8 = undefined; // play 环 → AplayPlayer 读出段
+    var play_scratch: [2048]i16 = undefined; // writePcmS16 软限幅 scratch
 
     log.print("xiaoai-zig ready (keywords={d}, kws_only={any}, ox_servers={d}, web={any}:{d})\n", .{
-        cg.num_keywords, cli.kws_only, ox_client.servers.len, cfg.web_enabled, cfg.web_port,
+        cg.num_keywords, cli.kws_only, cfg.servers().len, cfg.web_enabled, cfg.web_port,
     });
 
     while (true) {
@@ -489,6 +503,11 @@ fn runMain(init: std.process.Init) !void {
                 const eff = router.onNativeXiaoAiWake(t_now);
                 if (eff.interrupt_playback) _ = aplay.interrupt();
                 if (eff.cancel_cloud_response) o2_sess.cancelResponse();
+                if (eff.close_session) {
+                    // 原生「小爱同学」让位：ox 会话 dispose（断开连接 + 清重连意图）
+                    ox_rt.requestDispose();
+                    log.print("[native] xiaoai wake -> ox 会话 dispose\n", .{});
+                }
                 if (eff.native_led_takeover) _ = led.nativeTakeover(io);
                 zf.reset();
                 kws_dec.reset();
@@ -512,9 +531,9 @@ fn runMain(init: std.process.Init) !void {
                     o2_sess.cfg.system_role = cfg.doubao_system_role;
                     o2_sess.cfg.speaking_style = cfg.doubao_speaking_style;
                     o2_sess.cfg.websearch_api_key = cfg.doubao_websearch_api_key;
-                    ox_client.servers = cfg.servers();
-                    ox_client.switch_mode = cfg.switch_mode;
-                    ox_client.switch_keywords = cfg.switch_keywords;
+                    // ox 线程配置热重载：servers/switch 深拷贝快照 + driver 重建
+                    // （Round 4；连接不打断，重连取新 activeUrl）
+                    ox_rt.applyConfig(io, &cfg);
 
                     // 实时热重建 Aho-Corasick 唤醒词前缀树（无需重启！）
                     const new_kw_txt: []const u8 = if (cfg.keywords.len > 0)
@@ -592,6 +611,10 @@ fn runMain(init: std.process.Init) !void {
         if (cfg.kws_agc) {
             kws_agc.process(kws_mono[0..out_frames]);
         }
+
+        // open-xiaoai record 上行桥（Round 4）：增益规整后的 16k 单声道入 SPSC 环，
+        // ox 线程在服务端 start_recording 后按 1280 样本分块上行（未录音时排空）。
+        ox_rt.pushRecordPcm(kws_mono[0..out_frames]);
         const t_kws0 = nowMs(io);
         dsp_total_ms += t_kws0 -| t_dsp0;
 
@@ -647,12 +670,46 @@ fn runMain(init: std.process.Init) !void {
                             if (eff.interrupt_playback) _ = aplay.interrupt();
                             if (eff.cancel_cloud_response) o2_sess.cancelResponse();
                             if (eff.led_mode) |lm| led.setMode(io, lm);
-                            if (eff.switch_open_xiaoai) _ = ox_client.activeUrl();
+                            // 唤醒词 A（小智/音乐标签）→ switch 到 open-xiaoai 后端：
+                            // 真实拨号当前 activeUrl（Round 4：替换 activeUrl() 占位），
+                            // 连接后服务端驱动 start_recording/play 会话流转
+                            if (eff.switch_open_xiaoai) {
+                                ox_rt.requestConnect();
+                                log.print("[kws] 唤醒词 A 命中 -> 请求连接 open-xiaoai\n", .{});
+                            }
+                            // 原生让位残留退出 / `@结束` 退出词 → ox 会话 dispose
+                            if (eff.close_session) {
+                                ox_rt.requestDispose();
+                                log.print("[kws] 会话退出 -> ox 连接 dispose\n", .{});
+                            }
                         }
                     }
                 }
             }
         }
+
+        // open-xiaoai play 下行泵（Round 4）：ox 线程把 tag=play 的 Stream PCM 入
+        // SPSC 环，这里消费到 AplayPlayer（对齐 start_play 下发的采样率）；
+        // media_stop_request（stop_tts/stop_play）→ 打断当前播放代
+        if (ox_rt.media_stop_request.swap(false, .acq_rel)) {
+            _ = aplay.interrupt();
+        }
+        if (!aplay.playing.load(.acquire)) {
+            if (ox_rt.play_active.load(.acquire) and ox_rt.playHasData()) {
+                aplay.cfg.sample_rate = ox_rt.play_rate.load(.acquire);
+                aplay.start(io) catch {};
+                play_gen = aplay.generation.load(.acquire);
+            }
+        }
+        while (true) {
+            const n = ox_rt.readPlayPcm(&play_read_buf);
+            if (n == 0) break;
+            aplay.writePcmS16(io, play_gen, play_read_buf[0..n], &play_scratch) catch {
+                _ = aplay.interrupt();
+                break;
+            };
+        }
+        ox_rt.noteLocalPlaying(aplay.playing.load(.acquire));
 
         // 每 1s 同步实时遥测到网页后台
         if (t_now -| last_ui_sync_ms >= 1000) {
@@ -669,6 +726,20 @@ fn runMain(init: std.process.Init) !void {
             web_state.metrics.aec_db = @floatCast(kws_aec.reductionDb());
             web_state.metrics.agc_gain = @floatCast(kws_agc.gain);
             web_state.metrics.native_blocked = native_mon.isBlocked(t_now);
+            // open-xiaoai 连接状态注入（Round 4：web 展示快照）
+            {
+                var oxv: ox_runtime_mod.OxView = .{};
+                ox_rt.viewNow(io, &oxv);
+                web_state.metrics.ox_connected = oxv.connected;
+                web_state.metrics.ox_recording = oxv.recording;
+                const un = @min(oxv.url_len, web_state.metrics.ox_url_buf.len);
+                @memcpy(web_state.metrics.ox_url_buf[0..un], oxv.url_buf[0..un]);
+                web_state.metrics.ox_url_len = un;
+                web_state.metrics.ox_backoff_ms = oxv.backoff_ms;
+                web_state.metrics.ox_reconnects = oxv.reconnects;
+                web_state.metrics.ox_record_frames = oxv.record_frames;
+                web_state.metrics.ox_play_frames = oxv.play_frames;
+            }
             web_state.mu.unlock(io);
         }
 

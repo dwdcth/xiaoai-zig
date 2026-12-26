@@ -1,0 +1,889 @@
+//! open-xiaoai 客户端独立线程运行时（Round 4：main.zig 最终集成层）。
+//!
+//! 线程边界（跨线程只走原子量与 SPSC 环，主循环 90ms 热路径无锁无堆）：
+//!   - **主音频循环**（调用方 = main.zig）：
+//!     `pushRecordPcm`（SPSC 写）· `readPlayPcm`（SPSC 读）· `requestConnect`/
+//!     `requestDispose`（原子命令）· `applyConfig`（mu 保护配置快照）·
+//!     `viewNow`（1s 展示快照）· `noteLocalPlaying`（播放状态上报）
+//!   - **ox 线程**（本模块 `threadMain`，std.Thread.spawn）：
+//!     `ox_conn.Conn` + `ox_rpc.Bridge`（9 命令 RPC 服务端角色）+
+//!     `ReconnectDriver`（退避重连 + `-switch` 端点轮换）+
+//!     watcher 三件套（kws.log 唤醒 / instruction.log 识别 /
+//!     playing 变化边沿）+ `RecordUplink` 1280 样本分块上行
+//!
+//! 音频通道（语义均与 `.refs/open-xiaoai` Go 客户端对齐）：
+//!   - record 上行环（64KB ≈ 2s @16k S16）：主循环持续推入；`!recording`
+//!     时 ox 线程每轮排空——`startRecording` 之前的麦克风数据不上行
+//!     （Go 客户端同款语义）；主循环只写完整样本对（环满截断不破坏
+//!     16-bit 样本流对齐）
+//!   - play 下行环（64KB ≈ 1.4s @24k S16）：tag=play 的 Stream PCM 直接入
+//!     环，环满丢弃（audit §3.3「满了直接丢帧」），主循环消费到 AplayPlayer
+//!
+//! 命令语义：
+//!   - `requestConnect`：唤醒词 A 命中（router `switch_open_xiaoai`）→
+//!     真实拨号当前 activeUrl；断线后自动退避重连（1s→2s→…→backoff_cap_ms）
+//!   - `requestDispose`：原生「小爱同学」让位 / `@结束` 退出词（router
+//!     `close_session`）→ close(1000) 断开并清除重连意图（会话 dispose）
+//!   - `applyConfig`：启动时与网页配置热重载时同步 servers/switch 参数
+//!     （字符串深拷贝进本结构静态缓冲，不引用主循环 ini 缓冲）
+//!
+//! 媒体边沿（播放执行权全在主循环侧，ox 线程只发意图）：
+//!   start_play → `play_rate`/`play_active` 置位（主循环启动 AplayPlayer 并
+//!   对齐采样率）；stop_play → `media_stop_request` + 意图清除；stop_tts →
+//!   `media_stop_request` 一轮一次（打断当前代，会话可继续）
+
+const std = @import("std");
+const config_mod = @import("../config.zig");
+const audio = @import("../audio/ring_buffer.zig");
+const ox = @import("open_xiaoai.zig");
+const ox_conn = @import("ox_conn.zig");
+const ox_rpc = @import("ox_rpc.zig");
+const ox_media = @import("ox_media.zig");
+const ox_watcher = @import("ox_watcher.zig");
+const log = @import("../log.zig");
+
+pub const MAX_URL: usize = 256;
+pub const MAX_SWITCH_KW: usize = 128;
+/// record 上行环：2^16 = 65536B ≈ 2.05s @16k S16（须为 2 的幂）
+pub const RECORD_RING_BYTES: usize = 64 * 1024;
+/// play 下行环：2^16 ≈ 1.37s @24k S16（环满丢弃 = audit §3.3 丢帧语义）
+pub const PLAY_RING_BYTES: usize = 64 * 1024;
+/// watcher 三件套轮询节律（kws.log / instruction.log / playing 边沿）
+pub const WATCHER_POLL_MS: u64 = 200;
+
+/// web/UI 展示快照（`mu` 保护；ox 线程写、任意线程读）。
+pub const OxView = struct {
+    connected: bool = false,
+    recording: bool = false,
+    playing: bool = false,
+    url_buf: [MAX_URL]u8 = @splat(0),
+    url_len: usize = 0,
+    backoff_ms: u32 = 0,
+    /// 成功连接计数（含首次；dispose 后停止增长即「不再自动重连」的判定）
+    reconnects: u64 = 0,
+    record_frames: u64 = 0,
+    play_frames: u64 = 0,
+    dropped_play_bytes: u64 = 0,
+    last_event_buf: [48]u8 = @splat(0),
+    last_event_len: usize = 0,
+
+    pub fn url(self: *const OxView) []const u8 {
+        return self.url_buf[0..self.url_len];
+    }
+
+    pub fn lastEvent(self: *const OxView) []const u8 {
+        return self.last_event_buf[0..self.last_event_len];
+    }
+};
+
+pub const OxRuntime = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    thread: ?std.Thread = null,
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    /// run_shell 是否真起子进程（真机 true；无副作用测试置 false）
+    exec_shell: bool = true,
+    /// 重连退避上限（真机 30s；测试注入 ~50ms 加速）
+    backoff_cap_ms: u32 = 30_000,
+    /// watcher/playing 轮询节律（测试可调小）
+    watcher_poll_ms: u64 = WATCHER_POLL_MS,
+
+    // ---- 命令（主循环 → ox 线程；原子标志）----
+    connect_requested: std.atomic.Value(bool) = .init(false),
+    dispose_requested: std.atomic.Value(bool) = .init(false),
+    cfg_dirty: std.atomic.Value(bool) = .init(false),
+
+    // ---- 配置快照（cfg_mu 保护；主循环写、ox 线程读后重建 driver）----
+    cfg_mu: std.Io.Mutex = .init,
+    url_bufs: [config_mod.MAX_SERVERS][MAX_URL]u8 = undefined,
+    url_lens: [config_mod.MAX_SERVERS]usize = @splat(0),
+    url_count: usize = 0,
+    switch_mode: bool = false,
+    switch_kw_buf: [MAX_SWITCH_KW]u8 = undefined,
+    switch_kw_len: usize = 0,
+
+    // ---- 音频通道（SPSC ring；主循环 = record 生产者 / play 消费者）----
+    record_ring_backing: ?[]u8 = null,
+    play_ring_backing: ?[]u8 = null,
+    record_ring: audio.RingBuffer = undefined,
+    play_ring: audio.RingBuffer = undefined,
+
+    // ---- 媒体状态（ox 线程写、主循环读；播放执行权全在主循环侧）----
+    play_rate: std.atomic.Value(u32) = .init(24000),
+    play_active: std.atomic.Value(bool) = .init(false),
+    /// stop_tts / stop_play 到达：主循环据此对 AplayPlayer 执行一次 interrupt
+    media_stop_request: std.atomic.Value(bool) = .init(false),
+    /// 主循环上报的本地播放状态（aplay.playing；playing 边沿事件源）
+    playing_local: std.atomic.Value(bool) = .init(false),
+
+    // ---- 展示快照（mu 保护；ox 线程写、任意线程读）----
+    mu: std.Io.Mutex = .init,
+    view: OxView = .{},
+
+    // ------------------------------------------------------------------
+    // 主循环侧 API
+    // ------------------------------------------------------------------
+
+    pub fn init(self: *OxRuntime, io: std.Io, gpa: std.mem.Allocator) !void {
+        const rr = try gpa.alloc(u8, RECORD_RING_BYTES);
+        errdefer gpa.free(rr);
+        const pr = try gpa.alloc(u8, PLAY_RING_BYTES);
+        self.* = .{
+            .io = io,
+            .gpa = gpa,
+            .record_ring_backing = rr,
+            .play_ring_backing = pr,
+            .record_ring = audio.RingBuffer.init(rr) catch unreachable,
+            .play_ring = audio.RingBuffer.init(pr) catch unreachable,
+        };
+    }
+
+    /// 释放环后备缓冲（线程须先 shutdown）。
+    pub fn deinitBacking(self: *OxRuntime) void {
+        if (self.record_ring_backing) |b| self.gpa.free(b);
+        if (self.play_ring_backing) |b| self.gpa.free(b);
+        self.record_ring_backing = null;
+        self.play_ring_backing = null;
+    }
+
+    /// 启动 ox 独立线程（std.Thread.spawn 模式；幂等）。
+    pub fn start(self: *OxRuntime) !void {
+        if (self.thread != null) return;
+        self.stop_flag.store(false, .release);
+        self.thread = try std.Thread.spawn(.{}, threadMain, .{self});
+    }
+
+    /// 停止线程并 join（阻塞至多 ~1 个泵周期 + 尾部清理）。
+    pub fn shutdown(self: *OxRuntime) void {
+        self.stop_flag.store(true, .release);
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
+    }
+
+    /// 唤醒词 A / 切换词命中：真实拨号当前 activeUrl（断开后自动退避重连）。
+    pub fn requestConnect(self: *OxRuntime) void {
+        self.connect_requested.store(true, .release);
+    }
+
+    /// 原生让位 / 退出词：close(1000) 断开并停止重连意图（会话 dispose）。
+    pub fn requestDispose(self: *OxRuntime) void {
+        self.dispose_requested.store(true, .release);
+    }
+
+    /// 主循环：把 16k 单声道 S16 喂上行环（未录音时由 ox 线程排空）。
+    /// 只写完整样本对：环满截断不破坏 16-bit 样本流对齐。
+    pub fn pushRecordPcm(self: *OxRuntime, samples: []const i16) void {
+        const bytes = std.mem.sliceAsBytes(samples);
+        const even_len = bytes.len / 2 * 2;
+        _ = self.record_ring.write(bytes[0..even_len]);
+    }
+
+    /// 主循环：读出一段 play 下行 PCM（写往 AplayPlayer）。
+    pub fn readPlayPcm(self: *OxRuntime, dst: []u8) usize {
+        return self.play_ring.read(dst);
+    }
+
+    /// 主循环：play 环是否已有数据（播放启动判定用）。
+    pub fn playHasData(self: *const OxRuntime) bool {
+        self.play_ring.readable() > 0;
+    }
+
+    /// 主循环：上报本地播放状态（playing 变化边沿事件的源）。
+    pub fn noteLocalPlaying(self: *OxRuntime, playing: bool) void {
+        self.playing_local.store(playing, .release);
+    }
+
+    /// 主循环：同步配置快照（启动时与网页热重载时；深拷贝，ini 缓冲可自由回收）。
+    pub fn applyConfig(self: *OxRuntime, io: std.Io, cfg: *const config_mod.Config) void {
+        self.cfg_mu.lockUncancelable(io);
+        defer self.cfg_mu.unlock(io);
+        const srvs = cfg.servers();
+        self.url_count = @min(srvs.len, config_mod.MAX_SERVERS);
+        for (srvs[0..self.url_count], 0..) |s, i| {
+            const n = @min(s.len, MAX_URL);
+            @memcpy(self.url_bufs[i][0..n], s[0..n]);
+            self.url_lens[i] = n;
+        }
+        self.switch_mode = cfg.switch_mode;
+        const sk = @min(cfg.switch_keywords.len, MAX_SWITCH_KW);
+        @memcpy(self.switch_kw_buf[0..sk], cfg.switch_keywords[0..sk]);
+        self.switch_kw_len = sk;
+        self.cfg_dirty.store(true, .release);
+    }
+
+    /// 任意线程：取展示快照（mu 内深拷贝到 out）。
+    pub fn viewNow(self: *OxRuntime, io: std.Io, out: *OxView) void {
+        self.mu.lockUncancelable(io);
+        out.* = self.view;
+        self.mu.unlock(io);
+    }
+
+    // ------------------------------------------------------------------
+    // ox 线程主体
+    // ------------------------------------------------------------------
+
+    fn threadMain(self: *OxRuntime) void {
+        // Conn（rx/frag 各 64KB 缓冲）与 Bridge 堆分配，防线程栈超限
+        const conn = self.gpa.create(ox_conn.Conn) catch return;
+        defer self.gpa.destroy(conn);
+        var seed_bytes: [8]u8 = undefined;
+        self.io.random(&seed_bytes);
+        conn.* = ox_conn.Conn.init(self.io, self.gpa, std.mem.readInt(u64, &seed_bytes, .little));
+        conn.exec_shell = self.exec_shell;
+        defer conn.deinit();
+
+        const bridge = self.gpa.create(ox_rpc.Bridge) catch return;
+        defer self.gpa.destroy(bridge);
+        bridge.* = ox_rpc.Bridge.init(self.io, self.gpa);
+        defer bridge.deinit();
+        bridge.exec_shell = self.exec_shell;
+        bridge.attach(conn);
+
+        // watcher 三件套（kws.log 唤醒 / instruction.log 最终识别 / playing 边沿）
+        const kws_mon = self.gpa.create(ox_watcher.KwsLogMonitor) catch return;
+        defer self.gpa.destroy(kws_mon);
+        kws_mon.* = ox_watcher.KwsLogMonitor.init("/tmp/open-xiaoai/kws.log");
+
+        const instr_mon = self.gpa.create(ox_watcher.InstructionMonitor) catch return;
+        defer self.gpa.destroy(instr_mon);
+        instr_mon.* = ox_watcher.InstructionMonitor.init("/tmp/mico_aivs_lab/instruction.log");
+
+        const playing_mon = self.gpa.create(ox_media.PlayingMonitor) catch return;
+        defer self.gpa.destroy(playing_mon);
+        playing_mon.* = .{};
+
+        self.loopInner(conn, bridge, kws_mon, instr_mon, playing_mon);
+    }
+
+    /// ox 线程主循环：命令应用 → 拨号/重连 → 泵 → Bridge → 媒体边沿 →
+    /// record 上行 → watcher 三件套。
+    fn loopInner(
+        self: *OxRuntime,
+        conn: *ox_conn.Conn,
+        bridge: *ox_rpc.Bridge,
+        kws_mon: *ox_watcher.KwsLogMonitor,
+        instr_mon: *ox_watcher.InstructionMonitor,
+        playing_mon: *ox_media.PlayingMonitor,
+    ) void {
+        const io = self.io;
+
+        // driver/url 快照（栈上，与 driver 同帧存活；cfg_dirty 时重建）
+        var urls_buf: [config_mod.MAX_SERVERS][MAX_URL]u8 = undefined;
+        var url_slices: [config_mod.MAX_SERVERS][]const u8 = @splat("");
+        var url_n: usize = 0;
+        var sw_mode: bool = false;
+        var driver_kw_buf: [MAX_SWITCH_KW]u8 = undefined;
+        var driver_kw_len: usize = 0;
+        self.snapshotConfig(io, &urls_buf, &url_slices, &url_n, &sw_mode, &driver_kw_buf, &driver_kw_len);
+        var driver = ox_conn.ReconnectDriver.init(
+            url_slices[0..url_n],
+            sw_mode,
+            driver_kw_buf[0..driver_kw_len],
+        );
+
+        // 连接意图：requestConnect 置位后保持自动退避重连；dispose 清除
+        var auto_reconnect = false;
+        var recording_prev = false;
+        var playing_prev = false;
+        var stop_tts_seen = false;
+        var last_watcher_ms: u64 = 0;
+        var uplink = ox_media.RecordUplink{};
+
+        while (!self.stop_flag.load(.acquire)) {
+            const t_now = nowMs(io);
+
+            // ---- A) 配置热重载应用（driver 重建；进行中连接不打断）----
+            if (self.cfg_dirty.swap(false, .acq_rel)) {
+                self.snapshotConfig(io, &urls_buf, &url_slices, &url_n, &sw_mode, &driver_kw_buf, &driver_kw_len);
+                driver = ox_conn.ReconnectDriver.init(
+                    url_slices[0..url_n],
+                    sw_mode,
+                    driver_kw_buf[0..driver_kw_len],
+                );
+            }
+
+            // ---- B) dispose 命令：断开 + 停止重连意图（会话 dispose）----
+            if (self.dispose_requested.swap(false, .acq_rel)) {
+                if (conn.connected()) {
+                    conn.close(1000);
+                    log.print("[ox] dispose：会话结束断开\n", .{});
+                }
+                auto_reconnect = false;
+                self.setViewConnected(io, false);
+            }
+
+            // ---- C) 连接命令：唤醒词 A 命中 → 拨号意图置位 ----
+            if (self.connect_requested.swap(false, .acq_rel)) {
+                auto_reconnect = true;
+            }
+
+            // ---- D) 未连接：拨号（退避重连）或空转等待 ----
+            if (!conn.connected()) {
+                if (!auto_reconnect or url_n == 0) {
+                    sleepBreakable(self, 20);
+                    continue;
+                }
+                const url = driver.activeUrl();
+                conn.connect(url) catch {
+                    const delay = @min(driver.markDisconnected(), self.backoff_cap_ms);
+                    self.setBackoff(io, delay);
+                    log.print("[ox] 连接失败 {s}：退避 {d}ms\n", .{ url, delay });
+                    sleepBreakable(self, delay);
+                    continue;
+                };
+                driver.markConnected();
+                self.bump(io, .reconnect, 1);
+                self.setViewConnected(io, true);
+                self.setViewUrl(io, url);
+                log.print("[ox] 已连接 {s}（101/Accept 校验通过）\n", .{url});
+                // 断线重连后的旧会话残余意图对齐（防误判边沿）
+                recording_prev = bridge.recording;
+                playing_prev = bridge.playing;
+                stop_tts_seen = false;
+            }
+
+            // ---- E) 连接活跃：泵入站（100ms 节律；ping 自动回 pong）----
+            const ev = conn.pump(100) catch {
+                // 协议错误：按断线处理（被顶替容忍，audit:63）
+                conn.close(1000);
+                continue;
+            };
+            if (ev) |e| {
+                switch (e) {
+                    .stream => |s| {
+                        log.print("[ox] <- Stream tag={s} {d}B\n", .{ s.tag, s.bytes.len });
+
+                        if (std.mem.eql(u8, s.tag, "play")) {
+                            const n = self.play_ring.write(s.bytes);
+                            if (n < s.bytes.len) self.bump(io, .play_drop, s.bytes.len - n);
+                            self.bump(io, .play_frame, 1);
+                        }
+                        // 其余 tag（record 回显等）静默忽略
+                    },
+                    .closed => {
+                        const delay = @min(driver.markDisconnected(), self.backoff_cap_ms);
+                        self.setViewConnected(io, false);
+                        log.print("[ox] 连接关闭 code={d} clean={}：退避 {d}ms\n", .{
+                            e.closed.code, e.closed.clean, delay,
+                        });
+                        self.setBackoff(io, delay);
+                        sleepBreakable(self, delay);
+                        continue;
+                    },
+                    .handled_request => |hr| self.setLastEvent(io, hr.command),
+                    .response => |r| self.setLastEvent(
+                        io,
+                        if (r.matched) "response" else "response:unmatched",
+                    ),
+                    .event => |evn| self.setLastEvent(io, evn.name),
+                }
+            }
+
+            // ---- F) Bridge 异步 shell 完成事件回发 ----
+            bridge.pump(conn);
+
+            // ---- G) 媒体边沿检测（bridge 在本线程；播放执行权在主循环）----
+            if (bridge.playing != playing_prev) {
+                if (bridge.playing) {
+                    var ac = ox.AudioConfig{ .sample_rate = 24000 };
+                    if (bridge.last_action) |a| switch (a) {
+                        .start_play => |c| ac = c,
+                        else => {},
+                    };
+                    self.play_rate.store(ac.sample_rate, .release);
+                    self.play_active.store(true, .release);
+                    log.print("[ox] start_play：rate={d}\n", .{ac.sample_rate});
+                } else {
+                    self.media_stop_request.store(true, .release);
+                    self.play_active.store(false, .release);
+                    log.print("[ox] stop_play：停播打断\n", .{});
+                }
+                playing_prev = bridge.playing;
+                stop_tts_seen = false;
+            }
+            if (bridge.last_action) |a| {
+                const is_stop_tts = (a == .stop_tts);
+                if (is_stop_tts and !stop_tts_seen) {
+                    stop_tts_seen = true;
+                    self.media_stop_request.store(true, .release);
+                    log.print("[ox] stop_tts：打断本地播放\n", .{});
+                }
+            }
+
+            // ---- H) record 上行消费（recording 时；1280 样本分块）----
+            if (bridge.recording) {
+                var chunk_buf: [4096]u8 = undefined;
+                var emitted: usize = 0;
+                while (true) {
+                    const n = self.record_ring.read(&chunk_buf);
+                    if (n == 0) break;
+                    emitted += feedUplink(&uplink, conn, chunk_buf[0..n]);
+                }
+                if (emitted > 0) self.bump(io, .record_frame, emitted);
+                if (!recording_prev) self.setViewRecording(io, true);
+                recording_prev = true;
+            } else {
+                if (recording_prev) {
+                    // stop_recording 边沿：尾帧冲刷（audit §3.2）
+                    const flushed = flushUplink(&uplink, conn);
+                    if (flushed > 0) self.bump(io, .record_frame, flushed);
+                    self.setViewRecording(io, false);
+                }
+                // 未录音：排空环（start 前语音不上行，Go 客户端同款语义）
+                var drop_buf: [4096]u8 = undefined;
+                while (self.record_ring.read(&drop_buf) > 0) {}
+                recording_prev = false;
+            }
+
+            // ---- I) watcher 三件套（watcher_poll_ms 节律）----
+            if (t_now -| last_watcher_ms >= self.watcher_poll_ms) {
+                last_watcher_ms = t_now;
+                // kws.log 唤醒命中 → 转发 kws 事件（audit §4.1；
+                // switch 匹配不在 kws 路径——Go 端 main.go:98 直发）
+                while (kws_mon.poll(io)) |kw| {
+                    log.print("[ox] kws.log 唤醒：{s}\n", .{kw});
+                    if (conn.connected()) sendKwsEvent(conn, kw) catch break;
+                }
+                // instruction.log 最终识别 → switch 词命中即轮换端点重连
+                // （不转发，audit §4.2 / Go 端 main.go:92-104）；否则转发 NewLine
+                while (instr_mon.poll(io)) |line| {
+                    if (self.localSwitchMatch(io, line) and driver.maybeSwitch(line)) {
+                        log.print("[ox] 切换词命中：轮换服务端并重连\n", .{});
+                        auto_reconnect = true;
+                        if (conn.connected()) conn.close(1000);
+                        self.setViewConnected(io, false);
+                        break;
+                    }
+                    if (conn.connected()) sendNewLineEvent(conn, line) catch break;
+                }
+                // playing 变化边沿（主循环上报的本地播放状态 → playing 事件，
+                // audit §4.3「只在变化时上报」）
+                const pl = self.playing_local.load(.acquire);
+                if (playing_mon.observe(if (pl) "1" else "")) |st| {
+                    self.setViewPlaying(io, st != .Idle);
+                    if (conn.connected()) {
+                        var id_buf: [36]u8 = undefined;
+                        var seed_bytes: [8]u8 = undefined;
+                        io.random(&seed_bytes);
+                        const id = ox.formatUuidV4(
+                            std.mem.readInt(u64, &seed_bytes, .little),
+                            &id_buf,
+                        );
+                        var ev_buf: [128]u8 = undefined;
+                        if (ox.encodeEventPlaying(id, st, &ev_buf)) |playing_ev| {
+                            conn.sendText(playing_ev) catch {};
+                        } else |_| {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// cfg_mu 内快照配置到调用方提供的缓冲（切片指向 urls_buf/driver_kw_buf，
+    /// 与 driver 同一栈帧存活）。
+    fn snapshotConfig(
+        self: *OxRuntime,
+        io: std.Io,
+        urls_buf: *[config_mod.MAX_SERVERS][MAX_URL]u8,
+        url_slices: *[config_mod.MAX_SERVERS][]const u8,
+        out_n: *usize,
+        out_sw_mode: *bool,
+        out_kw_buf: *[MAX_SWITCH_KW]u8,
+        out_kw_len: *usize,
+    ) void {
+        self.cfg_mu.lockUncancelable(io);
+        defer self.cfg_mu.unlock(io);
+        out_n.* = self.url_count;
+        for (0..self.url_count) |i| {
+            const len = self.url_lens[i];
+            @memcpy(urls_buf[i][0..len], self.url_bufs[i][0..len]);
+            url_slices[i] = urls_buf[i][0..len];
+        }
+        out_sw_mode.* = self.switch_mode;
+        out_kw_len.* = self.switch_kw_len;
+        @memcpy(out_kw_buf[0..self.switch_kw_len], self.switch_kw_buf[0..self.switch_kw_len]);
+    }
+
+    /// 本地切换词匹配（「小智模式/对话模式」；命中 = 上层应轮换端点且
+    /// **不**转发该识别行——audit §4.2 与 Go 端 `main.go:92-104` 对齐）。
+    fn localSwitchMatch(self: *OxRuntime, io: std.Io, text: []const u8) bool {
+        self.cfg_mu.lockUncancelable(io);
+        defer self.cfg_mu.unlock(io);
+        if (!self.switch_mode or self.url_count <= 1) return false;
+        const kws = self.switch_kw_buf[0..self.switch_kw_len];
+        var it = std.mem.tokenizeAny(u8, kws, ",，");
+        while (it.next()) |kw| {
+            const k = std.mem.trim(u8, kw, " \t");
+            if (k.len > 0 and std.mem.indexOf(u8, text, k) != null) return true;
+        }
+        return false;
+    }
+
+    // -- 展示快照更新（mu 保护）--
+
+    fn setViewConnected(self: *OxRuntime, io: std.Io, connected: bool) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.view.connected = connected;
+        if (!connected) {
+            self.view.recording = false;
+            self.view.playing = false;
+        }
+    }
+
+    fn setViewRecording(self: *OxRuntime, io: std.Io, recording: bool) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.view.recording = recording;
+    }
+
+    fn setViewPlaying(self: *OxRuntime, io: std.Io, playing: bool) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.view.playing = playing;
+    }
+
+    fn setViewUrl(self: *OxRuntime, io: std.Io, url: []const u8) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const n = @min(url.len, self.view.url_buf.len);
+        @memcpy(self.view.url_buf[0..n], url[0..n]);
+        self.view.url_len = n;
+    }
+
+    fn setBackoff(self: *OxRuntime, io: std.Io, ms: u32) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.view.backoff_ms = ms;
+    }
+
+    fn setLastEvent(self: *OxRuntime, io: std.Io, name: []const u8) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const n = @min(name.len, self.view.last_event_buf.len);
+        @memcpy(self.view.last_event_buf[0..n], name[0..n]);
+        self.view.last_event_len = n;
+    }
+
+    const Counter = enum { record_frame, play_frame, reconnect, play_drop };
+
+    fn bump(self: *OxRuntime, io: std.Io, which: Counter, n: u64) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        switch (which) {
+            .record_frame => self.view.record_frames += n,
+            .play_frame => self.view.play_frames += n,
+            .reconnect => self.view.reconnects += n,
+            .play_drop => self.view.dropped_play_bytes += n,
+        }
+    }
+};
+
+// ------------------------------------------------------------------
+// 纯辅助函数
+// ------------------------------------------------------------------
+
+fn nowMs(io: std.Io) u64 {
+    const ts = std.Io.Clock.awake.now(io);
+    const ms = ts.toMilliseconds();
+    return if (ms < 0) 0 else @intCast(ms);
+}
+
+/// 可打断的退避睡眠（20ms 粒度检查 stop_flag）。
+fn sleepBreakable(rt: *OxRuntime, total_ms: u32) void {
+    var remaining: u32 = total_ms;
+    while (remaining > 0 and !rt.stop_flag.load(.acquire)) {
+        const chunk: u32 = @min(20, remaining);
+        std.Io.sleep(rt.io, .fromMilliseconds(chunk), .awake) catch {};
+        remaining -= chunk;
+    }
+}
+
+/// RecordUplink 分块上行 emit（满 2560B 自动成帧发送）。
+fn uplinkEmitFrame(conn: *ox_conn.Conn, io: std.Io, frame: *const [ox_media.RECORD_CHUNK_BYTES]u8) void {
+    var id_buf: [36]u8 = undefined;
+    var seed_bytes: [8]u8 = undefined;
+    io.random(&seed_bytes);
+    const sid = ox.formatUuidV4(std.mem.readInt(u64, &seed_bytes, .little), &id_buf);
+    conn.sendStreamPcm(sid, "record", frame) catch {
+        // 发送失败 = 连接断开；丢帧，断开由泵路径统一处理
+    };
+}
+
+/// 把环里读出的一段 S16 字节流喂进 RecordUplink（1280 样本自动成帧上行）。
+/// 返回本段成帧数。`chunk.len` 恒为偶数（主循环 pushRecordPcm 只写完整样本对，
+/// ox 线程按 4096B 偶数段读出），样本流永不错位。字节按 little-endian
+/// 显式解包（环是 u8 对齐，直接切片转 i16 会有对齐问题）。
+fn feedUplink(uplink: *ox_media.RecordUplink, conn: *ox_conn.Conn, chunk: []const u8) usize {
+    const Ctx = struct {
+        conn: *ox_conn.Conn,
+        io: std.Io,
+        fn emit(c: @This(), frame: *const [ox_media.RECORD_CHUNK_BYTES]u8) void {
+            uplinkEmitFrame(c.conn, c.io, frame);
+        }
+    };
+    const ctx = Ctx{ .conn = conn, .io = conn.io };
+    var tmp: [2048]i16 = undefined;
+    var pos: usize = 0;
+    var emitted: usize = 0;
+    while (pos < chunk.len) {
+        const take = @min(tmp.len, (chunk.len - pos) / 2);
+        if (take == 0) break; // 残余 < 2B（理论不可达：环内恒偶数）
+        for (0..take) |i| {
+            tmp[i] = std.mem.readInt(i16, chunk[pos + i * 2 ..][0..2], .little);
+        }
+        pos += take * 2;
+        emitted += uplink.pushSamples(tmp[0..take], ctx, Ctx.emit);
+    }
+    return emitted;
+}
+
+/// stop_recording 尾帧冲刷（audit §3.2），返回冲出帧数（0/1）。
+fn flushUplink(uplink: *ox_media.RecordUplink, conn: *ox_conn.Conn) usize {
+    const Ctx = struct {
+        conn: *ox_conn.Conn,
+        io: std.Io,
+        fn emit(c: @This(), frame: []const u8) void {
+            var id_buf: [36]u8 = undefined;
+            var seed_bytes: [8]u8 = undefined;
+            c.io.random(&seed_bytes);
+            const sid = ox.formatUuidV4(std.mem.readInt(u64, &seed_bytes, .little), &id_buf);
+            c.conn.sendStreamPcm(sid, "record", frame) catch {};
+        }
+    };
+    const ctx = Ctx{ .conn = conn, .io = conn.io };
+    return uplink.flush(ctx, Ctx.emit);
+}
+
+/// 发送 kws 唤醒事件（`{"Event":{...,"event":"kws","data":{"Type":"Keyword","Keyword":...}}}`，
+/// 与 Go 端 `SendEvent("kws", KwsMonitorEvent{Type:"Keyword",...})` 对齐）。
+fn sendKwsEvent(conn: *ox_conn.Conn, keyword: []const u8) !void {
+    var id_buf: [36]u8 = undefined;
+    var seed_bytes: [8]u8 = undefined;
+    conn.io.random(&seed_bytes);
+    const id = ox.formatUuidV4(std.mem.readInt(u64, &seed_bytes, .little), &id_buf);
+    var ev_buf: [512]u8 = undefined;
+    const ev = try ox.encodeEventKws(id, keyword, &ev_buf);
+    try conn.sendText(ev);
+}
+
+/// 发送 instruction 最终识别事件（`{"Event":{...,"event":"instruction",
+/// "data":{"NewLine":"<整行原文>"}}}`，audit §4.2；与 Go 端
+/// `SendEvent("instruction", event)` 对齐——event 名 = "instruction"）。
+fn sendNewLineEvent(conn: *ox_conn.Conn, line: []const u8) !void {
+    var data_buf: [4096]u8 = undefined;
+    const data = try ox_watcher.newLineDataJson(line, &data_buf);
+    var id_buf: [36]u8 = undefined;
+    var seed_bytes: [8]u8 = undefined;
+    conn.io.random(&seed_bytes);
+    const id = ox.formatUuidV4(std.mem.readInt(u64, &seed_bytes, .little), &id_buf);
+    // newLineDataJson 输出最长 ~4096 + 信封开销 ~96
+    var ev_buf: [4200]u8 = undefined;
+    const ev = try ox_conn.encodeEventJson(id, "instruction", data, &ev_buf);
+    try conn.sendText(ev);
+}
+
+// ------------------------------------------------------------------
+// 单元测试（host native；loopback MockServer 全链路）
+// ------------------------------------------------------------------
+
+const std_testing = std.testing;
+
+/// 自旋等待（20ms 步进）至超时预算：`cond` 为带 `fn check(@This()) bool`
+/// 的匿名结构体实例。成功返回 void，超时返回错误。
+fn spinWait(io: std.Io, budget_ms: u64, cond: anytype) !void {
+    const max_spins = @max(1, budget_ms / 20);
+    var spins: usize = 0;
+    while (spins < max_spins) : (spins += 1) {
+        if (cond.check()) return;
+        std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+    }
+    return error.SpinWaitTimeout;
+}
+
+test "OxRuntime loopback：连接→get_version 由 Bridge 自动回复→play 帧入环→record 分块上行→dispose 断开" {
+    const io = std_testing.io;
+    const gpa = std_testing.allocator;
+
+    // initial_delay_ms = 静默期：给测试线程在 connected 置位后喂 record PCM
+    // 留出时间窗（mock 流程 ping→rpc→play→close 本身毫秒级走完）
+    var m = ox_conn.MockServer{
+        .io = io,
+        .gpa = gpa,
+        // id 用 req-1：MockServer 的 Response 校验（expectServerFrame 后硬编码
+        // 要求含 "req-1"）——Bridge 的 encodeResponseOk 回显请求 id，对齐后
+        // m.got_response 才会置位且不触发 failNow
+        .rpc_json = "{\"Request\":{\"id\":\"req-1\",\"command\":\"start_recording\"}}",
+        .response_marker = "\"code\":0",
+        .initial_delay_ms = 800,
+        // 全链路时序：play 帧发出后先等客户端首条 record 上行帧再 close——
+        // 否则 mock 在同一个 tick 里走完 start_recording→play→close，
+        // recording 刚置位连接就断，record 环永远没机会在活连接上成帧上行
+        .wait_record_then_close = true,
+    };
+    const mth = try std.Thread.spawn(.{}, ox_conn.MockServer.run, .{&m});
+    const port = try ox_conn.waitForMockPort(&m, io);
+
+    var rt: OxRuntime = undefined;
+    try rt.init(io, gpa);
+    defer rt.deinitBacking();
+    rt.exec_shell = false; // 无副作用测试
+    rt.backoff_cap_ms = 50; // 重连退避加速
+    rt.watcher_poll_ms = 50;
+
+    var cfg = config_mod.Config{};
+    var url_buf1: [64]u8 = undefined;
+    const mock_url = try std.fmt.bufPrint(&url_buf1, "ws://127.0.0.1:{d}", .{port});
+    cfg.open_xiaoai_servers_buf[0] = mock_url;
+    cfg.open_xiaoai_server_count = 1;
+    rt.applyConfig(io, &cfg);
+    // 深拷贝语义验证：覆盖 cfg 的栈缓冲后快照不受影响
+    @memset(&url_buf1, 'z');
+
+    try rt.start();
+    rt.requestConnect();
+
+    // 等 connected（拨号 + 握手；静默期 800ms 之内）
+    try spinWait(io, 5_000, struct {
+        rt: *OxRuntime,
+        io: std.Io,
+        fn check(s: @This()) bool {
+            var v: OxView = .{};
+            s.rt.viewNow(s.io, &v);
+            return v.connected;
+        }
+    }{ .rt = &rt, .io = io });
+
+    // 模拟主循环推流（每 20ms 推 1280 样本 = 64k/s，4x 实时加速）持续喂上行环：
+    // `!recording` 时环被 ox 线程排空（start 前语音不上行，Go 客户端同款
+    // 语义）——必须持续推流，recording=true（mock 静默期后发
+    // start_recording）后成帧上行；play 帧（mock 在 rpc Response 后发
+    // 0x01 0x02 0x03 0x04）同时等待。
+    // record 断言 ≥ 1：mock 收到第一个 record 帧即断开（readServerFrame
+    // 单帧返回后线程退出），recording 窗口有限——一帧上行即已证明全链路
+    // （start_recording 命令 → Bridge.recording → 环消费 → 1280 样本分块
+    // → sendStreamPcm → mock 收到）。
+    var pcm_chunk: [1280]i16 = undefined;
+    @memset(&pcm_chunk, 0x11);
+    var record_ok = false;
+    var play_n: usize = 0;
+    var play_out: [16]u8 = undefined;
+    var spins: usize = 0;
+    while (spins < 500) : (spins += 1) { // 10s 预算 @20ms
+        rt.pushRecordPcm(&pcm_chunk);
+        var v: OxView = .{};
+        rt.viewNow(io, &v);
+        record_ok = record_ok or v.record_frames >= 1;
+        if (play_n == 0) play_n = rt.readPlayPcm(&play_out);
+        if (record_ok and play_n > 0) break;
+        std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+    }
+    try std_testing.expect(record_ok);
+    try std_testing.expectEqual(@as(usize, 5), play_n);
+    try std_testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x01, 0x02, 0x03 }, play_out[0..4]);
+
+    // dispose：断开 + 重连意图清除
+    rt.requestDispose();
+    try spinWait(io, 5_000, struct {
+        rt: *OxRuntime,
+        io: std.Io,
+        fn check(s: @This()) bool {
+            var v: OxView = .{};
+            s.rt.viewNow(s.io, &v);
+            return !v.connected;
+        }
+    }{ .rt = &rt, .io = io });
+
+    rt.shutdown();
+    mth.join();
+    try std_testing.expect(m.fail == null);
+    try std_testing.expect(m.got_pong);
+    try std_testing.expect(m.got_response);
+}
+
+test "OxRuntime idle：未请求连接时线程空转且 shutdown 干净退出" {
+    const io = std_testing.io;
+    const gpa = std_testing.allocator;
+
+    var rt: OxRuntime = undefined;
+    try rt.init(io, gpa);
+    defer rt.deinitBacking();
+    rt.watcher_poll_ms = 30;
+
+    try rt.start();
+    // 无命令空转若干毫秒（排空/轮询路径走一轮以上）
+    std.Io.sleep(io, .fromMilliseconds(150), .awake) catch {};
+    rt.shutdown();
+
+    var v: OxView = .{};
+    rt.viewNow(io, &v);
+    try std_testing.expect(!v.connected);
+}
+
+test "OxRuntime dispose 后不再自动重连（连接意图清除）" {
+    const io = std_testing.io;
+    const gpa = std_testing.allocator;
+
+    var m = ox_conn.MockServer{
+        .io = io,
+        .gpa = gpa,
+        .initial_delay_ms = 800, // 给测试线程留 connected 观察窗
+    };
+    const mth = try std.Thread.spawn(.{}, ox_conn.MockServer.run, .{&m});
+    const port = try ox_conn.waitForMockPort(&m, io);
+
+    var rt: OxRuntime = undefined;
+    try rt.init(io, gpa);
+    defer rt.deinitBacking();
+    rt.exec_shell = false;
+    rt.backoff_cap_ms = 50;
+    rt.watcher_poll_ms = 50;
+
+    var cfg = config_mod.Config{};
+    var url_buf1: [64]u8 = undefined;
+    const mock_url = try std.fmt.bufPrint(&url_buf1, "ws://127.0.0.1:{d}", .{port});
+    cfg.open_xiaoai_servers_buf[0] = mock_url;
+    cfg.open_xiaoai_server_count = 1;
+    rt.applyConfig(io, &cfg);
+
+    try rt.start();
+    rt.requestConnect();
+    try spinWait(io, 5_000, struct {
+        rt: *OxRuntime,
+        io: std.Io,
+        fn check(s: @This()) bool {
+            var v: OxView = .{};
+            s.rt.viewNow(s.io, &v);
+            return v.connected;
+        }
+    }{ .rt = &rt, .io = io });
+
+    // 连接后立刻 dispose：断开 + auto_reconnect 清除
+    rt.requestDispose();
+    try spinWait(io, 5_000, struct {
+        rt: *OxRuntime,
+        io: std.Io,
+        fn check(s: @This()) bool {
+            var v: OxView = .{};
+            s.rt.viewNow(s.io, &v);
+            return !v.connected;
+        }
+    }{ .rt = &rt, .io = io });
+    var v1: OxView = .{};
+    rt.viewNow(io, &v1);
+    const reconnects_after_dispose = v1.reconnects;
+
+    // dispose 后静置：意图已清 → 不再自动重连（reconnects 不增长）
+    std.Io.sleep(io, .fromMilliseconds(500), .awake) catch {};
+    var v2: OxView = .{};
+    rt.viewNow(io, &v2);
+    try std_testing.expect(!v2.connected);
+    try std_testing.expectEqual(reconnects_after_dispose, v2.reconnects);
+
+    rt.shutdown();
+    mth.join();
+    // mock 静默期被客户端 close 断开：ping 写失败属预期（不算 fail）
+    try std_testing.expect(m.fail == null);
+}

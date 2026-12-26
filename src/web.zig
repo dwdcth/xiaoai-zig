@@ -35,6 +35,16 @@ pub const LiveMetrics = struct {
     last_prompt_buf: [512]u8 = @splat(0),
     last_prompt_len: usize = 0,
 
+    // open-xiaoai 客户端连接状态（Round 4：主循环 1s 从 OxRuntime.view 拷贝）
+    ox_connected: bool = false,
+    ox_recording: bool = false,
+    ox_url_buf: [96]u8 = @splat(0),
+    ox_url_len: usize = 0,
+    ox_backoff_ms: u32 = 0,
+    ox_reconnects: u64 = 0,
+    ox_record_frames: u64 = 0,
+    ox_play_frames: u64 = 0,
+
     pub fn setWake(self: *LiveMetrics, phrase: []const u8, score: f32) void {
         const n = @min(phrase.len, self.last_wake_buf.len);
         @memcpy(self.last_wake_buf[0..n], phrase[0..n]);
@@ -392,7 +402,19 @@ fn buildStatusJson(io: std.Io, state: *SharedState, out: []u8) ![]const u8 {
         },
     );
     try writeJsonStr(w, m.last_prompt_buf[0..m.last_prompt_len]);
-    try w.writeAll("\"}}");
+    // open-xiaoai 连接状态（Round 4 注入；主循环 1s 从 OxRuntime.view 拷贝而来）
+    try w.print(
+        "\"}},\"ox_connected\":{s},\"ox_recording\":{s},\"ox_url\":\"",
+        .{
+            if (m.ox_connected) "true" else "false",
+            if (m.ox_recording) "true" else "false",
+        },
+    );
+    try writeJsonStr(w, m.ox_url_buf[0..m.ox_url_len]);
+    try w.print(
+        "\",\"ox_backoff_ms\":{d},\"ox_reconnects\":{d},\"ox_record_frames\":{d},\"ox_play_frames\":{d}}}",
+        .{ m.ox_backoff_ms, m.ox_reconnects, m.ox_record_frames, m.ox_play_frames },
+    );
     return out[0..fbs.end];
 }
 

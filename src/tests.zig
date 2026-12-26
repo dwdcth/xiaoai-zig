@@ -30,6 +30,7 @@ test {
     _ = @import("client/ox_media.zig"); // 媒体桥：play 丢帧队列/record 1280 样本分块/mute_stat 解析
     _ = @import("client/ox_watcher.zig"); // 日志监视器：FileTail/kws.log ts@kw 去重/instruction SpeechRecognizer 过滤
     _ = @import("client/ox_rpc.zig"); // RPC 服务端角色接线：9 命令真实执行（run_shell 异步/媒体动作）
+    _ = @import("client/ox_runtime.zig"); // Round 4：独立线程运行时（loopback 全链路集成测试）
     _ = @import("client/doubao_o2.zig");
     _ = @import("client/router.zig");
     _ = @import("system/lx06.zig");

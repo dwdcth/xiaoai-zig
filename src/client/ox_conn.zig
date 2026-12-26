@@ -917,6 +917,10 @@ pub const MockServer = struct {
     rpc_script: ?[]const u8 = null,
     /// 非 null 时：原样发送该 Request JSON（优先于 rpc_script；供任意 command 联调）。
     rpc_json: ?[]const u8 = null,
+    /// true 时：发完 Stream 帧后先等收到一条客户端 record 上行（binary 帧，
+    /// 8s 超时兜底）再走 close 流程——供 ox_runtime loopback 全链路测试
+    /// （否则 close_after 在同一 tick 内断开，recording 刚置位连接就没了）。
+    wait_record_then_close: bool = false,
     /// readServerFrame 的跨调用遗留字节（一条 TCP 流上多帧交错时保留未消费部分）
     pending_len: usize = 0,
 
@@ -1139,6 +1143,10 @@ pub const MockServer = struct {
             // 模拟被顶替：直接断 TCP 不发 close（服务端 CloseNow 语义，audit:63）
             return;
         }
+        if (m.wait_record_then_close) {
+            _ = m.expectServerFrame(st, &rbuf, .binary, 8000) catch {};
+        }
+
         if (m.close_after) {
             var close_payload: [2]u8 = undefined;
             std.mem.writeInt(u16, &close_payload, 1000, .big);

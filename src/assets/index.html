@@ -49,6 +49,8 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:8px;borde
 <div class="stat"><div class="k">AEC 抑制 / AGC</div><div class="v" id="st_aec">-</div></div>
 <div class="stat"><div class="k">最近唤醒词</div><div class="v" id="st_wake">-</div></div>
 <div class="stat"><div class="k">已注册家庭声纹</div><div class="v" id="st_vp">-</div></div>
+<div class="stat"><div class="k">open-xiaoai 服务端</div><div class="v" id="st_ox">未连接</div></div>
+<div class="stat"><div class="k">ox 上行/下行帧</div><div class="v" id="st_oxio">0 / 0</div></div>
 </div><div class="btns">
 <button class="btn sec" onclick="act('led_test')">灯环测试</button>
 <button class="btn sec" onclick="act('reload')">热重载配置</button>
@@ -123,6 +125,9 @@ async function loadStatus(){try{const s=await api('/api/status');$('ver').textCo
 $('st_dir').textContent=s.dir*30+'° (#'+s.dir+')';$('st_tv').textContent=s.tv_mode?'已开启':'静音/常规';
 $('st_ov').textContent=s.overruns;$('st_aec').textContent=s.aec_db+' dB / '+s.agc_gain+'x';
 $('st_wake').textContent=s.last_wake?(s.last_wake+' ('+s.last_wake_score+')'):'暂无';$('st_vp').textContent=s.voiceprint_count+' 人';
+const oxc=$('st_ox');oxc.title=s.ox_url||'';
+oxc.textContent=s.ox_connected?('已连接'+(s.ox_recording?' · 录音上行中':'')):('未连接'+(s.ox_reconnects>0?('（退避 '+s.ox_backoff_ms+'ms，已连接 '+s.ox_reconnects+' 次）'):''));
+$('st_oxio').textContent=(s.ox_record_frames||0)+' / '+(s.ox_play_frames||0);
 const sp=s.speaker;if(sp&&sp.f0_hz>0){$('spk').innerHTML=(sp.registered?('家庭成员：'+esc(sp.name)):'未注册访客')+'<span class="tag '+esc(sp.group)+'">'+esc(sp.group_zh)+'</span>'
 +' <small style="font-weight:400">F0='+sp.f0_hz+'Hz'+(sp.registered?(' · 相似度='+sp.similarity):(' · 老龄指数='+sp.elderly_score))+'</small>';
 $('spkPrompt').textContent=sp.prompt||'（未触发特定人群人设注入）'}}catch(e){}}
