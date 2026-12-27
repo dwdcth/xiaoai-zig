@@ -31,6 +31,7 @@ type ChatSkill struct {
 	onReplyFinished func()
 
 	turnMu     sync.Mutex
+	turnSeq    uint64
 	cancelFunc context.CancelFunc
 	lastSess   *device.Session
 
@@ -241,17 +242,22 @@ func (c *ChatSkill) OnMessage(sess *device.Session, text string) {
 	c.OnMessageForSpeaker(sess, memory.DefaultSpeakerID, text)
 }
 
-// OnMessageForSpeaker cancels any previous turn, sends stop_tts, and starts HandleTextForSpeaker asynchronously.
+// OnMessageForSpeaker cancels any previous turn, serializes stop_tts before the new reply when interrupting,
+// and starts HandleTextForSpeaker asynchronously.
 func (c *ChatSkill) OnMessageForSpeaker(sess *device.Session, speakerID, text string) {
 	c.turnMu.Lock()
+	hadPrev := c.cancelFunc != nil
 	if c.cancelFunc != nil {
 		c.cancelFunc()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	c.turnSeq++
+	seq := c.turnSeq
 	c.cancelFunc = cancel
 	c.lastSess = sess
 	c.turnMu.Unlock()
 
+	wasSpeaking := sess != nil && sess.AISpeaking()
 	stopTTS := func() {
 		if sess == nil {
 			return
@@ -261,13 +267,28 @@ func (c *ChatSkill) OnMessageForSpeaker(sess *device.Session, speakerID, text st
 		}
 	}
 
-	if c.Config().ShouldStopTTSBeforeHandling(text) {
+	syncStop := c.Config().ShouldStopTTSBeforeHandling(text)
+	if syncStop {
 		stopTTS()
-	} else {
-		go stopTTS()
 	}
 
 	go func() {
+		defer func() {
+			c.turnMu.Lock()
+			if c.turnSeq == seq {
+				c.cancelFunc = nil
+			}
+			c.turnMu.Unlock()
+		}()
+		if !syncStop && (hadPrev || wasSpeaking) {
+			if ctx.Err() != nil {
+				return
+			}
+			stopTTS()
+		}
+		if ctx.Err() != nil {
+			return
+		}
 		if err := c.HandleTextForSpeaker(ctx, sess, speakerID, text); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("❌ [chat] handle error: %v", err)
 		}

@@ -245,21 +245,36 @@ func (s *ASRSkill) SetBargeInHandler(fn BargeInHandler) {
 	s.mu.Unlock()
 }
 
-// ExtendWakeWindow extends the active conversation wake window after an AI reply finishes.
+const postTTSSuppressDuration = 350 * time.Millisecond
+
+// ExtendWakeWindow resets buffered VAD state, suppresses post-TTS tail audio briefly,
+// and extends the active conversation wake window after an AI reply finishes.
 func (s *ASRSkill) ExtendWakeWindow() {
 	s.mu.RLock()
 	winSec := s.cfg.WakeWindowSec
 	nowFn := s.nowFunc
 	s.mu.RUnlock()
-	if winSec <= 0 {
-		return
-	}
 	now := time.Now()
 	if nowFn != nil {
 		now = nowFn()
 	}
 	s.vadMu.Lock()
-	s.wakeUntil = now.Add(time.Duration(winSec) * time.Second)
+	s.inSpeech = false
+	s.preRoll.reset()
+	s.uttBuf = s.uttBuf[:0]
+	s.speechMs = 0
+	s.silenceMs = 0
+	s.totalMs = 0
+	s.bargeInMs = 0
+	s.bargeInActive = false
+	s.peakRMS = 0
+	until := now.Add(postTTSSuppressDuration)
+	if until.After(s.suppressUntil) {
+		s.suppressUntil = until
+	}
+	if winSec > 0 {
+		s.wakeUntil = now.Add(time.Duration(winSec) * time.Second)
+	}
 	s.vadMu.Unlock()
 }
 
@@ -442,10 +457,10 @@ func (s *ASRSkill) resetVAD() {
 func (s *ASRSkill) maybeFinishUtteranceLocked(cfg gateway.ASRConfig, rms float64, now time.Time) finishResult {
 	// Two-stage dynamic tail silence: cut cleanly after speech drops below 12% of peak RMS.
 	effectiveSilenceMs := cfg.SilenceMs
-	if s.speechMs >= 400 && s.peakRMS >= cfg.RMSThreshold*2.5 && rms < math.Max(0.006, s.peakRMS*0.12) {
+	if s.speechMs >= 600 && s.peakRMS >= cfg.RMSThreshold*2.5 && rms < math.Max(0.006, s.peakRMS*0.12) {
 		fast := (cfg.SilenceMs * 3) / 5
-		if fast < 320 {
-			fast = 320
+		if fast < 480 {
+			fast = 480
 		}
 		if fast < effectiveSilenceMs {
 			effectiveSilenceMs = fast

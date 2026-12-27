@@ -746,3 +746,68 @@ func TestPCMPacerPacingDrainAndCancel(t *testing.T) {
 		t.Fatalf("unexpected bounded drain duration: %v", dt)
 	}
 }
+
+func TestChatSkillInterruptTurnSerializesStopTTSBeforeNewReply(t *testing.T) {
+	cfg := gateway.DefaultConfig()
+	cfg.CallAIKeywords = nil
+	cfg.ReplyPrefix = ""
+	chat := NewChatSkill(cfg, &fakeLLM{chunks: []string{"你好。", "再见。"}, delay: 120 * time.Millisecond}, "m")
+	sess, _, cmds, mu := newMockSession(t)
+
+	// 1. Idle turn must NOT emit spurious stop_tts.
+	chat.OnMessageForSpeaker(sess, "default", "第一句")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(*cmds)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	idleCmds := append([]string(nil), *cmds...)
+	*cmds = nil
+	mu.Unlock()
+	if len(idleCmds) == 0 || idleCmds[0] != "run_shell" {
+		t.Fatalf("expected idle turn to start with run_shell (no spurious stop_tts), got %v", idleCmds)
+	}
+
+	// 2. Interrupting while first turn is still running MUST send stop_tts BEFORE the second turn's run_shell.
+	chat.OnMessageForSpeaker(sess, "default", "第二句")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		hasStop, hasShellAfterStop := false, false
+		for _, c := range *cmds {
+			if c == "stop_tts" {
+				hasStop = true
+			} else if hasStop && c == "run_shell" {
+				hasShellAfterStop = true
+				break
+			}
+		}
+		mu.Unlock()
+		if hasShellAfterStop {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	gotCmds := append([]string(nil), *cmds...)
+	mu.Unlock()
+	stopIdx, shellAfterIdx := -1, -1
+	for i, c := range gotCmds {
+		if c == "stop_tts" && stopIdx == -1 {
+			stopIdx = i
+		} else if stopIdx != -1 && c == "run_shell" && shellAfterIdx == -1 {
+			shellAfterIdx = i
+		}
+	}
+	if stopIdx == -1 || shellAfterIdx == -1 || stopIdx >= shellAfterIdx {
+		t.Fatalf("expected stop_tts before second turn run_shell, got %v", gotCmds)
+	}
+
+	chat.Stop()
+}

@@ -467,7 +467,7 @@ func TestASRSkillKwsSpeakerPropagationAndDynamicTail(t *testing.T) {
 		Language:       "zh",
 		TimeoutSec:     5,
 		RMSThreshold:   0.02,
-		SilenceMs:      750, // Dynamic tail should cut to 450ms after >=400ms clean speech.
+		SilenceMs:      750, // Dynamic tail should cut to 480ms after >=600ms clean speech.
 		MinSpeechMs:    160,
 		MaxUtteranceMs: 5000,
 		PreRollMs:      160,
@@ -494,10 +494,10 @@ func TestASRSkillKwsSpeakerPropagationAndDynamicTail(t *testing.T) {
 		t.Fatalf("OnEvent kws: %v", err)
 	}
 
-	// 6 x 80ms loud (480ms, RMS ~0.12 >> 0.05) + 6 x 80ms quiet (480ms >= 450ms fast tail, < 750ms base).
+	// 8 x 80ms loud (640ms >= 600ms, RMS ~0.12 >> 0.05) + 6 x 80ms quiet (480ms >= 480ms fast tail, < 750ms base).
 	loud := makePCMFrame(1280, 4000)
 	silent := makePCMFrame(1280, 0)
-	for _, f := range [][]byte{loud, loud, loud, loud, loud, loud, silent, silent, silent, silent, silent, silent} {
+	for _, f := range [][]byte{loud, loud, loud, loud, loud, loud, loud, loud, silent, silent, silent, silent, silent, silent} {
 		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
 	}
 
@@ -507,7 +507,7 @@ func TestASRSkillKwsSpeakerPropagationAndDynamicTail(t *testing.T) {
 			t.Fatalf("expected speaker_id mom from kws event, got %q", spk)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("expected dynamic tail silence (450ms) to emit utterance before 750ms")
+		t.Fatal("expected dynamic tail silence (480ms) to emit utterance before 750ms")
 	}
 
 	mu.Lock()
@@ -897,5 +897,89 @@ func TestASRSkillTrimsExcessTrailingSilence(t *testing.T) {
 	wantLen := 44 + 5*2560
 	if gotBytes != wantLen {
 		t.Fatalf("expected trimmed 5-frame WAV (%dB), got %dB", wantLen, gotBytes)
+	}
+}
+
+func TestASRSkillExtendWakeWindowSuppressesPostTTSTail(t *testing.T) {
+	var mu sync.Mutex
+	var gotTexts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": "正常语音。"})
+	}))
+	defer srv.Close()
+
+	cfg := gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		Model:          "sensevoice",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.02,
+		SilenceMs:      240,
+		MinSpeechMs:    160,
+		MaxUtteranceMs: 5000,
+		PreRollMs:      0,
+		SampleRate:     16000,
+		SpeakerID:      "default",
+		KwsSuppressMs:  0,
+		WakeWindowSec:  15,
+	}
+
+	asr := NewASRSkill(cfg, "", srv.Client())
+	now := time.Unix(1700000000, 0)
+	asr.mu.Lock()
+	asr.nowFunc = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	asr.mu.Unlock()
+
+	done := make(chan string, 4)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		txt := device.ParseInstructionEvent(*ev.Data).Text
+		mu.Lock()
+		gotTexts = append(gotTexts, txt)
+		mu.Unlock()
+		done <- txt
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	loud := makePCMFrame(1280, 4000) // 80ms
+	silent := makePCMFrame(1280, 0)
+
+	// Immediately after AI reply finishes, post-TTS tail frames within 350ms must be dropped.
+	asr.ExtendWakeWindow()
+	for _, f := range [][]byte{loud, loud, loud, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+	}
+	mu.Lock()
+	if asr.inSpeech || len(asr.uttBuf) != 0 {
+		mu.Unlock()
+		t.Fatal("expected loud frames within 350ms of ExtendWakeWindow to be suppressed")
+	}
+	now = now.Add(400 * time.Millisecond)
+	mu.Unlock()
+
+	// After 400ms (> 350ms post-TTS tail window), normal speech must emit.
+	for _, f := range [][]byte{loud, loud, loud, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for speech after post-TTS suppression window")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotTexts) != 1 || gotTexts[0] != "正常语音。" {
+		t.Fatalf("expected exactly 1 utterance after suppress window, got %v", gotTexts)
 	}
 }
