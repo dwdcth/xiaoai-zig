@@ -83,7 +83,7 @@ custom_replies:
   - match: "测试播放文字"
     text: "你好，很高兴认识你！"
 
-# 内生轻量 Agent 配置（替代外部 zeroclaw 进程）
+# 内生轻量 Agent 配置
 agent:
   enabled: true
   max_steps: 4
@@ -95,35 +95,6 @@ agent:
   enable_memory_tool: true
   enable_reminder_tool: true
   enable_web_tool: true
-
-# 端侧快思考 LLM（可选，如 Fold6 Hexagon V75 NPU llama-server :18093）
-edge_llm:
-  enabled: false
-  provider: "openai"
-  base_url: "http://127.0.0.1:18093/v1"
-  api_key: "local"
-  model: "qwen2.5-1.5b-instruct"
-  max_runes: 36
-
-# 本地 24kHz PCM 流式 TTS（可选，如 Fold6 Adreno 750 Turnip Vulkan Kokoro-82M :18091）
-tts:
-  enabled: false
-  endpoint: "http://127.0.0.1:18091/v1/audio/speech"
-  model: "kokoro"
-  voice: "zf_xiaobei"
-  language: "zh"
-  api_key: ""
-  timeout_sec: 15
-
-# ZeroClaw Gateway Agent 配置（已弃用，由内生 agent 替代）
-zeroclaw:
-  enabled: false
-  base_url: "http://127.0.0.1:42617"
-  api_key: ""
-  mode: "webhook"          # webhook | openai | ws
-  webhook_path: "/webhook"
-  model: ""
-  timeout_sec: 60
 
 # SQLite 说话人记忆配置（纯 Go modernc.org/sqlite，无需 CGO）
 memory:

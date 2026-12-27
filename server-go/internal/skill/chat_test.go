@@ -3,7 +3,6 @@ package skill
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -493,126 +492,6 @@ func TestChatSkillSpeakerMemoryIsolationAndFacts(t *testing.T) {
 	}
 }
 
-type fakePCMTTS struct {
-	mu        sync.Mutex
-	sentences []string
-	pcm       []byte
-}
-
-func (f *fakePCMTTS) Synthesize24k(_ context.Context, text string, onPCM func([]byte) error) error {
-	f.mu.Lock()
-	f.sentences = append(f.sentences, text)
-	f.mu.Unlock()
-	return onPCM(f.pcm)
-}
-
-func TestChatSkillPCMTTSStreaming(t *testing.T) {
-	var mu sync.Mutex
-	var starts, stops, shells, binFrames int
-
-	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			t.Errorf("websocket.Accept: %v", err)
-			return
-		}
-		defer conn.CloseNow()
-		for {
-			typ, data, err := conn.Read(r.Context())
-			if err != nil {
-				return
-			}
-			if typ == websocket.MessageBinary {
-				mu.Lock()
-				binFrames++
-				mu.Unlock()
-				continue
-			}
-			msg, err := gateway.ParseTextMessage(data)
-			if err != nil || msg.Request == nil {
-				continue
-			}
-			mu.Lock()
-			switch msg.Request.Command {
-			case "start_play":
-				starts++
-			case "stop_play":
-				stops++
-			case "run_shell":
-				shells++
-			}
-			mu.Unlock()
-			resp := gateway.SuccessResponse()
-			resp.ID = msg.Request.ID
-			raw, _ := gateway.MarshalResponse(resp)
-			_ = conn.Write(r.Context(), websocket.MessageText, raw)
-		}
-	}))
-	defer wsSrv.Close()
-
-	clientConn, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(wsSrv.URL, "http"), nil)
-	if err != nil {
-		t.Fatalf("websocket.Dial: %v", err)
-	}
-	defer clientConn.CloseNow()
-
-	rpc := gateway.NewRPC()
-	handlers := gateway.NewMessageHandlers(rpc)
-	defer handlers.Close()
-	mgr := gateway.NewMessageManager(rpc, handlers)
-	mgr.Init(clientConn)
-	go func() { _ = mgr.ProcessMessages() }()
-	sess := device.NewSession(mgr)
-	sess.Attach()
-
-	cfg := gateway.DefaultConfig()
-	cfg.CallAIKeywords = []string{}
-	cfg.ReplyPrefix = ""
-	cfg.Prompt.InjectTime = false
-
-	llm := &fakeLLM{chunks: []string{"今天天气很好，", "适合出门散步。"}}
-	chat := NewChatSkill(cfg, llm, "m")
-	tts := &fakePCMTTS{pcm: make([]byte, 1920)}
-	chat.SetPCMTTS(tts)
-
-	if err := chat.HandleText(context.Background(), sess, "天气怎样"); err != nil {
-		t.Fatalf("HandleText pcm tts: %v", err)
-	}
-
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		done := binFrames >= 2 && stops >= 1
-		mu.Unlock()
-		if done {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	mu.Lock()
-	gotStarts, gotStops, gotShells, gotBins := starts, stops, shells, binFrames
-	mu.Unlock()
-
-	if gotStarts != 1 || gotStops != 1 || gotShells != 0 || gotBins != 2 {
-		t.Fatalf("expected 1 start_play, 1 stop_play, 0 run_shell, 2 binary frames; got starts=%d stops=%d shells=%d bins=%d",
-			gotStarts, gotStops, gotShells, gotBins)
-	}
-	tts.mu.Lock()
-	defer tts.mu.Unlock()
-	if len(tts.sentences) != 2 || tts.sentences[0] != "今天天气很好，" || tts.sentences[1] != "适合出门散步。" {
-		t.Fatalf("unexpected PCM TTS sentences (expected 6-rune first clause split): %#v", tts.sentences)
-	}
-}
-
-type errPCMTTS struct {
-	err error
-}
-
-func (e *errPCMTTS) Synthesize24k(_ context.Context, _ string, _ func([]byte) error) error {
-	return e.err
-}
-
 func TestChatSkillStreamAndPlayErrorDoesNotDeadlock(t *testing.T) {
 	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
@@ -632,8 +511,9 @@ func TestChatSkillStreamAndPlayErrorDoesNotDeadlock(t *testing.T) {
 			if err != nil || msg.Request == nil {
 				continue
 			}
-			resp := gateway.SuccessResponse()
-			resp.ID = msg.Request.ID
+			code := 1
+			errMsg := "tts failed"
+			resp := gateway.Response{ID: msg.Request.ID, Code: &code, Msg: &errMsg}
 			raw, _ := gateway.MarshalResponse(resp)
 			_ = conn.Write(r.Context(), websocket.MessageText, raw)
 		}
@@ -664,8 +544,6 @@ func TestChatSkillStreamAndPlayErrorDoesNotDeadlock(t *testing.T) {
 	// before close(sentenceCh) and the final read from errCh (Y-1 regression test).
 	llm := &fakeLLM{chunks: []string{"第一句话。", "第二句话。", "第三句话。"}}
 	chat := NewChatSkill(cfg, llm, "m")
-	wantErr := errors.New("tts synth failed")
-	chat.SetPCMTTS(&errPCMTTS{err: wantErr})
 
 	done := make(chan error, 1)
 	go func() {
@@ -675,13 +553,13 @@ func TestChatSkillStreamAndPlayErrorDoesNotDeadlock(t *testing.T) {
 	select {
 	case err := <-done:
 		if err == nil {
-			t.Fatal("expected error from failing PCM TTS, got nil")
+			t.Fatal("expected error from failing run_shell TTS, got nil")
 		}
-		if !errors.Is(err, wantErr) {
-			t.Fatalf("expected error wrapping %v, got %v", wantErr, err)
+		if !strings.Contains(err.Error(), "tts failed") {
+			t.Fatalf("expected error containing %q, got %v", "tts failed", err)
 		}
 	case <-time.After(500 * time.Millisecond):
-		t.Fatal("ChatSkill.HandleText deadlocked on errCh after PCM TTS error")
+		t.Fatal("ChatSkill.HandleText deadlocked on errCh after TTS error")
 	}
 }
 
@@ -704,46 +582,6 @@ func TestSanitizeForTTS(t *testing.T) {
 		if got := sanitizeForTTS(tc.in); got != tc.want {
 			t.Errorf("sanitizeForTTS(%q) = %q, want %q", tc.in, got, tc.want)
 		}
-	}
-}
-
-func TestPCMPacerPacingDrainAndCancel(t *testing.T) {
-	// 1. Pre-buffer chunks send immediately, then excess bytes are paced at bytesPerS.
-	p := pcmPacer{bytesPerS: 48000, prebufB: 4800} // 100ms prebuffer
-	t0 := time.Now()
-	var sent int
-	sendFn := func(b []byte) error { sent += len(b); return nil }
-	if err := p.send(context.Background(), make([]byte, 4800), sendFn); err != nil {
-		t.Fatalf("first send: %v", err)
-	}
-	if err := p.send(context.Background(), make([]byte, 4800), sendFn); err != nil {
-		t.Fatalf("second send: %v", err)
-	}
-	if err := p.send(context.Background(), make([]byte, 2400), sendFn); err != nil {
-		t.Fatalf("third send: %v", err)
-	}
-	if sent != 12000 {
-		t.Fatalf("expected 12000 bytes sent, got %d", sent)
-	}
-	// Total 250ms audio with 100ms prebuffer => should have waited ~100ms on 3rd send.
-	if dt := time.Since(t0); dt < 60*time.Millisecond {
-		t.Fatalf("expected pacing delay >=60ms, got %v", dt)
-	}
-
-	// 2. Cancelled context skips drain immediately.
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	t1 := time.Now()
-	p.drain(ctx, 750*time.Millisecond)
-	if dt := time.Since(t1); dt > 30*time.Millisecond {
-		t.Fatalf("expected cancelled drain to return immediately, took %v", dt)
-	}
-
-	// 3. Active drain waits up to maxDrain.
-	t2 := time.Now()
-	p.drain(context.Background(), 60*time.Millisecond)
-	if dt := time.Since(t2); dt < 45*time.Millisecond || dt > 250*time.Millisecond {
-		t.Fatalf("unexpected bounded drain duration: %v", dt)
 	}
 }
 

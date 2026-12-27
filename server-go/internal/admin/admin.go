@@ -231,7 +231,7 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 
 	msg := fmt.Sprintf("配置已保存并热更新（hooks=%d）", res.HooksApplied)
 	if res.RestartRequired {
-		msg += "；检测到 server/proxy/llm/zeroclaw/memory/admin 变更，部分字段建议重启进程以确保完全生效"
+		msg += "；检测到 server/proxy/llm/memory/admin 变更，部分字段建议重启进程以确保完全生效"
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"path":             path,

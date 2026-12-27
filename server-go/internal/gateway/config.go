@@ -72,9 +72,9 @@ type InterruptConfig struct {
 	KwsInterrupt bool     `yaml:"kws_interrupt"`
 }
 
-// LLMConfig configures the OpenAI-compatible chat completions provider (or "echo" / "zeroclaw").
+// LLMConfig configures the OpenAI-compatible chat completions provider (or "echo").
 type LLMConfig struct {
-	Provider string `yaml:"provider,omitempty"` // echo, zeroclaw, deepseek, dashscope, moonshot, ark, zhipu, qianfan, minimax
+	Provider string `yaml:"provider,omitempty"` // echo, openai, deepseek, dashscope, moonshot, ark, zhipu, qianfan, minimax
 	BaseURL  string `yaml:"base_url,omitempty"`
 	APIKey   string `yaml:"api_key,omitempty"`
 	Model    string `yaml:"model,omitempty"`
@@ -104,17 +104,6 @@ type MemoryConfig struct {
 	Enabled          bool   `yaml:"enabled"`
 	DBPath           string `yaml:"db_path"`
 	FactsMaxInPrompt int    `yaml:"facts_max_in_prompt"`
-}
-
-// ZeroClawConfig configures an LLMProvider backed by a ZeroClaw Gateway instance.
-type ZeroClawConfig struct {
-	Enabled     bool   `yaml:"enabled"`
-	BaseURL     string `yaml:"base_url"`
-	APIKey      string `yaml:"api_key,omitempty"`
-	Mode        string `yaml:"mode,omitempty"`         // webhook | openai
-	WebhookPath string `yaml:"webhook_path,omitempty"` // defaults to /webhook
-	Model       string `yaml:"model,omitempty"`
-	TimeoutSec  int    `yaml:"timeout_sec,omitempty"`
 }
 
 // AdminConfig configures the embedded Admin Web UI and REST API.
@@ -163,28 +152,7 @@ const (
 	InstructionDecisionCallAI
 )
 
-// TTSConfig configures an OpenAI-compatible streaming 24kHz mono PCM TTS endpoint (e.g. Fold6 GPU Kokoro).
-type TTSConfig struct {
-	Enabled    bool   `yaml:"enabled" json:"enabled"`
-	Endpoint   string `yaml:"endpoint" json:"endpoint"`
-	Model      string `yaml:"model" json:"model"`
-	Voice      string `yaml:"voice" json:"voice"`
-	Language   string `yaml:"language" json:"language"`
-	APIKey     string `yaml:"api_key,omitempty" json:"api_key,omitempty"`
-	TimeoutSec int    `yaml:"timeout_sec" json:"timeout_sec"`
-}
-
-// EdgeLLMConfig configures an optional local fast-thinking OpenAI-compatible LLM (e.g. Hexagon V75 NPU).
-type EdgeLLMConfig struct {
-	Enabled  bool   `yaml:"enabled" json:"enabled"`
-	Provider string `yaml:"provider,omitempty" json:"provider,omitempty"`
-	BaseURL  string `yaml:"base_url,omitempty" json:"base_url,omitempty"`
-	APIKey   string `yaml:"api_key,omitempty" json:"api_key,omitempty"`
-	Model    string `yaml:"model,omitempty" json:"model,omitempty"`
-	MaxRunes int    `yaml:"max_runes,omitempty" json:"max_runes,omitempty"`
-}
-
-// AgentConfig configures the in-process Go Agent (replacing the external ZeroClaw service).
+// AgentConfig configures the in-process Go Agent.
 type AgentConfig struct {
 	Enabled            bool   `yaml:"enabled" json:"enabled"`
 	MaxSteps           int    `yaml:"max_steps" json:"max_steps"`
@@ -204,13 +172,10 @@ type Config struct {
 	Auth           AuthConfig        `yaml:"auth"`
 	Proxy          string            `yaml:"proxy,omitempty"`
 	LLM            LLMConfig         `yaml:"llm"`
-	EdgeLLM        EdgeLLMConfig     `yaml:"edge_llm"`
 	Agent          AgentConfig       `yaml:"agent"`
-	ZeroClaw       ZeroClawConfig    `yaml:"zeroclaw"`
 	Memory         MemoryConfig      `yaml:"memory"`
 	Admin          AdminConfig       `yaml:"admin"`
 	ASR            ASRConfig         `yaml:"asr"`
-	TTS            TTSConfig         `yaml:"tts"`
 	Weather        WeatherConfig     `yaml:"weather"`
 	Music          music.MusicConfig `yaml:"music"`
 	Prompt         PromptConfig      `yaml:"prompt"`
@@ -236,14 +201,6 @@ func DefaultConfig() *Config {
 		LLM: LLMConfig{
 			Provider: "deepseek",
 		},
-		EdgeLLM: EdgeLLMConfig{
-			Enabled:  false,
-			Provider: "openai",
-			BaseURL:  "http://127.0.0.1:18093/v1",
-			APIKey:   "local",
-			Model:    "qwen2.5-1.5b-instruct",
-			MaxRunes: 36,
-		},
 		Agent: AgentConfig{
 			Enabled:            false,
 			MaxSteps:           4,
@@ -253,13 +210,6 @@ func DefaultConfig() *Config {
 			EnableMemoryTool:   true,
 			EnableReminderTool: true,
 			EnableWebTool:      true,
-		},
-		ZeroClaw: ZeroClawConfig{
-			Enabled:     false,
-			BaseURL:     "http://127.0.0.1:42617",
-			Mode:        "webhook",
-			WebhookPath: "/webhook",
-			TimeoutSec:  60,
 		},
 		Memory: MemoryConfig{
 			Enabled:          true,
@@ -288,14 +238,6 @@ func DefaultConfig() *Config {
 			BargeInEnabled:      false,
 			BargeInRMSThreshold: 0.06,
 			BargeInMinSpeechMs:  240,
-		},
-		TTS: TTSConfig{
-			Enabled:    false,
-			Endpoint:   "http://127.0.0.1:18091/v1/audio/speech",
-			Model:      "kokoro",
-			Voice:      "zf_xiaobei",
-			Language:   "zh",
-			TimeoutSec: 15,
 		},
 		Weather: WeatherConfig{
 			Enabled:     true,
@@ -347,18 +289,6 @@ func LoadConfigFromBytes(data []byte) (*Config, error) {
 	if cfg.Server.Port == 0 {
 		cfg.Server.Port = 4399
 	}
-	if cfg.ZeroClaw.BaseURL == "" {
-		cfg.ZeroClaw.BaseURL = "http://127.0.0.1:42617"
-	}
-	if cfg.ZeroClaw.Mode == "" {
-		cfg.ZeroClaw.Mode = "webhook"
-	}
-	if cfg.ZeroClaw.WebhookPath == "" {
-		cfg.ZeroClaw.WebhookPath = "/webhook"
-	}
-	if cfg.ZeroClaw.TimeoutSec <= 0 {
-		cfg.ZeroClaw.TimeoutSec = 60
-	}
 	if cfg.Memory.DBPath == "" {
 		cfg.Memory.DBPath = "data/yinxiang.db"
 	}
@@ -389,26 +319,11 @@ func LoadConfigFromBytes(data []byte) (*Config, error) {
 	if cfg.ASR.PreRollMs < 0 {
 		cfg.ASR.PreRollMs = 280
 	}
-	if cfg.TTS.Model == "" {
-		cfg.TTS.Model = "kokoro"
-	}
-	if cfg.TTS.Voice == "" {
-		cfg.TTS.Voice = "zf_xiaobei"
-	}
-	if cfg.TTS.Language == "" {
-		cfg.TTS.Language = "zh"
-	}
-	if cfg.TTS.TimeoutSec <= 0 {
-		cfg.TTS.TimeoutSec = 15
-	}
 	if cfg.Agent.MaxSteps <= 0 {
 		cfg.Agent.MaxSteps = 4
 	}
 	if cfg.Agent.SearchProvider == "" {
 		cfg.Agent.SearchProvider = "auto"
-	}
-	if cfg.EdgeLLM.MaxRunes <= 0 {
-		cfg.EdgeLLM.MaxRunes = 36
 	}
 	if cfg.ASR.SampleRate <= 0 {
 		cfg.ASR.SampleRate = 16000
@@ -594,7 +509,6 @@ func ConfigRequiresRestart(oldCfg, newCfg *Config) bool {
 	return oldCfg.Server != newCfg.Server ||
 		oldCfg.Proxy != newCfg.Proxy ||
 		oldCfg.LLM != newCfg.LLM ||
-		oldCfg.ZeroClaw != newCfg.ZeroClaw ||
 		oldCfg.Memory != newCfg.Memory ||
 		oldCfg.Admin != newCfg.Admin
 }

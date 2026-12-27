@@ -92,6 +92,15 @@ func (p *EchoProvider) StreamChat(ctx context.Context, req ChatRequest) (LLMStre
 	}, nil
 }
 
+func lastUserMessage(msgs []ChatMessage) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == RoleUser && strings.TrimSpace(msgs[i].Content) != "" {
+			return msgs[i].Content
+		}
+	}
+	return ""
+}
+
 type echoStream struct {
 	ctx        context.Context
 	runes      []rune

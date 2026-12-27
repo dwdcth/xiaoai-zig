@@ -17,7 +17,6 @@ import (
 	"yinxiang/server-go/internal/agent"
 	"yinxiang/server-go/internal/device"
 	"yinxiang/server-go/internal/gateway"
-	"yinxiang/server-go/internal/httpx"
 	"yinxiang/server-go/internal/memory"
 	"yinxiang/server-go/internal/provider"
 	"yinxiang/server-go/internal/skill"
@@ -79,11 +78,6 @@ func main() {
 	cfgMgr := gateway.NewConfigManager(resolvedPath, cfg)
 	chatSkill := skill.NewChatSkill(cfg, llmProvider, llmInfo.Model)
 	chatSkill.SetMemory(memStore)
-	if pcmTTS, err := buildPCMTTS(cfg); err != nil {
-		log.Printf("⚠️ init pcm tts failed (falling back to native tts_play.sh): %v", err)
-	} else {
-		chatSkill.SetPCMTTS(pcmTTS)
-	}
 
 	weatherSkill := skill.NewWeatherSkill(cfg.Weather, cfg.Proxy, nil)
 	asrSkill := skill.NewASRSkill(cfg.ASR, cfg.Proxy, nil)
@@ -181,9 +175,7 @@ func main() {
 		var nextLLM provider.LLMProvider
 		var nextInfo admin.ProviderInfo
 		llmChanged := oldCfg.LLM != newCfg.LLM ||
-			oldCfg.ZeroClaw != newCfg.ZeroClaw ||
 			oldCfg.Agent != newCfg.Agent ||
-			oldCfg.EdgeLLM != newCfg.EdgeLLM ||
 			oldCfg.Proxy != newCfg.Proxy
 		if llmChanged {
 			var err error
@@ -192,26 +184,11 @@ func main() {
 				return err
 			}
 		}
-		ttsChanged := oldCfg.TTS != newCfg.TTS || oldCfg.Proxy != newCfg.Proxy
-		var nextTTS provider.PCMStreamTTS
-		if ttsChanged {
-			var err error
-			nextTTS, err = buildPCMTTS(newCfg)
-			if err != nil {
-				if closer, ok := nextLLM.(provider.LLMCloser); ok {
-					_ = closer.Close()
-				}
-				return err
-			}
-		}
 		if err := router.ReloadConfig(newCfg); err != nil {
 			if closer, ok := nextLLM.(provider.LLMCloser); ok {
 				_ = closer.Close()
 			}
 			return err
-		}
-		if ttsChanged {
-			chatSkill.SetPCMTTS(nextTTS)
 		}
 		if llmChanged {
 			chatSkill.UpdateLLM(nextLLM, nextInfo.Model)
@@ -269,8 +246,8 @@ func main() {
 	log.Printf("🚀 yinxiang server-go starting")
 	log.Printf("   listen: %s", cfg.Server.Addr())
 	log.Printf("   llm: provider=%s model=%s endpoint=%s", llmInfo.Name, llmInfo.Model, llmInfo.Endpoint)
-	log.Printf("   skills: %v (admin=%v asr=%v tts=%v agent=%v edge=%v music=%v weather=%v memory=%v)",
-		router.Names(), cfg.Admin.Enabled, cfg.ASR.Enabled, cfg.TTS.Enabled, cfg.Agent.Enabled, cfg.EdgeLLM.Enabled, cfg.Music.Enabled, cfg.Weather.Enabled, cfg.Memory.Enabled)
+	log.Printf("   skills: %v (admin=%v asr=%v agent=%v music=%v weather=%v memory=%v)",
+		router.Names(), cfg.Admin.Enabled, cfg.ASR.Enabled, cfg.Agent.Enabled, cfg.Music.Enabled, cfg.Weather.Enabled, cfg.Memory.Enabled)
 	log.Printf("   keywords: call_ai=%v interrupt=%v match=%s kws=%v",
 		cfg.CallAIKeywords, cfg.Interrupt.Keywords, cfg.Interrupt.MatchMode, cfg.Interrupt.KwsInterrupt)
 
@@ -289,58 +266,12 @@ func providerInfoFrom(name string, p provider.LLMProvider) admin.ProviderInfo {
 	return info
 }
 
-func buildPCMTTS(cfg *gateway.Config) (provider.PCMStreamTTS, error) {
-	if !cfg.TTS.Enabled || strings.TrimSpace(cfg.TTS.Endpoint) == "" {
-		return nil, nil
-	}
-	timeout := cfg.TTS.TimeoutSec
-	if timeout <= 0 {
-		timeout = 15
-	}
-	client, err := httpx.NewClient(httpx.ClientOptions{
-		Proxy:                 cfg.Proxy,
-		ResponseHeaderTimeout: time.Duration(timeout) * time.Second,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &provider.OpenAIPCMTTS{
-		Endpoint:   strings.TrimSpace(cfg.TTS.Endpoint),
-		Model:      cfg.TTS.Model,
-		Voice:      cfg.TTS.Voice,
-		Language:   cfg.TTS.Language,
-		APIKey:     strings.TrimSpace(cfg.TTS.APIKey),
-		HTTPClient: client,
-	}, nil
-}
-
 func buildLLMProvider(cfg *gateway.Config, memStore *memory.Store, musicSkill *skill.MusicSkill) (provider.LLMProvider, admin.ProviderInfo, error) {
 	if strings.EqualFold(strings.TrimSpace(cfg.LLM.Provider), "echo") {
 		echo := provider.NewEchoProvider(provider.EchoConfig{
 			Model: cfg.LLM.Model,
 		})
 		return echo, providerInfoFrom(echo.Name(), echo), nil
-	}
-
-	if cfg.ZeroClaw.Enabled || strings.EqualFold(strings.TrimSpace(cfg.LLM.Provider), "zeroclaw") {
-		var convStore provider.ConversationStore
-		if memStore != nil {
-			convStore = memStore
-		}
-		zc, err := provider.NewZeroClawProvider(provider.ZeroClawConfig{
-			BaseURL:     cfg.ZeroClaw.BaseURL,
-			APIKey:      cfg.ZeroClaw.APIKey,
-			Mode:        cfg.ZeroClaw.Mode,
-			WebhookPath: cfg.ZeroClaw.WebhookPath,
-			Model:       cfg.ZeroClaw.Model,
-			TimeoutSec:  cfg.ZeroClaw.TimeoutSec,
-			Proxy:       cfg.Proxy,
-			Store:       convStore,
-		})
-		if err != nil {
-			return nil, admin.ProviderInfo{}, err
-		}
-		return zc, providerInfoFrom(zc.Name()+"("+zc.Mode()+")", zc), nil
 	}
 
 	oa, err := provider.NewOpenAIProvider(provider.OpenAIConfig{
@@ -352,26 +283,6 @@ func buildLLMProvider(cfg *gateway.Config, memStore *memory.Store, musicSkill *s
 	})
 	if err != nil {
 		return nil, admin.ProviderInfo{}, err
-	}
-
-	var edgeLLM provider.LLMProvider
-	if cfg.EdgeLLM.Enabled && strings.TrimSpace(cfg.EdgeLLM.BaseURL) != "" {
-		eProv := cfg.EdgeLLM.Provider
-		if eProv == "" {
-			eProv = "openai"
-		}
-		edgeOA, eerr := provider.NewOpenAIProvider(provider.OpenAIConfig{
-			Provider:   eProv,
-			BaseURL:    cfg.EdgeLLM.BaseURL,
-			APIKey:     cfg.EdgeLLM.APIKey,
-			Model:      cfg.EdgeLLM.Model,
-			TimeoutSec: 12,
-		})
-		if eerr != nil {
-			log.Printf("⚠️ init edge_llm failed (continuing with cloud only): %v", eerr)
-		} else {
-			edgeLLM = edgeOA
-		}
 	}
 
 	var coreLLM provider.LLMProvider = oa
@@ -400,7 +311,6 @@ func buildLLMProvider(cfg *gateway.Config, memStore *memory.Store, musicSkill *s
 		}
 		ap, aerr := agent.NewAgentProvider(agent.Config{
 			Primary:        oa,
-			Fallback:       edgeLLM,
 			Registry:       reg,
 			Memory:         memStore,
 			EnableReminder: cfg.Agent.EnableReminderTool,
@@ -410,22 +320,10 @@ func buildLLMProvider(cfg *gateway.Config, memStore *memory.Store, musicSkill *s
 		})
 		if aerr != nil {
 			_ = oa.Close()
-			if c, ok := edgeLLM.(provider.LLMCloser); ok {
-				_ = c.Close()
-			}
 			return nil, admin.ProviderInfo{}, aerr
 		}
 		coreLLM = ap
 	}
 
-	if edgeLLM != nil {
-		tp := &provider.TieredProvider{
-			EdgeLLM:            edgeLLM,
-			CloudLLM:           coreLLM,
-			MaxEdgePromptRunes: cfg.EdgeLLM.MaxRunes,
-		}
-		info := providerInfoFrom(tp.Name()+"+"+coreLLM.Name(), coreLLM)
-		return tp, info, nil
-	}
 	return coreLLM, providerInfoFrom(coreLLM.Name(), coreLLM), nil
 }

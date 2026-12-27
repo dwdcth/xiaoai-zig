@@ -152,7 +152,7 @@ func TestStoreAppendTurnSingleTx(t *testing.T) {
 	}
 	defer store.Close()
 
-	if err := store.AppendTurn(ctx, "mom", "speaker:mom", "zeroclaw", "你好", "你好呀"); err != nil {
+	if err := store.AppendTurn(ctx, "mom", "speaker:mom", "openai", "你好", "你好呀"); err != nil {
 		t.Fatalf("AppendTurn: %v", err)
 	}
 	hist, err := store.RecentMessages(ctx, "mom", 10)
