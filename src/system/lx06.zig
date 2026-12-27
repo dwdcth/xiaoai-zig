@@ -250,7 +250,24 @@ pub const AplayPlayer = struct {
         self.playing.store(false, .release);
         self.queued_chunks.store(0, .release);
         if (self.child) |*ch| {
-            if (self.io) |io| ch.kill(io);
+            // 先关闭 stdin 写端打破 aplay 的 pipe_wait 阻塞；Zig 0.17 Child.kill 先 SIGTERM+wait4
+            // 后才关管道，而 ALSA aplay 在 SA_RESTART 下处理 SIGTERM 会回到 read(stdin) 导致与主线程死锁。
+            if (ch.stdin) |stdin| {
+                if (self.io) |io| stdin.close(io);
+                ch.stdin = null;
+            }
+            if (ch.id) |pid| {
+                if (builtin.os.tag == .linux or builtin.os.tag == .macos) {
+                    _ = std.posix.kill(pid, .KILL) catch {};
+                }
+            }
+            if (self.io) |io| {
+                if (ch.id != null and (builtin.os.tag == .linux or builtin.os.tag == .macos)) {
+                    _ = ch.wait(io) catch {};
+                } else {
+                    ch.kill(io);
+                }
+            }
             self.child = null;
         }
         self.stdin_fd = -1;
@@ -633,4 +650,24 @@ test "runShell executes sh -c and captures stdout and exit code" {
     defer res.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(i32, 0), res.exit_code);
     try std.testing.expectEqualStrings("hello_lx06\n", res.stdout);
+}
+
+test "AplayPlayer stop terminates SIGTERM-ignoring pipe reader without deadlock" {
+    const io = std.testing.io;
+    const child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "trap '' TERM; cat > /dev/null" },
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    var player = AplayPlayer.init(.{});
+    player.io = io;
+    player.child = child;
+    player.stdin_fd = child.stdin.?.handle;
+    player.playing.store(true, .release);
+
+    _ = player.interrupt();
+    try std.testing.expect(!player.playing.load(.acquire));
+    try std.testing.expect(player.child == null);
+    try std.testing.expectEqual(@as(std.posix.fd_t, -1), player.stdin_fd);
 }

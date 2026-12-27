@@ -122,14 +122,27 @@ pub const ArecordCapture = struct {
     pub fn stop(self: *ArecordCapture) void {
         self.running.store(false, .release);
         if (self.child) |*ch| {
-            if (self.io) |io| ch.kill(io);
-            self.child = null;
+            if (ch.id) |pid| {
+                if (builtin.os.tag == .linux or builtin.os.tag == .macos) {
+                    _ = std.posix.kill(pid, .KILL) catch {};
+                }
+            }
         }
-        self.stdout_fd = -1;
         if (self.reader_thread) |th| {
             th.join();
             self.reader_thread = null;
         }
+        if (self.child) |*ch| {
+            if (self.io) |io| {
+                if (ch.id != null and (builtin.os.tag == .linux or builtin.os.tag == .macos)) {
+                    _ = ch.wait(io) catch {};
+                } else {
+                    ch.kill(io);
+                }
+            }
+            self.child = null;
+        }
+        self.stdout_fd = -1;
     }
 
     fn readLoop(self: *ArecordCapture) void {
