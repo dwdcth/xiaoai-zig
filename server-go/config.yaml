@@ -39,7 +39,7 @@ prompt:
 context:
   history_max_length: 10
 
-# 打断配置
+# 打断与退出双工对话配置
 interrupt:
   keywords:
     - "闭嘴"
@@ -48,6 +48,19 @@ interrupt:
     - "停一下"
     - "不要说了"
     - "别说了"
+  exit_keywords:
+    - "退出"
+    - "退出对话"
+    - "结束对话"
+    - "退下"
+    - "退下吧"
+    - "再见"
+    - "拜拜"
+    - "关机"
+    - "没事了"
+    - "不用了"
+    - "休息吧"
+  exit_reply: "好的，有需要再叫我"
   match_mode: "prefix"   # exact | prefix | contains
   kws_interrupt: true
 

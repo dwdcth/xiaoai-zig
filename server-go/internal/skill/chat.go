@@ -29,6 +29,7 @@ type ChatSkill struct {
 	pcmTTS          provider.PCMStreamTTS
 	nowFunc         func() time.Time
 	onReplyFinished func()
+	onDialogExit    func()
 
 	turnMu     sync.Mutex
 	turnSeq    uint64
@@ -79,6 +80,13 @@ func (c *ChatSkill) SetOnReplyFinished(fn func()) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.onReplyFinished = fn
+}
+
+// SetOnDialogExit registers a callback invoked when a duplex exit command closes the dialog.
+func (c *ChatSkill) SetOnDialogExit(fn func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onDialogExit = fn
 }
 
 // Name returns "chat".
@@ -170,6 +178,10 @@ func (c *ChatSkill) OnEvent(_ context.Context, sess *device.Session, event gatew
 			log.Printf("✅ [chat] call_ai speaker=%s keyword=%q", ev.SpeakerID, kw)
 			c.OnMessageForSpeaker(sess, ev.SpeakerID, ev.Text)
 			return true, nil
+		case gateway.InstructionDecisionExit:
+			log.Printf("👋 [chat] exit keyword=%q (speaker=%s)", kw, ev.SpeakerID)
+			c.ExitDialog(sess)
+			return true, nil
 		case gateway.InstructionDecisionInterruptOnly:
 			log.Printf("⏹️ [chat] interrupt keyword=%q", kw)
 			c.Interrupt(sess)
@@ -204,6 +216,7 @@ func (c *ChatSkill) Stop() {
 // Interrupt cancels the active AI reply and issues a soft stop_tts on sess.
 func (c *ChatSkill) Interrupt(sess *device.Session) {
 	c.turnMu.Lock()
+	c.turnSeq++
 	if c.cancelFunc != nil {
 		c.cancelFunc()
 		c.cancelFunc = nil
@@ -221,6 +234,7 @@ func (c *ChatSkill) Interrupt(sess *device.Session) {
 // Use from the WebSocket read loop (e.g. ASRSkill barge-in) so CallRemote never self-deadlocks.
 func (c *ChatSkill) InterruptAsync(sess *device.Session) {
 	c.turnMu.Lock()
+	c.turnSeq++
 	cancel := c.cancelFunc
 	c.cancelFunc = nil
 	c.turnMu.Unlock()
@@ -235,6 +249,64 @@ func (c *ChatSkill) InterruptAsync(sess *device.Session) {
 			}
 		}(sess)
 	}
+}
+
+// ExitDialog cancels any active turn, immediately closes the duplex wake window,
+// speaks the configured exit reply (if non-empty), and re-closes the window with tail suppression
+// unless interrupted by a fresh wake/turn.
+func (c *ChatSkill) ExitDialog(sess *device.Session) {
+	c.turnMu.Lock()
+	hadPrev := c.cancelFunc != nil
+	if c.cancelFunc != nil {
+		c.cancelFunc()
+	}
+	exitCtx, cancel := context.WithCancel(context.Background())
+	c.turnSeq++
+	seq := c.turnSeq
+	c.cancelFunc = cancel
+	c.lastSess = sess
+	c.turnMu.Unlock()
+
+	c.mu.RLock()
+	exitReply := strings.TrimSpace(c.cfg.Interrupt.ExitReply)
+	onExit := c.onDialogExit
+	c.mu.RUnlock()
+
+	if onExit != nil {
+		onExit()
+	}
+
+	wasSpeaking := sess != nil && sess.AISpeaking()
+	go func() {
+		defer func() {
+			c.turnMu.Lock()
+			if c.turnSeq == seq {
+				c.cancelFunc = nil
+			}
+			c.turnMu.Unlock()
+		}()
+		if sess == nil {
+			return
+		}
+		if hadPrev || wasSpeaking {
+			if err := sess.StopTTS(); err != nil {
+				log.Printf("⚠️ [chat] stop_tts failed on exit: %v", err)
+			}
+		}
+		if exitReply == "" || exitCtx.Err() != nil {
+			return
+		}
+		log.Printf("👋 [chat] exit reply: %s", exitReply)
+		if err := c.SpeakProactive(exitCtx, sess, exitReply); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("⚠️ [chat] exit reply failed: %v", err)
+		}
+		c.turnMu.Lock()
+		stillCurrent := exitCtx.Err() == nil && c.turnSeq == seq
+		c.turnMu.Unlock()
+		if stillCurrent && onExit != nil {
+			onExit()
+		}
+	}()
 }
 
 // OnMessage cancels any previous turn, sends stop_tts, and starts HandleText asynchronously for the default speaker.

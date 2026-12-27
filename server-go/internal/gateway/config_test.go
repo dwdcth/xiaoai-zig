@@ -47,3 +47,24 @@ func TestDecideInstructionPreservesNonEmptyCallAIKeywords(t *testing.T) {
 		t.Fatalf("expected Ignore(), got %v(%q)", dec, kw)
 	}
 }
+
+func TestConfigExitKeywordAndDecideInstruction(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.CallAIKeywords = []string{}
+
+	exitCases := []string{"退出。", "退下吧", "好的，再见！", "拜拜", "没事了", "关机。", "关机吧"}
+	for _, in := range exitCases {
+		dec, kw := cfg.DecideInstruction(in)
+		if dec != InstructionDecisionExit || kw == "" {
+			t.Fatalf("DecideInstruction(%q) = %v(%q), want InstructionDecisionExit", in, dec, kw)
+		}
+	}
+
+	nonExitCases := []string{"请问怎么退出微信小程序", "请问电脑关机以后还能下载吗"}
+	for _, in := range nonExitCases {
+		dec, kw := cfg.DecideInstruction(in)
+		if dec != InstructionDecisionCallAI {
+			t.Fatalf("DecideInstruction(%q) = %v(%q), want InstructionDecisionCallAI", in, dec, kw)
+		}
+	}
+}

@@ -278,6 +278,29 @@ func (s *ASRSkill) ExtendWakeWindow() {
 	s.vadMu.Unlock()
 }
 
+// CloseWakeWindow immediately closes the active duplex wake window, clears buffered VAD state,
+// and applies brief tail suppression so the speaker waits for the next wake word.
+func (s *ASRSkill) CloseWakeWindow() {
+	now := s.now()
+	s.vadMu.Lock()
+	s.wakeUntil = time.Time{}
+	s.inSpeech = false
+	s.preRoll.reset()
+	s.uttBuf = s.uttBuf[:0]
+	s.speechMs = 0
+	s.silenceMs = 0
+	s.totalMs = 0
+	s.bargeInMs = 0
+	s.bargeInActive = false
+	s.peakRMS = 0
+	until := now.Add(postTTSSuppressDuration)
+	if until.After(s.suppressUntil) {
+		s.suppressUntil = until
+	}
+	s.vadMu.Unlock()
+	log.Println("😴 [asr] wake window closed (exited duplex mode; waiting for wake word)")
+}
+
 func (s *ASRSkill) now() time.Time {
 	s.mu.RLock()
 	fn := s.nowFunc

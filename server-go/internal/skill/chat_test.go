@@ -811,3 +811,85 @@ func TestChatSkillInterruptTurnSerializesStopTTSBeforeNewReply(t *testing.T) {
 
 	chat.Stop()
 }
+
+func TestChatSkillExitInstructionClosesWakeWindowAndSpeaksFarewell(t *testing.T) {
+	cfg := gateway.DefaultConfig()
+	cfg.CallAIKeywords = []string{}
+	cfg.Interrupt.ExitReply = "好的，有需要再叫我"
+	llm := &fakeLLM{chunks: []string{"不应调用"}}
+	chat := NewChatSkill(cfg, llm, "m")
+	sess, _, cmds, mu := newMockSession(t)
+
+	var exitMu sync.Mutex
+	exitCalls := 0
+	chat.SetOnDialogExit(func() {
+		exitMu.Lock()
+		exitCalls++
+		exitMu.Unlock()
+	})
+
+	raw := json.RawMessage(`{"NewLine":"{\"header\":{\"namespace\":\"SpeechRecognizer\",\"name\":\"RecognizeResult\"},\"payload\":{\"is_final\":true,\"results\":[{\"text\":\"退出。\"}]}}"}`)
+	handled, err := chat.OnEvent(context.Background(), sess, gateway.NewEvent("instruction", &raw))
+	if err != nil || !handled {
+		t.Fatalf("OnEvent exit: handled=%v err=%v", handled, err)
+	}
+
+	// Wait for farewell run_shell and second onDialogExit call.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		exitMu.Lock()
+		ec := exitCalls
+		exitMu.Unlock()
+		mu.Lock()
+		hasShell := false
+		for _, c := range *cmds {
+			if c == "run_shell" {
+				hasShell = true
+			}
+		}
+		mu.Unlock()
+		if ec >= 2 && hasShell {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	exitMu.Lock()
+	ec := exitCalls
+	exitMu.Unlock()
+	if ec != 2 {
+		t.Fatalf("expected onDialogExit called twice (immediate + post-farewell), got %d", ec)
+	}
+	mu.Lock()
+	gotCmds := append([]string(nil), *cmds...)
+	mu.Unlock()
+	hasShell := false
+	for _, c := range gotCmds {
+		if c == "run_shell" {
+			hasShell = true
+		}
+	}
+	if !hasShell {
+		t.Fatalf("expected farewell run_shell (tts_play.sh), got %v", gotCmds)
+	}
+	llm.mu.Lock()
+	called := len(llm.lastReq.Messages) > 0
+	llm.mu.Unlock()
+	if called {
+		t.Fatalf("expected 0 LLM calls on exit instruction, got req=%+v", llm.lastReq)
+	}
+
+	// Interrupting an in-flight exit farewell with kws must NOT re-close the wake window.
+	exitMu.Lock()
+	exitCalls = 0
+	exitMu.Unlock()
+	chat.ExitDialog(sess)
+	chat.Interrupt(sess)
+	time.Sleep(80 * time.Millisecond)
+	exitMu.Lock()
+	ecAfterInterrupt := exitCalls
+	exitMu.Unlock()
+	if ecAfterInterrupt != 1 {
+		t.Fatalf("expected interrupted ExitDialog not to call post-farewell onDialogExit, got %d", ecAfterInterrupt)
+	}
+}

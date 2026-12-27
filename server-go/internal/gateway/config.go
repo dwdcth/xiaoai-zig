@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
@@ -61,9 +63,11 @@ func (c *AuthConfig) ValidateAuth(username, password string) bool {
 	return matched == 1
 }
 
-// InterruptConfig controls barge-in keyword and KWS interruption rules.
+// InterruptConfig controls barge-in keyword, duplex exit command, and KWS interruption rules.
 type InterruptConfig struct {
 	Keywords     []string `yaml:"keywords"`
+	ExitKeywords []string `yaml:"exit_keywords"`
+	ExitReply    string   `yaml:"exit_reply"`
 	MatchMode    string   `yaml:"match_mode"` // exact, prefix, contains
 	KwsInterrupt bool     `yaml:"kws_interrupt"`
 }
@@ -155,6 +159,7 @@ type InstructionDecision int
 const (
 	InstructionDecisionIgnore InstructionDecision = iota
 	InstructionDecisionInterruptOnly
+	InstructionDecisionExit
 	InstructionDecisionCallAI
 )
 
@@ -219,6 +224,7 @@ type Config struct {
 }
 
 var defaultInterruptKeywords = []string{"闭嘴", "停止", "暂停", "停一下", "不要说了", "别说了"}
+var defaultExitKeywords = []string{"退出", "退出对话", "结束对话", "退下", "退下吧", "再见", "拜拜", "关机", "没事了", "不用了", "休息吧"}
 
 // DefaultConfig returns a Config populated with sensible defaults.
 func DefaultConfig() *Config {
@@ -306,6 +312,8 @@ func DefaultConfig() *Config {
 		},
 		Interrupt: InterruptConfig{
 			Keywords:     append([]string(nil), defaultInterruptKeywords...),
+			ExitKeywords: append([]string(nil), defaultExitKeywords...),
+			ExitReply:    "好的，有需要再叫我",
 			MatchMode:    "prefix",
 			KwsInterrupt: true,
 		},
@@ -445,11 +453,15 @@ func (c *Config) CallAIKeyword(text string) string {
 	return ""
 }
 
-// DecideInstruction evaluates custom replies, call_ai_keywords, and interrupt keywords in order.
+// DecideInstruction evaluates custom replies, exit keywords, call_ai_keywords, and interrupt keywords in order.
+// Exit keywords take precedence over call_ai_keywords and interrupt keywords.
 // When call_ai_keywords is empty, interrupt keywords take precedence over the wildcard AI match.
 func (c *Config) DecideInstruction(text string) (InstructionDecision, string) {
 	if c.HasCustomReply(text) {
 		return InstructionDecisionCallAI, "custom_reply"
+	}
+	if kw := c.ExitKeyword(text); kw != "" {
+		return InstructionDecisionExit, kw
 	}
 	if len(c.CallAIKeywords) > 0 {
 		if kw := c.CallAIKeyword(text); kw != "" {
@@ -464,6 +476,45 @@ func (c *Config) DecideInstruction(text string) (InstructionDecision, string) {
 		return InstructionDecisionInterruptOnly, kw
 	}
 	return InstructionDecisionCallAI, "*"
+}
+
+func normalizeCommandText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// ExitKeyword returns the matched duplex exit command keyword, or "".
+// Exact matches always hit; short phrases (<= 8 runes) match prefix/suffix to allow natural endings
+// such as "退下吧" / "关机吧" / "好的再见" without false-triggering on long questions.
+func (c *Config) ExitKeyword(userText string) string {
+	if len(c.Interrupt.ExitKeywords) == 0 {
+		return ""
+	}
+	norm := normalizeCommandText(userText)
+	if norm == "" {
+		return ""
+	}
+	runeLen := utf8.RuneCountInString(norm)
+	for _, kw := range c.Interrupt.ExitKeywords {
+		nkw := normalizeCommandText(kw)
+		if nkw == "" {
+			continue
+		}
+		if norm == nkw {
+			return kw
+		}
+		if runeLen <= 8 && (strings.HasPrefix(norm, nkw) || strings.HasSuffix(norm, nkw)) {
+			return kw
+		}
+	}
+	return ""
 }
 
 // HasCustomReply reports whether text exactly matches a configured CustomReply.

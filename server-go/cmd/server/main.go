@@ -92,6 +92,7 @@ func main() {
 	asrSkill.SetDispatcher(router.DispatchEvent)
 	asrSkill.SetBargeInHandler(chatSkill.InterruptAsync)
 	chatSkill.SetOnReplyFinished(asrSkill.ExtendWakeWindow)
+	chatSkill.SetOnDialogExit(asrSkill.CloseWakeWindow)
 
 	var greetingMu sync.Mutex
 	var greetingCancel context.CancelFunc

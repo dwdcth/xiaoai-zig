@@ -983,3 +983,96 @@ func TestASRSkillExtendWakeWindowSuppressesPostTTSTail(t *testing.T) {
 		t.Fatalf("expected exactly 1 utterance after suppress window, got %v", gotTexts)
 	}
 }
+
+func TestASRSkillCloseWakeWindowStopsListeningUntilNextKws(t *testing.T) {
+	var mu sync.Mutex
+	var gotTexts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": "唤醒后语音。"})
+	}))
+	defer srv.Close()
+
+	cfg := gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		Model:          "sensevoice",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.02,
+		SilenceMs:      240,
+		MinSpeechMs:    160,
+		MaxUtteranceMs: 5000,
+		PreRollMs:      0,
+		SampleRate:     16000,
+		SpeakerID:      "default",
+		KwsSuppressMs:  0,
+		WakeWindowSec:  15,
+	}
+
+	asr := NewASRSkill(cfg, "", srv.Client())
+	now := time.Unix(1700000000, 0)
+	asr.mu.Lock()
+	asr.nowFunc = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	asr.mu.Unlock()
+
+	done := make(chan string, 2)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		txt := device.ParseInstructionEvent(*ev.Data).Text
+		mu.Lock()
+		gotTexts = append(gotTexts, txt)
+		mu.Unlock()
+		done <- txt
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	loud := makePCMFrame(1280, 4000)
+	silent := makePCMFrame(1280, 0)
+
+	// Open wake window, then explicitly close it.
+	asr.ExtendWakeWindow()
+	asr.CloseWakeWindow()
+
+	// Advance past the 350ms post-TTS suppress tail; wake window MUST still be closed.
+	mu.Lock()
+	now = now.Add(1 * time.Second)
+	mu.Unlock()
+	for _, f := range [][]byte{loud, loud, loud, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+	}
+	mu.Lock()
+	if asr.inSpeech || len(asr.uttBuf) != 0 {
+		mu.Unlock()
+		t.Fatal("expected speech after CloseWakeWindow to be ignored even past suppress window")
+	}
+	mu.Unlock()
+
+	// Fresh KWS event reopens the wake window and resumes recognition.
+	kwsData := json.RawMessage(`{"Type":"Keyword","Keyword":"小智小智"}`)
+	if _, err := asr.OnEvent(ctx, nil, gateway.NewEvent("kws", &kwsData)); err != nil {
+		t.Fatalf("OnEvent kws: %v", err)
+	}
+	for _, f := range [][]byte{loud, loud, loud, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for speech after fresh kws reopened wake window")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotTexts) != 1 || gotTexts[0] != "唤醒后语音。" {
+		t.Fatalf("expected exactly 1 utterance after fresh kws, got %v", gotTexts)
+	}
+}
