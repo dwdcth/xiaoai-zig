@@ -345,6 +345,9 @@ func (s *Session) ContinueDialog() error {
 
 // FinishDialog finishes the current dialog turn in usock mode.
 func (s *Session) FinishDialog() error {
+	if s == nil || s.mgr == nil {
+		return fmt.Errorf("device session not attached")
+	}
 	timeout := DefaultShellTimeoutMs
 	resp, err := s.rpc.CallRemote("finish_dialog", nil, &timeout)
 	if err != nil {

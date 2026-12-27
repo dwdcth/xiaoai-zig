@@ -294,6 +294,11 @@ func (c *ChatSkill) ExitDialog(sess *device.Session) {
 			}
 		}
 		if exitReply == "" || exitCtx.Err() != nil {
+			if exitCtx.Err() == nil {
+				if err := sess.FinishDialog(); err != nil {
+					log.Printf("⚠️ [chat] finish_dialog failed on exit: %v", err)
+				}
+			}
 			return
 		}
 		log.Printf("👋 [chat] exit reply: %s", exitReply)
@@ -303,8 +308,13 @@ func (c *ChatSkill) ExitDialog(sess *device.Session) {
 		c.turnMu.Lock()
 		stillCurrent := exitCtx.Err() == nil && c.turnSeq == seq
 		c.turnMu.Unlock()
-		if stillCurrent && onExit != nil {
-			onExit()
+		if stillCurrent {
+			if onExit != nil {
+				onExit()
+			}
+			if err := sess.FinishDialog(); err != nil {
+				log.Printf("⚠️ [chat] finish_dialog failed on exit: %v", err)
+			}
 		}
 	}()
 }

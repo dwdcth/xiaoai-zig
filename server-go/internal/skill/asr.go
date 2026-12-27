@@ -662,10 +662,24 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 	}
 	if !s.inSpeech {
 		if cfg.WakeWindowSec > 0 && now.After(s.wakeUntil) {
+			wakeExpired := !s.wakeUntil.IsZero()
+			if wakeExpired {
+				s.wakeUntil = time.Time{}
+			}
 			if preRollBytes > 0 {
 				s.preRoll.write(pcm)
 			}
 			s.vadMu.Unlock()
+			if wakeExpired {
+				log.Println("😴 [asr] wake window expired (returning to standby)")
+				if sess != nil {
+					go func(target *device.Session) {
+						if err := target.FinishDialog(); err != nil {
+							log.Printf("⚠️ [asr] finish_dialog failed on wake expiry: %v", err)
+						}
+					}(sess)
+				}
+			}
 			return nil
 		}
 		if onsetActive {

@@ -834,21 +834,23 @@ func TestChatSkillExitInstructionClosesWakeWindowAndSpeaksFarewell(t *testing.T)
 		t.Fatalf("OnEvent exit: handled=%v err=%v", handled, err)
 	}
 
-	// Wait for farewell run_shell and second onDialogExit call.
+	// Wait for farewell run_shell, finish_dialog, and second onDialogExit call.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		exitMu.Lock()
 		ec := exitCalls
 		exitMu.Unlock()
 		mu.Lock()
-		hasShell := false
+		hasShell, hasFinish := false, false
 		for _, c := range *cmds {
 			if c == "run_shell" {
 				hasShell = true
+			} else if c == "finish_dialog" {
+				hasFinish = true
 			}
 		}
 		mu.Unlock()
-		if ec >= 2 && hasShell {
+		if ec >= 2 && hasShell && hasFinish {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -863,14 +865,16 @@ func TestChatSkillExitInstructionClosesWakeWindowAndSpeaksFarewell(t *testing.T)
 	mu.Lock()
 	gotCmds := append([]string(nil), *cmds...)
 	mu.Unlock()
-	hasShell := false
-	for _, c := range gotCmds {
-		if c == "run_shell" {
-			hasShell = true
+	shellIdx, finishIdx := -1, -1
+	for i, c := range gotCmds {
+		if c == "run_shell" && shellIdx == -1 {
+			shellIdx = i
+		} else if c == "finish_dialog" && finishIdx == -1 {
+			finishIdx = i
 		}
 	}
-	if !hasShell {
-		t.Fatalf("expected farewell run_shell (tts_play.sh), got %v", gotCmds)
+	if shellIdx == -1 || finishIdx == -1 || finishIdx <= shellIdx {
+		t.Fatalf("expected finish_dialog after farewell run_shell, got %v", gotCmds)
 	}
 	llm.mu.Lock()
 	called := len(llm.lastReq.Messages) > 0
@@ -879,10 +883,13 @@ func TestChatSkillExitInstructionClosesWakeWindowAndSpeaksFarewell(t *testing.T)
 		t.Fatalf("expected 0 LLM calls on exit instruction, got req=%+v", llm.lastReq)
 	}
 
-	// Interrupting an in-flight exit farewell with kws must NOT re-close the wake window.
+	// Interrupting an in-flight exit farewell with kws must NOT re-close the wake window or send finish_dialog.
 	exitMu.Lock()
 	exitCalls = 0
 	exitMu.Unlock()
+	mu.Lock()
+	*cmds = nil
+	mu.Unlock()
 	chat.ExitDialog(sess)
 	chat.Interrupt(sess)
 	time.Sleep(80 * time.Millisecond)
@@ -891,5 +898,13 @@ func TestChatSkillExitInstructionClosesWakeWindowAndSpeaksFarewell(t *testing.T)
 	exitMu.Unlock()
 	if ecAfterInterrupt != 1 {
 		t.Fatalf("expected interrupted ExitDialog not to call post-farewell onDialogExit, got %d", ecAfterInterrupt)
+	}
+	mu.Lock()
+	interruptCmds := append([]string(nil), *cmds...)
+	mu.Unlock()
+	for _, c := range interruptCmds {
+		if c == "finish_dialog" {
+			t.Fatalf("expected interrupted ExitDialog not to send finish_dialog, got %v", interruptCmds)
+		}
 	}
 }
