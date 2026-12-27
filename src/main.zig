@@ -703,21 +703,40 @@ fn runMain(init: std.process.Init) !void {
                             const hit_opt = try kws_dec.decodeFrames(&zf, enc_out, &cg);
                             dec_total_ms += nowMs(io) -| t_e1;
                             if (hit_opt) |hit| {
-                                log.print("[kws] HIT @{s} score={d:.3} frame={d}\n", .{
-                                    hit.phrase, hit.score, hit.frame_offset,
-                                });
-                                // 唤醒瞬间提取声纹 + 老人/小孩零样本人群识别（复用 enc_out，耗时 <2ms）
+                                // 唤醒瞬间提取声纹 + 老人/小孩零样本人群识别（复用 enc_out，耗时 <2ms）；
+                                // 在写遥测/触发打断前先做播报期声纹分级置信度门限校验，抑制 TTS/故事近音自唤醒。
                                 var spk_match = voiceprint_mod.MatchResult{};
                                 var prompt_buf: [512]u8 = undefined;
                                 var spk_prompt: []const u8 = "";
+                                var vp_count: usize = 0;
                                 if (cfg.voiceprint_enabled) {
                                     const tail = VP_RING_LEN - vp_ring_pos;
                                     @memcpy(vp_win[0..tail], vp_ring[vp_ring_pos..VP_RING_LEN]);
                                     @memcpy(vp_win[tail..VP_RING_LEN], vp_ring[0..vp_ring_pos]);
                                     const feat = voiceprint_mod.extractFeatures(vp_win, enc_out);
                                     web_state.mu.lockUncancelable(io);
+                                    vp_count = web_state.vp_bank.count();
                                     spk_match = web_state.vp_bank.identify(&feat, cfg.voiceprint_threshold);
+                                    web_state.mu.unlock(io);
+                                }
+                                const min_score = router_mod.playbackWakeMinScore(
+                                    aec_active,
+                                    cfg.voiceprint_enabled and vp_count > 0,
+                                    spk_match.is_registered,
+                                );
+                                if (hit.score < min_score) {
+                                    log.print("[kws] 播报期低分误触发拦截 @{s} score={d:.3} < {d:.2} (reg={any}, f0={d:.1}Hz)\n", .{
+                                        hit.phrase, hit.score, min_score, spk_match.is_registered, spk_match.f0_median_hz,
+                                    });
+                                    kws_dec.reset();
+                                    continue;
+                                }
+                                log.print("[kws] HIT @{s} score={d:.3} frame={d}\n", .{
+                                    hit.phrase, hit.score, hit.frame_offset,
+                                });
+                                if (cfg.voiceprint_enabled) {
                                     spk_prompt = voiceprint_mod.formatSpeakerPrompt(&spk_match, &prompt_buf);
+                                    web_state.mu.lockUncancelable(io);
                                     web_state.metrics.setWake(hit.phrase, hit.score);
                                     web_state.metrics.setSpeaker(spk_match, spk_prompt);
                                     web_state.mu.unlock(io);

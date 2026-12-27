@@ -135,6 +135,16 @@ pub const Router = struct {
     }
 };
 
+/// 播报期（aec_active）KWS 唤醒最低置信度门限，防止音箱自播报故事/音乐中的近音词误唤醒：
+/// - 静默期（!aec_active）：返回 0.0，沿用常规 kws_threshold；
+/// - 播报期且已录入声纹：已识别家庭成员 0.34（保留真实打断灵敏度），未匹配声纹（如 TTS/旁白/电视）0.45；
+/// - 播报期无声纹库：统一 0.40。
+pub fn playbackWakeMinScore(aec_active: bool, has_voiceprints: bool, speaker_registered: bool) f32 {
+    if (!aec_active) return 0.0;
+    if (!has_voiceprints) return 0.40;
+    return if (speaker_registered) 0.34 else 0.45;
+}
+
 // ---------------------------------------------------------------------------
 // 单元测试
 // ---------------------------------------------------------------------------
@@ -188,4 +198,23 @@ test "router full coexistence lifecycle: wake -> barge-in -> native yield 2s -> 
     const e5 = r.onKwsHit(hi_exit, 9500);
     try std.testing.expectEqual(Backend.idle, r.current);
     try std.testing.expect(e5.close_session and e5.interrupt_playback);
+}
+
+test "playbackWakeMinScore two-tier gate suppresses TTS false wakes" {
+    // 静默期不抬高门限
+    try std.testing.expectEqual(@as(f32, 0.0), playbackWakeMinScore(false, true, false));
+    try std.testing.expectEqual(@as(f32, 0.0), playbackWakeMinScore(false, false, false));
+
+    // 播报期无声纹库：统一 0.40
+    try std.testing.expectEqual(@as(f32, 0.40), playbackWakeMinScore(true, false, false));
+
+    // 播报期有声纹库：已注册家庭成员 0.34（真实打断 0.350 通过），未注册（TTS/旁白）0.45（0.279 拦截、0.535 通过）
+    const reg_min = playbackWakeMinScore(true, true, true);
+    try std.testing.expectEqual(@as(f32, 0.34), reg_min);
+    try std.testing.expect(0.350 >= reg_min);
+
+    const guest_min = playbackWakeMinScore(true, true, false);
+    try std.testing.expectEqual(@as(f32, 0.45), guest_min);
+    try std.testing.expect(0.279 < guest_min);
+    try std.testing.expect(0.535 >= guest_min);
 }
