@@ -74,11 +74,23 @@ type Stats struct {
 }
 
 // Store persists speaker-scoped conversation history, long-term facts,
-// and speaker-session-to-agent-conversation mappings in pure-Go SQLite.
+// scheduled reminders, and speaker-session-to-agent-conversation mappings in pure-Go SQLite.
 type Store struct {
 	db      *sql.DB
 	path    string
 	nowFunc func() time.Time
+	hasFTS  bool
+}
+
+// Reminder represents a persisted scheduled voice reminder.
+type Reminder struct {
+	ID         int64     `json:"id"`
+	SpeakerID  string    `json:"speaker_id"`
+	Content    string    `json:"content"`
+	FireAt     time.Time `json:"fire_at"`
+	RepeatRule string    `json:"repeat_rule,omitempty"` // "" | "daily" | "weekdays"
+	Status     string    `json:"status"`                // "pending" | "fired" | "cancelled"
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 // NormalizeSpeakerID normalizes empty or whitespace speaker identifiers to DefaultSpeakerID.
@@ -144,9 +156,15 @@ func (s *Store) init(ctx context.Context) error {
 	pragmas := []string{
 		`PRAGMA busy_timeout = 5000;`,
 		`PRAGMA foreign_keys = ON;`,
+		`PRAGMA temp_store = MEMORY;`,
+		`PRAGMA cache_size = -8192;`,
 	}
 	if s.path != ":memory:" {
-		pragmas = append(pragmas, `PRAGMA journal_mode = WAL;`)
+		pragmas = append(pragmas,
+			`PRAGMA journal_mode = WAL;`,
+			`PRAGMA synchronous = NORMAL;`,
+			`PRAGMA mmap_size = 67108864;`,
+		)
 	}
 	for _, stmt := range pragmas {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -186,9 +204,33 @@ CREATE TABLE IF NOT EXISTS facts (
 	UNIQUE(speaker_id, fact_key)
 );
 CREATE INDEX IF NOT EXISTS idx_facts_speaker ON facts(speaker_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS reminders (
+	id          INTEGER PRIMARY KEY AUTOINCREMENT,
+	speaker_id  TEXT NOT NULL DEFAULT 'default',
+	content     TEXT NOT NULL,
+	fire_at_ms  INTEGER NOT NULL,
+	repeat_rule TEXT NOT NULL DEFAULT '',
+	status      TEXT NOT NULL DEFAULT 'pending',
+	created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reminders_pending ON reminders(status, fire_at_ms ASC);
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
+	}
+	// Enable FTS5 for message recall when supported by the SQLite driver; otherwise SearchMessages uses LIKE.
+	const ftsSchema = `
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, speaker_id UNINDEXED, content='messages', content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+	INSERT INTO messages_fts(rowid, content, speaker_id) VALUES (new.id, new.content, new.speaker_id);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+	INSERT INTO messages_fts(messages_fts, rowid, content, speaker_id) VALUES('delete', old.id, old.content, old.speaker_id);
+END;
+`
+	if _, err := s.db.ExecContext(ctx, ftsSchema); err == nil {
+		s.hasFTS = true
 	}
 	return nil
 }
@@ -245,6 +287,49 @@ VALUES (?, ?, ?, ?, ?, ?)
 		return 0, fmt.Errorf("commit message: %w", err)
 	}
 	return id, nil
+}
+
+// AppendTurn inserts a user+assistant exchange and updates the session row in a single transaction.
+func (s *Store) AppendTurn(ctx context.Context, speakerID, sessionKey, providerName, userText, assistantReply string) error {
+	speaker := NormalizeSpeakerID(speakerID)
+	sk := strings.TrimSpace(sessionKey)
+	if sk == "" {
+		sk = DefaultSessionKey(speaker)
+	}
+	u := strings.TrimSpace(userText)
+	a := strings.TrimSpace(assistantReply)
+	if u == "" || a == "" {
+		return nil
+	}
+	ms := s.nowFunc().UnixMilli()
+	prov := strings.TrimSpace(providerName)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO sessions (session_key, speaker_id, conversation_id, created_at, updated_at)
+VALUES (?, ?, '', ?, ?)
+ON CONFLICT(session_key) DO UPDATE SET
+	speaker_id = excluded.speaker_id,
+	updated_at = excluded.updated_at
+`, sk, speaker, ms, ms); err != nil {
+		return fmt.Errorf("touch session: %w", err)
+	}
+	const ins = `INSERT INTO messages (speaker_id, session_key, role, content, provider, created_at) VALUES (?, ?, ?, ?, ?, ?)`
+	if _, err := tx.ExecContext(ctx, ins, speaker, sk, "user", u, prov, ms); err != nil {
+		return fmt.Errorf("insert user message: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, ins, speaker, sk, "assistant", a, prov, ms+1); err != nil {
+		return fmt.Errorf("insert assistant message: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit turn: %w", err)
+	}
+	return nil
 }
 
 // RecentMessages returns up to limit most recent messages for speakerID in chronological order.
@@ -763,4 +848,250 @@ func truncateRunes(s string, max int) string {
 		return s
 	}
 	return string(r[:max])
+}
+
+// --- Full-text / keyword memory recall ---
+
+// SearchMessages searches a speaker's persisted messages (FTS5 when available, with LIKE fallback for CJK substrings).
+func (s *Store) SearchMessages(ctx context.Context, speakerID, query string, limit int) ([]Message, error) {
+	speaker := NormalizeSpeakerID(speakerID)
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 8
+	}
+	if s.hasFTS && isSimpleASCIIQuery(q) {
+		ftsQ := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+		rows, err := s.db.QueryContext(ctx, `
+SELECT m.id, m.speaker_id, m.session_key, m.role, m.content, m.provider, m.created_at
+FROM messages_fts f
+JOIN messages m ON m.id = f.rowid
+WHERE m.speaker_id = ? AND messages_fts MATCH ?
+ORDER BY m.id DESC
+LIMIT ?
+`, speaker, ftsQ, limit)
+		if err == nil {
+			defer rows.Close()
+			var out []Message
+			for rows.Next() {
+				m, serr := scanMessage(rows)
+				if serr != nil {
+					return nil, serr
+				}
+				out = append(out, m)
+			}
+			if rows.Err() == nil && len(out) > 0 {
+				return out, nil
+			}
+		}
+	}
+	like := "%" + q + "%"
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, speaker_id, session_key, role, content, provider, created_at
+FROM messages
+WHERE speaker_id = ? AND content LIKE ?
+ORDER BY id DESC
+LIMIT ?
+`, speaker, like, limit)
+	if err != nil {
+		return nil, fmt.Errorf("search messages: %w", err)
+	}
+	defer rows.Close()
+	out := make([]Message, 0)
+	for rows.Next() {
+		m, serr := scanMessage(rows)
+		if serr != nil {
+			return nil, serr
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// SearchFacts searches a speaker's facts matching query in fact_key or fact_value.
+func (s *Store) SearchFacts(ctx context.Context, speakerID, query string, limit int) ([]Fact, error) {
+	speaker := NormalizeSpeakerID(speakerID)
+	q := strings.TrimSpace(query)
+	if limit <= 0 {
+		limit = 10
+	}
+	like := "%" + q + "%"
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, speaker_id, fact_key, fact_value, source, updated_at
+FROM facts
+WHERE speaker_id = ? AND (fact_key LIKE ? OR fact_value LIKE ?)
+ORDER BY updated_at DESC
+LIMIT ?
+`, speaker, like, like, limit)
+	if err != nil {
+		return nil, fmt.Errorf("search facts: %w", err)
+	}
+	defer rows.Close()
+	out := make([]Fact, 0)
+	for rows.Next() {
+		var f Fact
+		var ms int64
+		if err := rows.Scan(&f.ID, &f.SpeakerID, &f.Key, &f.Value, &f.Source, &ms); err != nil {
+			return nil, err
+		}
+		f.UpdatedAt = time.UnixMilli(ms)
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func isSimpleASCIIQuery(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// --- Persistent voice reminders ---
+
+// CreateReminder persists a new pending reminder.
+func (s *Store) CreateReminder(ctx context.Context, r Reminder) (Reminder, error) {
+	speaker := NormalizeSpeakerID(r.SpeakerID)
+	content := strings.TrimSpace(r.Content)
+	if content == "" {
+		return Reminder{}, fmt.Errorf("reminder content is required")
+	}
+	if r.FireAt.IsZero() {
+		return Reminder{}, fmt.Errorf("reminder fire_at is required")
+	}
+	repeat := strings.ToLower(strings.TrimSpace(r.RepeatRule))
+	if repeat != "" && repeat != "daily" && repeat != "weekdays" {
+		repeat = ""
+	}
+	now := s.nowFunc()
+	res, err := s.db.ExecContext(ctx, `
+INSERT INTO reminders (speaker_id, content, fire_at_ms, repeat_rule, status, created_at)
+VALUES (?, ?, ?, ?, 'pending', ?)
+`, speaker, content, r.FireAt.UnixMilli(), repeat, now.UnixMilli())
+	if err != nil {
+		return Reminder{}, fmt.Errorf("create reminder: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return Reminder{}, err
+	}
+	return Reminder{
+		ID:         id,
+		SpeakerID:  speaker,
+		Content:    content,
+		FireAt:     r.FireAt,
+		RepeatRule: repeat,
+		Status:     "pending",
+		CreatedAt:  now,
+	}, nil
+}
+
+// ListReminders lists pending reminders (all speakers if speakerID == "").
+func (s *Store) ListReminders(ctx context.Context, speakerID string, limit int) ([]Reminder, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	var rows *sql.Rows
+	var err error
+	if strings.TrimSpace(speakerID) == "" {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT id, speaker_id, content, fire_at_ms, repeat_rule, status, created_at
+FROM reminders WHERE status = 'pending'
+ORDER BY fire_at_ms ASC LIMIT ?`, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT id, speaker_id, content, fire_at_ms, repeat_rule, status, created_at
+FROM reminders WHERE status = 'pending' AND speaker_id = ?
+ORDER BY fire_at_ms ASC LIMIT ?`, NormalizeSpeakerID(speakerID), limit)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list reminders: %w", err)
+	}
+	defer rows.Close()
+	return scanReminders(rows)
+}
+
+// ListDueReminders returns all pending reminders whose fire_at_ms <= now.
+func (s *Store) ListDueReminders(ctx context.Context, now time.Time, limit int) ([]Reminder, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, speaker_id, content, fire_at_ms, repeat_rule, status, created_at
+FROM reminders WHERE status = 'pending' AND fire_at_ms <= ?
+ORDER BY fire_at_ms ASC LIMIT ?`, now.UnixMilli(), limit)
+	if err != nil {
+		return nil, fmt.Errorf("list due reminders: %w", err)
+	}
+	defer rows.Close()
+	return scanReminders(rows)
+}
+
+// MarkReminderFired marks a one-shot reminder as 'fired' or reschedules repeating reminders ('daily', 'weekdays').
+func (s *Store) MarkReminderFired(ctx context.Context, r Reminder, now time.Time) error {
+	switch r.RepeatRule {
+	case "daily":
+		next := nextRecurringTime(r.FireAt, now, false)
+		_, err := s.db.ExecContext(ctx, `UPDATE reminders SET fire_at_ms = ? WHERE id = ?`, next.UnixMilli(), r.ID)
+		return err
+	case "weekdays":
+		next := nextRecurringTime(r.FireAt, now, true)
+		_, err := s.db.ExecContext(ctx, `UPDATE reminders SET fire_at_ms = ? WHERE id = ?`, next.UnixMilli(), r.ID)
+		return err
+	default:
+		_, err := s.db.ExecContext(ctx, `UPDATE reminders SET status = 'fired' WHERE id = ?`, r.ID)
+		return err
+	}
+}
+
+func nextRecurringTime(prev, now time.Time, weekdaysOnly bool) time.Time {
+	next := prev.AddDate(0, 0, 1)
+	for !next.After(now) || (weekdaysOnly && (next.Weekday() == time.Saturday || next.Weekday() == time.Sunday)) {
+		next = next.AddDate(0, 0, 1)
+	}
+	return next
+}
+
+// CancelReminder cancels a pending reminder by ID (or all pending reminders matching content when id <= 0).
+func (s *Store) CancelReminder(ctx context.Context, speakerID string, id int64, matchText string) (int64, error) {
+	if id > 0 {
+		res, err := s.db.ExecContext(ctx, `UPDATE reminders SET status = 'cancelled' WHERE id = ? AND status = 'pending'`, id)
+		if err != nil {
+			return 0, err
+		}
+		return res.RowsAffected()
+	}
+	speaker := NormalizeSpeakerID(speakerID)
+	q := strings.TrimSpace(matchText)
+	if q == "" {
+		res, err := s.db.ExecContext(ctx, `UPDATE reminders SET status = 'cancelled' WHERE speaker_id = ? AND status = 'pending'`, speaker)
+		if err != nil {
+			return 0, err
+		}
+		return res.RowsAffected()
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE reminders SET status = 'cancelled' WHERE speaker_id = ? AND status = 'pending' AND content LIKE ?`, speaker, "%"+q+"%")
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func scanReminders(rows *sql.Rows) ([]Reminder, error) {
+	out := make([]Reminder, 0)
+	for rows.Next() {
+		var r Reminder
+		var fireMs, createdMs int64
+		if err := rows.Scan(&r.ID, &r.SpeakerID, &r.Content, &fireMs, &r.RepeatRule, &r.Status, &createdMs); err != nil {
+			return nil, err
+		}
+		r.FireAt = time.UnixMilli(fireMs)
+		r.CreatedAt = time.UnixMilli(createdMs)
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }

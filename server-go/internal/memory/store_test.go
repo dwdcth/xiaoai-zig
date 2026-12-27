@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestStoreSpeakerIsolationMessagesAndFacts(t *testing.T) {
@@ -139,5 +140,90 @@ func TestExtractFactsFromText(t *testing.T) {
 		if tc.wantCount > 0 && (got[0].Key != tc.wantKey || got[0].Value != tc.wantVal || got[0].SpeakerID != "dad") {
 			t.Fatalf("text=%q got %+v, want key=%q val=%q", tc.text, got[0], tc.wantKey, tc.wantVal)
 		}
+	}
+}
+
+func TestStoreAppendTurnSingleTx(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "turn.db")
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.AppendTurn(ctx, "mom", "speaker:mom", "zeroclaw", "你好", "你好呀"); err != nil {
+		t.Fatalf("AppendTurn: %v", err)
+	}
+	hist, err := store.RecentMessages(ctx, "mom", 10)
+	if err != nil {
+		t.Fatalf("RecentMessages: %v", err)
+	}
+	if len(hist) != 2 || hist[0].Role != "user" || hist[0].Content != "你好" || hist[1].Role != "assistant" || hist[1].Content != "你好呀" {
+		t.Fatalf("unexpected history from AppendTurn: %+v", hist)
+	}
+	if hist[1].CreatedAt.Before(hist[0].CreatedAt) {
+		t.Fatalf("expected assistant timestamp >= user timestamp: %+v", hist)
+	}
+}
+
+func TestStoreSearchAndReminders(t *testing.T) {
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	_ = s.AppendTurn(ctx, "mom", "speaker:mom", "agent", "我平时喝美式不加糖", "记住了")
+	_ = s.AppendTurn(ctx, "mom", "speaker:mom", "agent", "check coffee beans", "sure")
+	_ = s.AppendTurn(ctx, "dad", "speaker:dad", "agent", "我喜欢拿铁咖啡", "好的")
+
+	zhHits, err := s.SearchMessages(ctx, "mom", "美式", 5)
+	if err != nil || len(zhHits) != 1 || !strings.Contains(zhHits[0].Content, "美式") {
+		t.Fatalf("unexpected zh search hits: %+v err=%v", zhHits, err)
+	}
+	asciiHits, err := s.SearchMessages(ctx, "mom", "coffee", 5)
+	if err != nil || len(asciiHits) != 1 {
+		t.Fatalf("unexpected ascii search hits: %+v err=%v", asciiHits, err)
+	}
+
+	_, _ = s.UpsertFact(ctx, Fact{SpeakerID: "mom", Key: "drink", Value: "美式不加糖", Source: "agent"})
+	fHits, err := s.SearchFacts(ctx, "mom", "美式", 5)
+	if err != nil || len(fHits) != 1 || fHits[0].Value != "美式不加糖" {
+		t.Fatalf("unexpected fact search hits: %+v err=%v", fHits, err)
+	}
+
+	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	r1, err := s.CreateReminder(ctx, Reminder{SpeakerID: "mom", Content: "关火", FireAt: now.Add(10 * time.Second)})
+	if err != nil {
+		t.Fatalf("CreateReminder r1: %v", err)
+	}
+	r2, err := s.CreateReminder(ctx, Reminder{SpeakerID: "mom", Content: "喝水", FireAt: now.Add(20 * time.Second), RepeatRule: "daily"})
+	if err != nil {
+		t.Fatalf("CreateReminder r2: %v", err)
+	}
+
+	due, err := s.ListDueReminders(ctx, now.Add(15*time.Second), 10)
+	if err != nil || len(due) != 1 || due[0].ID != r1.ID {
+		t.Fatalf("expected only r1 due, got %+v err=%v", due, err)
+	}
+	if err := s.MarkReminderFired(ctx, r1, now.Add(15*time.Second)); err != nil {
+		t.Fatalf("MarkReminderFired r1: %v", err)
+	}
+	if err := s.MarkReminderFired(ctx, r2, now.Add(25*time.Second)); err != nil {
+		t.Fatalf("MarkReminderFired r2: %v", err)
+	}
+	pending, err := s.ListReminders(ctx, "mom", 10)
+	if err != nil || len(pending) != 1 || pending[0].ID != r2.ID || !pending[0].FireAt.After(now.Add(20*time.Hour)) {
+		t.Fatalf("expected r2 rescheduled to next day, got %+v err=%v", pending, err)
+	}
+	n, err := s.CancelReminder(ctx, "mom", r2.ID, "")
+	if err != nil || n != 1 {
+		t.Fatalf("CancelReminder: n=%d err=%v", n, err)
+	}
+	pending, _ = s.ListReminders(ctx, "mom", 10)
+	if len(pending) != 0 {
+		t.Fatalf("expected 0 pending reminders after cancel, got %+v", pending)
 	}
 }
