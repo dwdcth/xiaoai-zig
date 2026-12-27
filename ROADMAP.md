@@ -49,7 +49,9 @@ LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契�
       - 最终双红线终审：aarch64 strip **`459,456 B`**（448.7 KiB ≤ 500 KiB，余量 52.5 KB），arm32 回退 **`462,688 B`**，`/data` 总部署体积 **`4,058,600 B`（3.87 MiB ≤ 4.00 MiB）**，59/59 单测全绿 ✓
 - [x] v0.6.0 局域网网页配置后台与家庭声纹/老人小孩识别：`src/kws/voiceprint.zig`（96 维声学+Zipformer 双分支声纹、YIN 基频/Jitter/HNR/频谱倾斜/音节调制率零样本区分小孩/老人/成年男女、最多 16 人 `XVP1` 持久化与豆包 O2 `system_role` 自动人设注入）+ `src/web.zig`（内置 `:8080` 响应式中文控制台，支持 6 麦声纹 3 秒一键录制/2 秒测试、可视化配置热重载、实时声源监控与可选口令保护），LX06 实机 `curl` 与 `overruns=0`、`VmRSS=14.8 MiB` 联调通过 ✓
 
-### Phase 2 剩余（下一步，施工图已齐）
+### Phase 2 已归档设计记录（实现与 v0.7.0 优化均已完成）
+
+> 以下为 `graph.zig` / `decoder.zig` 落地前的原始架构备忘，仅作参考；实际代码已于早期提交与 `v0.7.0`（`954910d`）全部完成并通过真机验收（见上方现状列表及 [优化.md](优化.md) 第六节）。
 
 **已锁定的架构事实**（全部来自 ONNX 元数据 + 图审计，勿再重新推导）：
 - 6 栈全 encoder_dim=128，每栈 1 层；num_heads=4,4,4,8,4,4（query_head 32，
@@ -72,38 +74,27 @@ LX06 音箱纯 Zig 融合客户端。SPEC 总纲见 `SPEC.md`；两份精确契�
 
 **剩余工作（路线 A 已推进至「平坦图就绪」，下一步 = Zig 解释器）**：
 
-✅ 已完成（提交序列 9a207c6 起）：flatten_onnx.py 执行器全链路打通——
+✅ 已完成（提交序列 9a207c6 起，及 `v0.7.0` `954910d`）：flatten_onnx.py 执行器全链路打通——
 encoder/decoder/joiner 对 ORT 验证（decoder 2.4e-7、joiner 0、encoder
 有界包络 ~0.06 = std 的 4%，根因是 ORT ARM 用 NEON 近似倒数实现 DQL，
 平点 ±1 LSB，规范精确实现无法也无需比特复刻，门禁已按相对界收敛）；
-processed_lens=0/32/64/96 四滚动步验证通过；XGF1 定长二进制发射完成
-（816KB，内联常量 395KB，格式/操作码表/属性编码全在 tools/flatten_onnx.py
-的 emit_binary/encode_attr 内自文档化；运行时文件 = kws_graph.flat.bin，
-JSON 仅宿主机中间产物）。
+processed_lens=0/32/64/96 四滚动步验证通过；XGF1 定长二进制发射完成；
+`src/kws/graph.zig`（XGF1 解析器 + 45 算子解释器）与 `src/kws/decoder.zig`
+（8-beam + Aho-Corasick trie）均已落地并完成 `v0.7.0` 实机优化
+（Encoder `132.5 ms/320ms`，`min_cos = 0.99950`，`/data` 总占用 `3.37 MiB`）。
 
-▶ 下一步（新会话直接开工，无需探索）：
-1. `src/kws/graph.zig`：XGF1 解析器 + 40 算子解释器。两遍解析（先定位
-   strings/payload，再绑名字与缓冲）；.xz 权重按名 find 绑定、内联常量
-   拷入 arena、输入/中间缓冲预分配。40 算子清单见平坦图统计（Mul/Unsqueeze/
-   Add/Shape/Gather/Cast/Slice/Sub/Concat/MMI/DQL/Reshape/Transpose/Where/
-   Equal/Exp/Log/Conv/MatMul/Expand/Div/ConstantOfShape/Neg/Pow/Range/
-   Sigmoid/ReduceMean/Tile/GatherElements/Softmax/Tanh/ReduceSum/Max/Abs/
-   LessOrEqual + decoder 的 Gemm/Clip/Gather/GreaterOrEqual/Relu/Squeeze）。
-   关键坑：Shape/Range/ConstantOfShape 虽是"运行时"节点但形状固定可每步
-   重算（简单）；Conv 需 group（depthwise）+ Conv1d 分支；DQL 已有 kernel。
-2. 测试：golden.bin 的 fbank[0:45] → encoder 步 0，enc_out 对照 bound 0.1；
-   逐步滚动 6 步；decoder_out、logits 对照。
-3. `decoder.zig`：RNN-T 紧凑 beam（max_active_paths=8）+ Aho-Corasick
-   trie（score 2.6/threshold 0.10）+ test_wavs 端到端命中。
-4. 体积核算：graph.flat.bin 约 xz 后 ~250KB 计入 /data（3.42MB 权重 +
-   0.25MB 图 + 二进制 + 配置 ≈ 3.85MB ≤ 4MiB）。
+历史施工清单（**全部已勾完**）：
+1. [x] `src/kws/graph.zig`：XGF1 解析器 + 算子解释器。
+2. [x] 测试：golden.bin 12 滚动步验证 + decoder_out / logits 对照。
+3. [x] `src/kws/decoder.zig`：RNN-T 紧凑 beam（max_active_paths=8）+ Aho-Corasick trie + `test_wavs` 端到端命中。
+4. [x] 体积核算：`/data` 实测 `3.37 MiB`（`v0.7.0`）→ 集成 open-xiaoai 后最新值见 `HANDOFF.md` / `build/release/`。
 
 ## 构建命令（Zig 0.17.1）
 
 ```bash
 zig build test                        # host 单测（native，永远可跑）
 zig build                             # 主力：aarch64-linux-musl + cortex_a53，ReleaseSmall，strip
-zig build size-check                  # 500KB 预算审计（当前 390,992B / 512,000B）
+zig build size-check                  # 500KB 预算审计（含 open-xiaoai 后当前 463,872B / 512,000B）
 zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a53 -p zig-out-arm32   # 32 位回退
 zig build -Doptimize=Debug            # 本地调试构建
 ```
@@ -126,7 +117,7 @@ zig build -Doptimize=Debug            # 本地调试构建
 | 6 | 豆包 O2 上行 opus | **640B/20ms S16 PCM**（16k 单声道）；TTS 下行 24kHz S16 PCM（352 事件） |
 | 7 | open-xiaoai Stream 是二进制音频帧 | Binary 帧但**内容仍是 JSON，音频 base64 在 `bytes` 字段** |
 
-## Phase 2：离线权重打包 + 纯 Zig Zipformer KWS（当前阶段）
+## Phase 2：离线权重打包 + 纯 Zig Zipformer KWS（已完成）
 
 1. 下载 `sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2`（chunk-16 left-64 int8；
    URL 见审计文档 F 节），ONNX 图逐算子审计 → `docs/audit/zipformer-onnx-graph.md`
