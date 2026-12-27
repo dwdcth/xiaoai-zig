@@ -19,6 +19,10 @@ type ClientOptions struct {
 // and either ResponseHeaderTimeout (preferred for streaming) or total Timeout.
 func NewClient(opts ClientOptions) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 64
+	transport.MaxIdleConnsPerHost = 16
+	transport.IdleConnTimeout = 120 * time.Second
+	transport.DisableCompression = true
 	if p := strings.TrimSpace(opts.Proxy); p != "" {
 		proxyURL, err := url.Parse(p)
 		if err != nil {

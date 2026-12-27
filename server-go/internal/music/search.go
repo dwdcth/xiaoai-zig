@@ -41,6 +41,11 @@ func prepareQuery(kw string) preparedQuery {
 	}
 }
 
+type scoredIdx struct {
+	idx   int32
+	score int32
+}
+
 // Search 在曲库中搜索关键词（纯内存索引，支持原文、全拼、首字母与别名，不扫盘）
 func (i *Indexer) Search(keyword string, maxResults int) []IndexedSong {
 	kw := strings.ToLower(strings.TrimSpace(keyword))
@@ -60,14 +65,9 @@ func (i *Indexer) Search(keyword string, maxResults int) []IndexedSong {
 		prepared = append(prepared, prepareQuery(v))
 	}
 
-	type scoredSong struct {
-		song  IndexedSong
-		score int
-	}
-
 	i.mu.RLock()
 	totalSongs := len(i.songs)
-	matched := make([]scoredSong, 0, min(totalSongs, maxResults))
+	matched := make([]scoredIdx, 0, min(totalSongs, maxResults*2))
 	for idx := range i.songs {
 		s := &i.songs[idx]
 		best := 0
@@ -77,28 +77,31 @@ func (i *Indexer) Search(keyword string, maxResults int) []IndexedSong {
 			}
 		}
 		if best > 0 {
-			matched = append(matched, scoredSong{song: *s, score: best})
+			matched = append(matched, scoredIdx{idx: int32(idx), score: int32(best)})
 		}
 	}
-	i.mu.RUnlock()
-
 	sort.SliceStable(matched, func(a, b int) bool {
 		if matched[a].score != matched[b].score {
 			return matched[a].score > matched[b].score
 		}
-		return matched[a].song.Path < matched[b].song.Path
+		return i.songs[matched[a].idx].Path < i.songs[matched[b].idx].Path
 	})
-
 	if len(matched) > maxResults {
 		matched = matched[:maxResults]
 	}
 	out := make([]IndexedSong, len(matched))
+	topScore := int32(0)
 	for idx, item := range matched {
-		out[idx] = item.song
+		out[idx] = i.songs[item.idx]
 	}
+	if len(matched) > 0 {
+		topScore = matched[0].score
+	}
+	i.mu.RUnlock()
+
 	if len(out) > 0 {
 		log.Printf("🔍 [music/search] keyword=%q 命中 %d/%d (top1 score=%d path=%s)",
-			kw, len(out), totalSongs, matched[0].score, matched[0].song.Path)
+			kw, len(out), totalSongs, topScore, out[0].Path)
 	} else {
 		log.Printf("🔍 [music/search] keyword=%q 无命中 (曲库 %d 首)", kw, totalSongs)
 	}
@@ -125,12 +128,8 @@ func (i *Indexer) SearchSimilar(keyword string, maxResults int) []IndexedSong {
 		prepared = append(prepared, prepareQuery(v))
 	}
 
-	type scoredSong struct {
-		song  IndexedSong
-		score int
-	}
 	i.mu.RLock()
-	matched := make([]scoredSong, 0, min(len(i.songs), maxResults))
+	matched := make([]scoredIdx, 0, min(len(i.songs), maxResults*2))
 	for idx := range i.songs {
 		s := &i.songs[idx]
 		best := 0
@@ -140,24 +139,23 @@ func (i *Indexer) SearchSimilar(keyword string, maxResults int) []IndexedSong {
 			}
 		}
 		if best > 0 {
-			matched = append(matched, scoredSong{song: *s, score: best})
+			matched = append(matched, scoredIdx{idx: int32(idx), score: int32(best)})
 		}
 	}
-	i.mu.RUnlock()
-
 	sort.SliceStable(matched, func(a, b int) bool {
 		if matched[a].score != matched[b].score {
 			return matched[a].score > matched[b].score
 		}
-		return matched[a].song.Path < matched[b].song.Path
+		return i.songs[matched[a].idx].Path < i.songs[matched[b].idx].Path
 	})
 	if len(matched) > maxResults {
 		matched = matched[:maxResults]
 	}
 	out := make([]IndexedSong, len(matched))
 	for idx, item := range matched {
-		out[idx] = item.song
+		out[idx] = i.songs[item.idx]
 	}
+	i.mu.RUnlock()
 	return out
 }
 
@@ -201,35 +199,54 @@ func (i *Indexer) SearchByFolder(folderKeyword string, maxResults int) []Indexed
 	return out
 }
 
-// Random 随机取 N 首
+// sampleIndices draws n distinct indices in [0, total) via partial Fisher-Yates in O(n) space.
+func sampleIndices(total, n int) []int {
+	if n > total {
+		n = total
+	}
+	swapped := make(map[int]int, n*2)
+	get := func(k int) int {
+		if v, ok := swapped[k]; ok {
+			return v
+		}
+		return k
+	}
+	res := make([]int, n)
+	for k := 0; k < n; k++ {
+		j := k + rand.IntN(total-k)
+		vk, vj := get(k), get(j)
+		swapped[j] = vk
+		res[k] = vj
+	}
+	return res
+}
+
+// Random 随机取 N 首（部分洗牌，仅拷贝抽中的 N 首）
 func (i *Indexer) Random(n int) []IndexedSong {
 	if n <= 0 {
 		n = i.config.Search.MaxResults
 	}
 
 	i.mu.RLock()
-	songs := make([]IndexedSong, len(i.songs))
-	copy(songs, i.songs)
-	i.mu.RUnlock()
-
-	if len(songs) == 0 {
+	total := len(i.songs)
+	if total == 0 {
+		i.mu.RUnlock()
 		log.Printf("🔍 [music/search] Random: 曲库为空")
 		return nil
 	}
-	if len(songs) <= n {
-		shuffled := make([]IndexedSong, len(songs))
-		copy(shuffled, songs)
-		rand.Shuffle(len(shuffled), func(a, b int) {
-			shuffled[a], shuffled[b] = shuffled[b], shuffled[a]
-		})
-		log.Printf("🔍 [music/search] Random: 返回全量 %d 首 (曲库不足 %d)", len(shuffled), n)
-		return shuffled
+	indices := sampleIndices(total, n)
+	out := make([]IndexedSong, len(indices))
+	for k, idx := range indices {
+		out[k] = i.songs[idx]
 	}
-	rand.Shuffle(len(songs), func(a, b int) {
-		songs[a], songs[b] = songs[b], songs[a]
-	})
-	log.Printf("🔍 [music/search] Random: 从 %d 首中抽取 %d 首", len(songs), n)
-	return songs[:n]
+	i.mu.RUnlock()
+
+	if total <= n {
+		log.Printf("🔍 [music/search] Random: 返回全量 %d 首 (曲库不足 %d)", len(out), n)
+	} else {
+		log.Printf("🔍 [music/search] Random: 从 %d 首中抽取 %d 首", total, len(out))
+	}
+	return out
 }
 
 // SearchByArtist 按歌手精确筛选本地曲库（"XX的歌"），支持中文、全拼、首字母与别名。

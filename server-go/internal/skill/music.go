@@ -2,6 +2,7 @@ package skill
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"path/filepath"
 	"reflect"
@@ -284,4 +285,34 @@ func (s *MusicSkill) Stop() {
 	if mod != nil {
 		mod.ResetPlayback()
 	}
+}
+
+// ExecuteText dispatches a natural-language music command directly into the in-process MusicSkill module.
+func (s *MusicSkill) ExecuteText(text string) (bool, string) {
+	s.mu.RLock()
+	mod := s.mod
+	s.mu.RUnlock()
+	if mod == nil {
+		return false, "音乐模块未启用"
+	}
+	lineObj := map[string]any{
+		"header": map[string]string{
+			"namespace": "SpeechRecognizer",
+			"name":      "RecognizeResult",
+		},
+		"payload": map[string]any{
+			"is_final": true,
+			"results": []map[string]string{
+				{"text": text},
+			},
+		},
+	}
+	lineBytes, _ := json.Marshal(lineObj)
+	wrapBytes, _ := json.Marshal(map[string]string{"NewLine": string(lineBytes)})
+	raw := json.RawMessage(wrapBytes)
+	handled := mod.OnEvent("instruction", &raw)
+	if !handled {
+		return false, "未匹配到音乐操作：" + text
+	}
+	return true, "已提交音乐指令：" + text
 }

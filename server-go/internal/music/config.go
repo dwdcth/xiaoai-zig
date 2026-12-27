@@ -118,6 +118,10 @@ type CommandsConfig struct {
 	//
 	// 默认 30 秒；设为 0（显式配置指针指向 0）可关闭这个心跳。
 	AbortHeartbeatIntervalSec *int `yaml:"abort_xiaoai_heartbeat_sec,omitempty"`
+
+	// AnnounceOnPlay：点歌/播放前是否先播报"好的，找到N首/为你播放..."（默认 true）。
+	// 设为 false 可跳过 3-5s 的云端 TTS 等待，直接开始放歌。
+	AnnounceOnPlay *bool `yaml:"announce_on_play,omitempty"`
 }
 
 // HTTPConfig HTTP 文件服务配置

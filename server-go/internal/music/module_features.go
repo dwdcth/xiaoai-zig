@@ -260,7 +260,9 @@ func (m *Module) handleArtistPlay(artist string) bool {
 		if len(filtered) > 0 {
 			items := m.player.BuildQueueFromSongs(filtered, "")
 			if len(items) > 0 {
-				_ = m.player.Speak(fmt.Sprintf("好的，找到%d首%s的歌", len(items), artist))
+				if m.announceOnPlay() {
+					_ = m.player.Speak(fmt.Sprintf("好的，找到%d首%s的歌", len(items), artist))
+				}
 				m.maybeAbortXiaoAI()
 				m.player.SetExhaustedHandler(nil)
 				m.player.SetQueue(items)
@@ -291,12 +293,19 @@ func (m *Module) handleArtistPlay(artist string) bool {
 						if track == nil {
 							return "", fmt.Errorf("no track")
 						}
+						if m.config.LX.Download {
+							if item, ok := m.downloadLXTrack(m.context(), track, c.Name); ok && item.URL != "" {
+								return item.URL, nil
+							}
+						}
 						return track.URL, nil
 					},
 				})
 			}
 			m.maybeAbortXiaoAI()
-			_ = m.player.Speak(fmt.Sprintf("好的，为你播放%d首%s的在线歌曲", len(items), artist))
+			if m.announceOnPlay() {
+				_ = m.player.Speak(fmt.Sprintf("好的，为你播放%d首%s的在线歌曲", len(items), artist))
+			}
 			m.player.SetExhaustedHandler(nil)
 			m.player.SetQueue(items)
 			return true

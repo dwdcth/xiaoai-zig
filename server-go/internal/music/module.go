@@ -652,6 +652,11 @@ func (m *Module) classifyInstruction(text, normalized string) func() {
 			m.handlePlayFavorites()
 		}
 	case m.matchExact(normalized, m.config.Commands.StopKeywords):
+		// 无活跃音乐会话时不越权消费「停止」/「闭嘴」（Echo P2-4），
+		// 交回 chat 技能触发静默 stop_tts 打断播报。
+		if p := m.getPlayer(); p == nil || !p.HasSession() {
+			return nil
+		}
 		return func() {
 			log.Printf("🎯 [music] 命中 stop_keywords")
 			m.recordMusicProgress()
@@ -964,11 +969,15 @@ func (m *Module) playIntent(intent PlayIntent, isContinuation bool) bool {
 		feedback = fmt.Sprintf("好的，找到%d首歌曲", len(items))
 	}
 
-	if useEpisode {
-		m.maybeAbortXiaoAI()
-		_ = m.player.Speak(feedback)
+	if m.announceOnPlay() {
+		if useEpisode {
+			m.maybeAbortXiaoAI()
+			_ = m.player.Speak(feedback)
+		} else {
+			_ = m.player.Speak(feedback)
+			m.maybeAbortXiaoAI()
+		}
 	} else {
-		_ = m.player.Speak(feedback)
 		m.maybeAbortXiaoAI()
 	}
 
@@ -1025,6 +1034,10 @@ func maxEpisodeIn(songs []IndexedSong) int {
 		}
 	}
 	return max
+}
+
+func (m *Module) announceOnPlay() bool {
+	return m == nil || m.config.Commands.AnnounceOnPlay == nil || *m.config.Commands.AnnounceOnPlay
 }
 
 func (m *Module) handleLXPlayWithFallback(keyword string) bool {
@@ -1101,7 +1114,9 @@ func (m *Module) handleLXPlay(keyword string) bool {
 				item.DurationMs = track.DurationMs
 			}
 			m.maybeAbortXiaoAI()
-			_ = m.player.Speak(fmt.Sprintf("好的，已下载并播放%s", name))
+			if m.announceOnPlay() {
+				_ = m.player.Speak(fmt.Sprintf("好的，已下载并播放%s", name))
+			}
 			m.player.SetExhaustedHandler(nil)
 			m.player.SetQueue([]SongItem{item})
 			return true
@@ -1109,7 +1124,9 @@ func (m *Module) handleLXPlay(keyword string) bool {
 		log.Printf("⚠️ [music/lx] 下载失败，改为在线播放: %s", name)
 	}
 	m.maybeAbortXiaoAI()
-	_ = m.player.Speak(fmt.Sprintf("好的，当前播放的是在线歌曲%s", name))
+	if m.announceOnPlay() {
+		_ = m.player.Speak(fmt.Sprintf("好的，当前播放的是在线歌曲%s", name))
+	}
 	m.player.SetExhaustedHandler(nil)
 	m.player.SetQueue([]SongItem{{
 		Path:       fmt.Sprintf("lx:%s-%s", track.Singer, name),
@@ -1173,11 +1190,35 @@ var lxKnownExtensions = map[string]struct{}{
 	".mp3": {}, ".flac": {}, ".wav": {}, ".m4a": {}, ".aac": {}, ".ogg": {}, ".ape": {},
 }
 
-// lxFileExtension 从 LX 返回的 quality / URL 推断真实文件扩展名。
-// 之前固定 .mp3 会让 flac 直链落地后扩展名错配：本地 mime 错、indexer 默认 extensions
-// 不含 .flac 时还会被过滤掉。
+// lxFileExtension 从 LX 返回的 URL 路径、query 参数或 quality 推断真实文件扩展名。
+// 优先看真实 URL 扩展名（酷我等在 quality=128k 下也可能返回 .aac），避免扩展名错配。
 func lxFileExtension(track *LXTrack) string {
 	if track != nil {
+		if track.URL != "" {
+			if u, err := url.Parse(track.URL); err == nil {
+				if e := strings.ToLower(filepath.Ext(u.Path)); e != "" {
+					if _, ok := lxKnownExtensions[e]; ok {
+						return e
+					}
+				}
+				if f := strings.ToLower(strings.TrimSpace(u.Query().Get("format"))); f != "" {
+					if _, ok := lxKnownExtensions["."+f]; ok {
+						return "." + f
+					}
+				}
+			}
+			// 兼容酷我 query 中 `format$aac` 这类非标准分隔符
+			low := strings.ToLower(track.URL)
+			if idx := strings.Index(low, "format$"); idx >= 0 {
+				rest := low[idx+len("format$"):]
+				if end := strings.IndexAny(rest, "&/#?"); end >= 0 {
+					rest = rest[:end]
+				}
+				if _, ok := lxKnownExtensions["."+rest]; ok {
+					return "." + rest
+				}
+			}
+		}
 		q := strings.ToLower(strings.TrimSpace(track.Quality))
 		switch q {
 		case "flac", "flac24", "hires":
@@ -1186,24 +1227,16 @@ func lxFileExtension(track *LXTrack) string {
 			return ".ape"
 		case "wav":
 			return ".wav"
-		case "m4a", "aac":
+		case "m4a":
 			return ".m4a"
+		case "aac":
+			return ".aac"
 		case "ogg":
 			return ".ogg"
 		}
 		// quality 形如 "128k" / "320k" 当作 mp3
 		if strings.HasSuffix(q, "k") {
 			return ".mp3"
-		}
-		// 退一步：从 URL path 末尾扒（去掉 query）
-		if track.URL != "" {
-			if u, err := url.Parse(track.URL); err == nil {
-				if e := strings.ToLower(filepath.Ext(u.Path)); e != "" {
-					if _, ok := lxKnownExtensions[e]; ok {
-						return e
-					}
-				}
-			}
 		}
 	}
 	return ".mp3"
