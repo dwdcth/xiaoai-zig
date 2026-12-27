@@ -105,17 +105,19 @@ func chatCompletionsURL(baseURL string) string {
 }
 
 type openAIChatRequest struct {
-	Model       string        `json:"model"`
-	Messages    []ChatMessage `json:"messages"`
-	Stream      bool          `json:"stream"`
-	Temperature *float64      `json:"temperature,omitempty"`
-	MaxTokens   int           `json:"max_tokens,omitempty"`
+	Model       string           `json:"model"`
+	Messages    []ChatMessage    `json:"messages"`
+	Tools       []ToolDefinition `json:"tools,omitempty"`
+	Stream      bool             `json:"stream"`
+	Temperature *float64         `json:"temperature,omitempty"`
+	MaxTokens   int              `json:"max_tokens,omitempty"`
 }
 
 type openAIStreamResponse struct {
 	Choices []struct {
 		Delta struct {
-			Content string `json:"content"`
+			Content   string     `json:"content"`
+			ToolCalls []ToolCall `json:"tool_calls"`
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -135,6 +137,7 @@ func (p *OpenAIProvider) StreamChat(ctx context.Context, req ChatRequest) (LLMSt
 	bodyBytes, err := json.Marshal(openAIChatRequest{
 		Model:       model,
 		Messages:    req.Messages,
+		Tools:       req.Tools,
 		Stream:      true,
 		Temperature: req.Temperature,
 		MaxTokens:   req.MaxTokens,
@@ -179,6 +182,53 @@ type openAIStream struct {
 	body         io.ReadCloser
 	reader       *bufio.Reader
 	maxLineBytes int
+	toolCalls    []ToolCall
+	emittedCalls bool
+}
+
+func (s *openAIStream) appendToolDeltas(deltas []ToolCall) {
+	for _, d := range deltas {
+		idx := d.Index
+		if idx < 0 {
+			idx = 0
+		}
+		for len(s.toolCalls) <= idx {
+			s.toolCalls = append(s.toolCalls, ToolCall{Index: len(s.toolCalls), Type: "function"})
+		}
+		tc := &s.toolCalls[idx]
+		if d.ID != "" {
+			tc.ID = d.ID
+		}
+		if d.Type != "" {
+			tc.Type = d.Type
+		}
+		if d.Function.Name != "" {
+			tc.Function.Name += d.Function.Name
+		}
+		if d.Function.Arguments != "" {
+			tc.Function.Arguments += d.Function.Arguments
+		}
+	}
+}
+
+func (s *openAIStream) flushToolCalls() (ChatChunk, bool) {
+	if s.emittedCalls || len(s.toolCalls) == 0 {
+		return ChatChunk{}, false
+	}
+	s.emittedCalls = true
+	calls := make([]ToolCall, 0, len(s.toolCalls))
+	for _, tc := range s.toolCalls {
+		if tc.Function.Name != "" {
+			calls = append(calls, tc)
+		}
+	}
+	if len(calls) == 0 {
+		return ChatChunk{}, false
+	}
+	return ChatChunk{
+		FinishReason: "tool_calls",
+		ToolCalls:    calls,
+	}, true
 }
 
 func (s *openAIStream) Recv() (ChatChunk, error) {
@@ -199,6 +249,9 @@ func (s *openAIStream) Recv() (ChatChunk, error) {
 		if trimmed != "" && !strings.HasPrefix(trimmed, ":") && strings.HasPrefix(trimmed, "data:") {
 			payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 			if payload == "[DONE]" {
+				if ch, ok := s.flushToolCalls(); ok {
+					return ch, nil
+				}
 				return ChatChunk{}, io.EOF
 			}
 			if payload != "" {
@@ -211,7 +264,15 @@ func (s *openAIStream) Recv() (ChatChunk, error) {
 				}
 				if len(evt.Choices) > 0 {
 					c := evt.Choices[0]
-					if c.Delta.Content != "" || c.FinishReason != "" {
+					if len(c.Delta.ToolCalls) > 0 {
+						s.appendToolDeltas(c.Delta.ToolCalls)
+					}
+					if c.FinishReason == "tool_calls" {
+						if ch, ok := s.flushToolCalls(); ok {
+							return ch, nil
+						}
+					}
+					if c.Delta.Content != "" || (c.FinishReason != "" && len(s.toolCalls) == 0) {
 						return ChatChunk{
 							Content:      c.Delta.Content,
 							FinishReason: c.FinishReason,
@@ -222,6 +283,9 @@ func (s *openAIStream) Recv() (ChatChunk, error) {
 		}
 
 		if err == io.EOF {
+			if ch, ok := s.flushToolCalls(); ok {
+				return ch, nil
+			}
 			return ChatChunk{}, io.EOF
 		}
 	}

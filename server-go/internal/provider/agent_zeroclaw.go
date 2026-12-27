@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"yinxiang/server-go/internal/httpx"
 )
 
@@ -21,10 +23,14 @@ const (
 	ZeroClawModeWebhook = "webhook"
 	// ZeroClawModeOpenAI invokes ZeroClaw Gateway's OpenAI-compatible POST /v1/chat/completions endpoint.
 	ZeroClawModeOpenAI = "openai"
+	// ZeroClawModeWS invokes ZeroClaw Gateway's streaming WebSocket /ws/chat endpoint.
+	ZeroClawModeWS = "ws"
 
 	defaultZeroClawBaseURL     = "http://127.0.0.1:42617"
 	defaultZeroClawWebhookPath = "/webhook"
+	defaultZeroClawWSPath      = "/ws/chat?agent=default"
 	defaultZeroClawTimeoutSec  = 60
+	defaultMaxZeroClawMem      = 1024
 	maxZeroClawResponseBytes   = 4 << 20 // 4 MiB
 )
 
@@ -38,13 +44,14 @@ type ConversationStore interface {
 type ZeroClawConfig struct {
 	BaseURL     string
 	APIKey      string
-	Mode        string // webhook (default) | openai
-	WebhookPath string // defaults to /webhook
+	Mode        string // webhook (default) | openai | ws
+	WebhookPath string // defaults to /webhook (or /ws/chat?agent=default in ws mode)
 	Model       string
 	TimeoutSec  int
-	Proxy       string
-	HTTPClient  *http.Client
-	Store       ConversationStore
+	Proxy         string
+	HTTPClient    *http.Client
+	Store         ConversationStore
+	MaxMemEntries int // optional cap for in-memory fallback map when Store is nil (default 1024)
 }
 
 // ZeroClawProvider implements LLMProvider over ZeroClaw Gateway while maintaining
@@ -59,8 +66,10 @@ type ZeroClawProvider struct {
 	ownClient  bool
 	store      ConversationStore
 
-	memMu sync.RWMutex
-	mem   map[string]string
+	memMu    sync.RWMutex
+	mem      map[string]string
+	memOrder []string
+	maxMem   int
 }
 
 // NewZeroClawProvider builds a ZeroClawProvider with defaults filled.
@@ -78,14 +87,16 @@ func NewZeroClawProvider(cfg ZeroClawConfig) (*ZeroClawProvider, error) {
 	if mode == "" {
 		mode = ZeroClawModeWebhook
 	}
-	if mode != ZeroClawModeWebhook && mode != ZeroClawModeOpenAI {
-		return nil, fmt.Errorf("unsupported zeroclaw mode %q (expected %q or %q)", mode, ZeroClawModeWebhook, ZeroClawModeOpenAI)
+	if mode != ZeroClawModeWebhook && mode != ZeroClawModeOpenAI && mode != ZeroClawModeWS {
+		return nil, fmt.Errorf("unsupported zeroclaw mode %q (expected %q, %q, or %q)", mode, ZeroClawModeWebhook, ZeroClawModeOpenAI, ZeroClawModeWS)
 	}
 
 	endpoint := ""
 	switch mode {
 	case ZeroClawModeOpenAI:
 		endpoint = zeroClawOpenAIURL(baseURL)
+	case ZeroClawModeWS:
+		endpoint = zeroClawWSURL(baseURL, cfg.WebhookPath)
 	default:
 		wp := strings.TrimSpace(cfg.WebhookPath)
 		if wp == "" {
@@ -119,6 +130,11 @@ func NewZeroClawProvider(cfg ZeroClawConfig) (*ZeroClawProvider, error) {
 		model = "zeroclaw-agent"
 	}
 
+	maxMem := cfg.MaxMemEntries
+	if maxMem <= 0 {
+		maxMem = defaultMaxZeroClawMem
+	}
+
 	return &ZeroClawProvider{
 		baseURL:    baseURL,
 		endpoint:   endpoint,
@@ -129,6 +145,7 @@ func NewZeroClawProvider(cfg ZeroClawConfig) (*ZeroClawProvider, error) {
 		ownClient:  ownClient,
 		store:      cfg.Store,
 		mem:        make(map[string]string),
+		maxMem:     maxMem,
 	}, nil
 }
 
@@ -149,22 +166,45 @@ func (p *ZeroClawProvider) Model() string { return p.model }
 // Endpoint returns the resolved ZeroClaw gateway HTTP endpoint.
 func (p *ZeroClawProvider) Endpoint() string { return p.endpoint }
 
-// Mode returns "webhook" or "openai".
+// Mode returns "webhook", "openai", or "ws".
 func (p *ZeroClawProvider) Mode() string { return p.mode }
 
-// ConversationID returns the mapped agent conversation ID for sessionKey, if any.
+// ConversationID returns the mapped agent conversation ID for sessionKey, using p.mem as an L1 cache.
 func (p *ZeroClawProvider) ConversationID(ctx context.Context, sessionKey string) (string, bool, error) {
 	sk := strings.TrimSpace(sessionKey)
 	if sk == "" {
 		sk = "speaker:default"
 	}
-	if p.store != nil {
-		return p.store.GetConversationID(ctx, sk)
-	}
 	p.memMu.RLock()
-	id, ok := p.mem[sk]
+	if id, ok := p.mem[sk]; ok && id != "" {
+		p.memMu.RUnlock()
+		return id, true, nil
+	}
 	p.memMu.RUnlock()
-	return id, ok && id != "", nil
+
+	if p.store == nil {
+		return "", false, nil
+	}
+	id, ok, err := p.store.GetConversationID(ctx, sk)
+	if err == nil && ok && id != "" {
+		p.cachePut(sk, id)
+	}
+	return id, ok, err
+}
+
+func (p *ZeroClawProvider) cachePut(sessionKey, convID string) {
+	p.memMu.Lock()
+	if _, exists := p.mem[sessionKey]; !exists {
+		if p.maxMem > 0 && len(p.mem) >= p.maxMem && len(p.memOrder) > 0 {
+			oldest := p.memOrder[0]
+			p.memOrder[0] = ""
+			p.memOrder = p.memOrder[1:]
+			delete(p.mem, oldest)
+		}
+		p.memOrder = append(p.memOrder, sessionKey)
+	}
+	p.mem[sessionKey] = convID
+	p.memMu.Unlock()
 }
 
 func (p *ZeroClawProvider) saveConversationID(ctx context.Context, sessionKey, speakerID, convID string) error {
@@ -172,13 +212,14 @@ func (p *ZeroClawProvider) saveConversationID(ctx context.Context, sessionKey, s
 	if convID == "" {
 		return nil
 	}
+	var err error
 	if p.store != nil {
-		return p.store.SetConversationID(ctx, sessionKey, speakerID, convID)
+		err = p.store.SetConversationID(ctx, sessionKey, speakerID, convID)
 	}
-	p.memMu.Lock()
-	p.mem[sessionKey] = convID
-	p.memMu.Unlock()
-	return nil
+	if err == nil {
+		p.cachePut(sessionKey, convID)
+	}
+	return err
 }
 
 // StreamChat sends the request to ZeroClaw Gateway using the speaker's mapped conversation ID.
@@ -193,10 +234,14 @@ func (p *ZeroClawProvider) StreamChat(ctx context.Context, req ChatRequest) (LLM
 	}
 
 	convID, _, _ := p.ConversationID(ctx, sessionKey)
-	if p.mode == ZeroClawModeOpenAI {
+	switch p.mode {
+	case ZeroClawModeOpenAI:
 		return p.streamOpenAI(ctx, req, sessionKey, speakerID, convID)
+	case ZeroClawModeWS:
+		return p.streamWS(ctx, req, sessionKey, speakerID, convID)
+	default:
+		return p.streamWebhook(ctx, req, sessionKey, speakerID, convID)
 	}
-	return p.streamWebhook(ctx, req, sessionKey, speakerID, convID)
 }
 
 type zeroClawWebhookRequest struct {
@@ -501,6 +546,178 @@ func (s *zeroClawSSEStream) Recv() (ChatChunk, error) {
 }
 
 func (s *zeroClawSSEStream) Close() error { return s.body.Close() }
+
+func (p *ZeroClawProvider) streamWS(ctx context.Context, req ChatRequest, sessionKey, speakerID, convID string) (LLMStream, error) {
+	message := lastUserMessage(req.Messages)
+	if message == "" {
+		return nil, fmt.Errorf("zeroclaw ws request has no user message")
+	}
+
+	headers := http.Header{}
+	if p.apiKey != "" {
+		headers.Set("Authorization", "Bearer "+p.apiKey)
+	}
+	if sessionKey != "" {
+		headers.Set("X-Session-ID", sessionKey)
+	}
+	if speakerID != "" {
+		headers.Set("X-Speaker-ID", speakerID)
+	}
+	if convID != "" {
+		headers.Set("X-Conversation-ID", convID)
+	}
+
+	dialOpts := &websocket.DialOptions{
+		HTTPClient: p.httpClient,
+		HTTPHeader: headers,
+	}
+	conn, _, err := websocket.Dial(ctx, p.endpoint, dialOpts)
+	if err != nil {
+		return nil, fmt.Errorf("zeroclaw ws dial %s: %w", p.endpoint, err)
+	}
+	conn.SetReadLimit(maxZeroClawResponseBytes)
+
+	// ZeroClaw v0.9.1 immediately emits {"type":"session_start","session_id":"..."} on connect.
+	_, initData, err := conn.Read(ctx)
+	if err != nil {
+		_ = conn.CloseNow()
+		return nil, fmt.Errorf("zeroclaw ws read session_start: %w", err)
+	}
+	var initEvt zeroClawWSEvent
+	if err := json.Unmarshal(initData, &initEvt); err != nil {
+		_ = conn.CloseNow()
+		return nil, fmt.Errorf("zeroclaw ws decode session_start: %w", err)
+	}
+	if initEvt.Type == "error" {
+		_ = conn.CloseNow()
+		return nil, fmt.Errorf("zeroclaw ws error: %s", initEvt.errText())
+	}
+	if initEvt.SessionID != "" && initEvt.SessionID != convID {
+		_ = p.saveConversationID(ctx, sessionKey, speakerID, initEvt.SessionID)
+	}
+
+	payload, err := json.Marshal(struct {
+		Type    string `json:"type"`
+		Content string `json:"content"`
+	}{
+		Type:    "message",
+		Content: message,
+	})
+	if err != nil {
+		_ = conn.CloseNow()
+		return nil, fmt.Errorf("marshal zeroclaw ws message: %w", err)
+	}
+	if err := conn.Write(ctx, websocket.MessageText, payload); err != nil {
+		_ = conn.CloseNow()
+		return nil, fmt.Errorf("zeroclaw ws send message: %w", err)
+	}
+
+	return &zeroClawWSStream{
+		ctx:  ctx,
+		conn: conn,
+	}, nil
+}
+
+type zeroClawWSEvent struct {
+	Type         string `json:"type"`
+	Content      string `json:"content"`
+	FullResponse string `json:"full_response"`
+	SessionID    string `json:"session_id"`
+	Message      string `json:"message"`
+	Error        string `json:"error"`
+}
+
+func (e zeroClawWSEvent) errText() string {
+	if s := firstNonEmpty(e.Message, e.Error, e.Content); s != "" {
+		return s
+	}
+	return "unknown error"
+}
+
+type zeroClawWSStream struct {
+	ctx       context.Context
+	conn      *websocket.Conn
+	closeOnce sync.Once
+	sawChunk  bool
+	done      bool
+}
+
+func (s *zeroClawWSStream) Recv() (ChatChunk, error) {
+	if s.done {
+		return ChatChunk{}, io.EOF
+	}
+	for {
+		if err := s.ctx.Err(); err != nil {
+			s.done = true
+			return ChatChunk{}, err
+		}
+		_, data, err := s.conn.Read(s.ctx)
+		if err != nil {
+			s.done = true
+			if ctxErr := s.ctx.Err(); ctxErr != nil {
+				return ChatChunk{}, ctxErr
+			}
+			if websocket.CloseStatus(err) == websocket.StatusNormalClosure {
+				return ChatChunk{}, io.EOF
+			}
+			return ChatChunk{}, fmt.Errorf("read zeroclaw ws frame: %w", err)
+		}
+
+		var evt zeroClawWSEvent
+		if err := json.Unmarshal(data, &evt); err != nil {
+			s.done = true
+			return ChatChunk{}, fmt.Errorf("decode zeroclaw ws frame: %w", err)
+		}
+		switch evt.Type {
+		case "chunk":
+			if evt.Content != "" {
+				s.sawChunk = true
+				return ChatChunk{Content: evt.Content}, nil
+			}
+		case "done":
+			s.done = true
+			if !s.sawChunk && evt.FullResponse != "" {
+				return ChatChunk{Content: evt.FullResponse, FinishReason: "stop"}, nil
+			}
+			return ChatChunk{}, io.EOF
+		case "error":
+			s.done = true
+			return ChatChunk{}, fmt.Errorf("zeroclaw ws error: %s", evt.errText())
+		}
+	}
+}
+
+func (s *zeroClawWSStream) Close() error {
+	var err error
+	s.closeOnce.Do(func() {
+		if s.ctx.Err() != nil {
+			err = s.conn.CloseNow()
+			return
+		}
+		err = s.conn.Close(websocket.StatusNormalClosure, "")
+	})
+	return err
+}
+
+func zeroClawWSURL(baseURL, path string) string {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return baseURL + defaultZeroClawWSPath
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		u.Scheme = "wss"
+	case "http":
+		u.Scheme = "ws"
+	}
+	wp := strings.TrimSpace(path)
+	if wp == "" || wp == defaultZeroClawWebhookPath {
+		wp = defaultZeroClawWSPath
+	} else if !strings.HasPrefix(wp, "/") {
+		wp = "/" + wp
+	}
+	return strings.TrimRight(u.String(), "/") + wp
+}
 
 func zeroClawOpenAIURL(baseURL string) string {
 	trimmed := strings.TrimRight(baseURL, "/")

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/coder/websocket"
 )
 
 type memConvStore struct {
@@ -268,5 +270,125 @@ func TestZeroClawRobustnessDedupAndLimits(t *testing.T) {
 		Messages:  []ChatMessage{{Role: RoleUser, Content: "hi"}},
 	}); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("expected oversized response error, got %v", err)
+	}
+}
+
+func TestZeroClawMemMapBoundedEviction(t *testing.T) {
+	p, err := NewZeroClawProvider(ZeroClawConfig{
+		BaseURL:       "http://127.0.0.1:42617",
+		MaxMemEntries: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewZeroClawProvider: %v", err)
+	}
+	ctx := context.Background()
+	_ = p.saveConversationID(ctx, "speaker:a", "a", "conv-a")
+	_ = p.saveConversationID(ctx, "speaker:b", "b", "conv-b")
+	// Updating existing key must not evict another entry.
+	_ = p.saveConversationID(ctx, "speaker:a", "a", "conv-a2")
+	_ = p.saveConversationID(ctx, "speaker:c", "c", "conv-c")
+
+	if _, ok, _ := p.ConversationID(ctx, "speaker:a"); ok {
+		t.Fatal("expected oldest key speaker:a evicted at cap=2")
+	}
+	if id, ok, _ := p.ConversationID(ctx, "speaker:b"); !ok || id != "conv-b" {
+		t.Fatalf("expected speaker:b kept, got %q ok=%v", id, ok)
+	}
+	if id, ok, _ := p.ConversationID(ctx, "speaker:c"); !ok || id != "conv-c" {
+		t.Fatalf("expected speaker:c kept, got %q ok=%v", id, ok)
+	}
+}
+
+func TestZeroClawWSStreamingAndSessionSave(t *testing.T) {
+	var gotQuery string
+	var gotClientMsg map[string]any
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ws/chat" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		gotQuery = r.URL.RawQuery
+		mu.Unlock()
+
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Errorf("websocket.Accept: %v", err)
+			return
+		}
+		defer conn.CloseNow()
+
+		ctx := r.Context()
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"session_start","session_id":"ws-sess-42","message_count":0,"resumed":false}`))
+
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			t.Errorf("read client msg: %v", err)
+			return
+		}
+		var msg map[string]any
+		_ = json.Unmarshal(data, &msg)
+		mu.Lock()
+		gotClientMsg = msg
+		mu.Unlock()
+
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"chunk","content":"你好，"}`))
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"chunk","content":"我是助手。"}`))
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"done","full_response":"你好，我是助手。"}`))
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	}))
+	defer srv.Close()
+
+	store := &memConvStore{}
+	p, err := NewZeroClawProvider(ZeroClawConfig{
+		BaseURL:     srv.URL,
+		Mode:        ZeroClawModeWS,
+		WebhookPath: "/webhook", // should auto-map default /webhook to /ws/chat?agent=default
+		Store:       store,
+	})
+	if err != nil {
+		t.Fatalf("NewZeroClawProvider: %v", err)
+	}
+	if p.Mode() != ZeroClawModeWS {
+		t.Fatalf("expected mode ws, got %q", p.Mode())
+	}
+
+	st, err := p.StreamChat(context.Background(), ChatRequest{
+		SpeakerID: "alice",
+		Messages:  []ChatMessage{{Role: RoleUser, Content: "讲个故事"}},
+	})
+	if err != nil {
+		t.Fatalf("StreamChat ws: %v", err)
+	}
+	defer st.Close()
+
+	var chunks []string
+	for {
+		ch, err := st.Recv()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+		chunks = append(chunks, ch.Content)
+	}
+	if strings.Join(chunks, "") != "你好，我是助手。" || len(chunks) != 2 {
+		t.Fatalf("unexpected chunks: %#v", chunks)
+	}
+	convID, ok, _ := p.ConversationID(context.Background(), "speaker:alice")
+	if !ok || convID != "ws-sess-42" {
+		t.Fatalf("expected ws-sess-42 persisted, got %q ok=%v", convID, ok)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotQuery != "agent=default" {
+		t.Fatalf("expected query agent=default, got %q", gotQuery)
+	}
+	if gotClientMsg["type"] != "message" || gotClientMsg["content"] != "讲个故事" {
+		t.Fatalf("unexpected client ws payload: %+v", gotClientMsg)
 	}
 }

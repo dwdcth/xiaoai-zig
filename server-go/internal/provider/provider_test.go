@@ -210,3 +210,60 @@ func TestProviderOptionalInterfacesAndSSELineLimit(t *testing.T) {
 		t.Fatalf("unexpected readSSELine result: %q err=%v", got, err)
 	}
 }
+
+func TestOpenAIProviderStreamsToolCalls(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, ok := body["tools"]; !ok {
+			http.Error(w, "missing tools", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		lines := []string{
+			`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"manage_","arguments":"{\"action\":"}}]}}]}`,
+			`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"reminder","arguments":"\"list\"}"}}]}}]}`,
+			`data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}
+		for _, l := range lines {
+			_, _ = w.Write([]byte(l + "\n\n"))
+		}
+	}))
+	defer srv.Close()
+
+	oa, err := NewOpenAIProvider(OpenAIConfig{BaseURL: srv.URL, APIKey: "k", Model: "m", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := oa.StreamChat(context.Background(), ChatRequest{
+		Messages: []ChatMessage{{Role: RoleUser, Content: "查看提醒"}},
+		Tools: []ToolDefinition{{
+			Type: "function",
+			Function: ToolFunctionDef{
+				Name:        "manage_reminder",
+				Description: "管理提醒",
+				Parameters:  map[string]any{"type": "object"},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("StreamChat: %v", err)
+	}
+	defer st.Close()
+
+	ch, err := st.Recv()
+	if err != nil {
+		t.Fatalf("Recv: %v", err)
+	}
+	if ch.FinishReason != "tool_calls" || len(ch.ToolCalls) != 1 {
+		t.Fatalf("unexpected chunk: %+v", ch)
+	}
+	tc := ch.ToolCalls[0]
+	if tc.ID != "call_1" || tc.Function.Name != "manage_reminder" || tc.Function.Arguments != `{"action":"list"}` {
+		t.Fatalf("unexpected assembled tool call: %+v", tc)
+	}
+	if _, err := st.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF after tool_calls, got %v", err)
+	}
+}
