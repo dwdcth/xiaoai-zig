@@ -570,12 +570,45 @@ pub fn matMulInteger(
     k: usize,
     n: usize,
 ) void {
+    const V8I8 = @Vector(8, i8);
+    const V8I16 = @Vector(8, i16);
+    const V8I32 = @Vector(8, i32);
     const az: i32 = azp;
+    const wz_i16: i16 = wzp;
+    const wz_v: V8I16 = @splat(wz_i16);
     const wz: i32 = wzp;
-    for (0..m) |mi| {
+
+    var mi: usize = 0;
+    while (mi < m) : (mi += 1) {
         const arow = a[mi * k ..][0..k];
         const crow = c[mi * n ..][0..n];
-        for (0..n) |ni| {
+        var ni: usize = 0;
+        while (ni + 16 <= n) : (ni += 16) {
+            var acc_lo: V8I32 = @splat(0);
+            var acc_hi: V8I32 = @splat(0);
+            for (0..k) |ki| {
+                const av_i16: i16 = @intCast(@as(i32, arow[ki]) - az);
+                const av: V8I32 = @as(V8I16, @splat(av_i16));
+                const wr = w[ki * n + ni ..];
+                const wb_lo: V8I16 = @as(V8I8, wr[0..8].*);
+                const wb_hi: V8I16 = @as(V8I8, wr[8..16].*);
+                acc_lo += av * @as(V8I32, wb_lo - wz_v);
+                acc_hi += av * @as(V8I32, wb_hi - wz_v);
+            }
+            crow[ni..][0..8].* = acc_lo;
+            crow[ni + 8 ..][0..8].* = acc_hi;
+        }
+        while (ni + 8 <= n) : (ni += 8) {
+            var acc: V8I32 = @splat(0);
+            for (0..k) |ki| {
+                const av_i16: i16 = @intCast(@as(i32, arow[ki]) - az);
+                const av: V8I32 = @as(V8I16, @splat(av_i16));
+                const wb: V8I16 = @as(V8I8, w[ki * n + ni ..][0..8].*);
+                acc += av * @as(V8I32, wb - wz_v);
+            }
+            crow[ni..][0..8].* = acc;
+        }
+        while (ni < n) : (ni += 1) {
             var acc: i32 = 0;
             for (0..k) |ki| {
                 const av: i32 = @as(i32, arow[ki]) - az;

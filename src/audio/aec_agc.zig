@@ -106,9 +106,13 @@ pub const SubbandAec = struct {
     work: [AEC_N_FFT]C32 = undefined,
     x_bins: [AEC_BINS]C32 = undefined,
     y_bins: [AEC_BINS]C32 = undefined,
+    echo_bins: [AEC_BINS]C32 = undefined,
+    err_bins: [AEC_BINS]C32 = undefined,
 
     frames: u64 = 0,
     ref_active: bool = false,
+    dtd_hold: u8 = 0,
+    double_talk: bool = false,
     mic_power: f64 = 0,
     out_power: f64 = 0,
 
@@ -175,6 +179,8 @@ pub const SubbandAec = struct {
         self.out_len = AEC_HOP;
         self.frames = 0;
         self.ref_active = false;
+        self.dtd_hold = 0;
+        self.double_talk = false;
         self.mic_power = 0;
         self.out_power = 0;
     }
@@ -282,35 +288,88 @@ pub const SubbandAec = struct {
             }
         }
 
-        const do_solve = self.ref_active and self.frames >= AEC_TAPS and (self.frames % AEC_SOLVE_EVERY == 0);
-        const one_minus_lam: f32 = 1.0 - self.lam;
-
+        // 1) 更新历史窗并用当前滤波器预测回声/误差，同时累计能量用于双讲检测（DTD）
+        var mic_e: f64 = 0;
+        var echo_e: f64 = 0;
+        var err_e: f64 = 0;
         for (0..AEC_BINS) |b| {
             const h = self.history[b * AEC_TAPS ..][0..AEC_TAPS];
             var i: usize = AEC_TAPS - 1;
             while (i > 0) : (i -= 1) h[i] = h[i - 1];
             h[0] = self.x_bins[b];
 
-            if (self.ref_active) {
+            var echo = C32{};
+            const flt = self.filter[b * AEC_TAPS ..][0..AEC_TAPS];
+            for (0..AEC_TAPS) |ti| echo = echo.add(flt[ti].mul(h[ti]));
+            const y_b = self.y_bins[b];
+            const err_b = y_b.sub(echo);
+            self.echo_bins[b] = echo;
+            self.err_bins[b] = err_b;
+
+            mic_e += @as(f64, y_b.re) * @as(f64, y_b.re) + @as(f64, y_b.im) * @as(f64, y_b.im);
+            echo_e += @as(f64, echo.re) * @as(f64, echo.re) + @as(f64, echo.im) * @as(f64, echo.im);
+            err_e += @as(f64, err_b.re) * @as(f64, err_b.re) + @as(f64, err_b.im) * @as(f64, err_b.im);
+        }
+
+        // 2) 双讲检测（DTD）：收敛后若误差能量显著高于预测回声，冻结滤波器更新保护近端语音
+        var dt_detected = false;
+        if (self.ref_active and self.frames >= 16) {
+            if (err_e > 0.35 * mic_e and err_e > 0.25 * echo_e and err_e > 5.0e9) {
+                dt_detected = true;
+                self.dtd_hold = 6; // ~96ms 拖尾
+            } else if (self.dtd_hold > 0) {
+                self.dtd_hold -= 1;
+            }
+            self.double_talk = dt_detected or self.dtd_hold > 0;
+        } else {
+            self.double_talk = false;
+            if (!self.ref_active) self.dtd_hold = 0;
+        }
+
+        const allow_adapt = self.ref_active and !self.double_talk;
+        const do_solve = allow_adapt and self.frames >= AEC_TAPS and (self.frames % AEC_SOLVE_EVERY == 0);
+        const one_minus_lam: f32 = 1.0 - self.lam;
+        const use_res = self.ref_active and self.frames >= 8;
+        const res_alpha: f32 = 0.20;
+        const res_g_min: f32 = if (self.double_talk) 0.40 else 0.25;
+
+        // 3) 自适应更新（双讲期间冻结 + Hermitian 上三角共轭对称）+ 轻量残余回声抑制（RES）
+        for (0..AEC_BINS) |b| {
+            const h = self.history[b * AEC_TAPS ..][0..AEC_TAPS];
+            if (allow_adapt) {
                 const r = self.rxx[b * AEC_TAPS * AEC_TAPS ..][0 .. AEC_TAPS * AEC_TAPS];
                 const xy = self.rxy[b * AEC_TAPS ..][0..AEC_TAPS];
                 for (0..AEC_TAPS) |ri| {
-                    for (0..AEC_TAPS) |rj| {
-                        const hh = h[ri].mul(h[rj].conj()).scale(one_minus_lam);
-                        r[ri * AEC_TAPS + rj] = r[ri * AEC_TAPS + rj].scale(self.lam).add(hh);
+                    const h_ri = h[ri];
+                    const diag_p = (h_ri.re * h_ri.re + h_ri.im * h_ri.im) * one_minus_lam;
+                    r[ri * AEC_TAPS + ri] = .{
+                        .re = r[ri * AEC_TAPS + ri].re * self.lam + diag_p,
+                        .im = 0,
+                    };
+                    for (ri + 1..AEC_TAPS) |rj| {
+                        const hh = h_ri.mul(h[rj].conj()).scale(one_minus_lam);
+                        const upd = r[ri * AEC_TAPS + rj].scale(self.lam).add(hh);
+                        r[ri * AEC_TAPS + rj] = upd;
+                        r[rj * AEC_TAPS + ri] = upd.conj();
                     }
-                    const yh = self.y_bins[b].mul(h[ri].conj()).scale(one_minus_lam);
+                    const yh = self.y_bins[b].mul(h_ri.conj()).scale(one_minus_lam);
                     xy[ri] = xy[ri].scale(self.lam).add(yh);
                 }
                 if (do_solve) self.solve(b);
             }
 
-            var echo = C32{};
-            const flt = self.filter[b * AEC_TAPS ..][0..AEC_TAPS];
-            for (0..AEC_TAPS) |ti| echo = echo.add(flt[ti].mul(h[ti]));
-            self.y_bins[b] = self.y_bins[b].sub(echo);
+            const err_b = self.err_bins[b];
+            if (use_res) {
+                const echo_b = self.echo_bins[b];
+                const echo_p = echo_b.re * echo_b.re + echo_b.im * echo_b.im;
+                const err_p = err_b.re * err_b.re + err_b.im * err_b.im;
+                const g = std.math.clamp(1.0 - res_alpha * (echo_p / (err_p + 1e-6)), res_g_min, 1.0);
+                self.y_bins[b] = err_b.scale(g);
+            } else {
+                self.y_bins[b] = err_b;
+            }
         }
-        if (self.ref_active) self.frames += 1;
+        if (allow_adapt) self.frames += 1;
 
         for (0..AEC_BINS) |k| self.work[k] = self.y_bins[k];
         for (1..AEC_N_FFT / 2) |k| self.work[AEC_N_FFT - k] = self.y_bins[k].conj();
@@ -563,4 +622,59 @@ test "SubbandAec achieves >=15 dB echo reduction on synthetic room echo" {
 
     const red_db = aec.reductionDb();
     try std.testing.expect(red_db >= 15.0);
+}
+
+test "SubbandAec DTD preserves near-end speech during double-talk" {
+    const gpa = std.testing.allocator;
+    var aec = try SubbandAec.init(gpa);
+    defer aec.deinit(gpa);
+
+    var prng = std.Random.DefaultPrng.init(0xD7D0);
+    const rnd = prng.random();
+
+    const total = 16000 * 3;
+    const ref = try gpa.alloc(i16, total);
+    defer gpa.free(ref);
+    const mic = try gpa.alloc(i16, total);
+    defer gpa.free(mic);
+    const near = try gpa.alloc(i16, total);
+    defer gpa.free(near);
+    const out = try gpa.alloc(i16, total);
+    defer gpa.free(out);
+
+    for (ref) |*r| r.* = rnd.intRangeAtMost(i16, -10000, 10000);
+    @memset(near, 0);
+    // 第 2 秒起叠加近端 600Hz 语音替代信号
+    const dt_start: usize = 16000 * 2;
+    for (dt_start..total) |i| {
+        const ang = 2.0 * std.math.pi * 600.0 * @as(f64, @floatFromInt(i - dt_start)) / 16000.0;
+        near[i] = @intFromFloat(@round(@sin(ang) * 4000.0));
+    }
+    for (0..total) |i| {
+        var e: f64 = @floatFromInt(near[i]);
+        if (i >= 32) e += 0.50 * @as(f64, @floatFromInt(ref[i - 32]));
+        if (i >= 48) e -= 0.20 * @as(f64, @floatFromInt(ref[i - 48]));
+        mic[i] = @intFromFloat(@round(std.math.clamp(e, -32768.0, 32767.0)));
+    }
+
+    var pos: usize = 0;
+    var saw_dt = false;
+    while (pos < total) : (pos += 1440) {
+        const n = @min(@as(usize, 1440), total - pos);
+        aec.process(mic[pos .. pos + n], ref[pos .. pos + n], out[pos .. pos + n]);
+        if (pos >= dt_start and aec.double_talk) saw_dt = true;
+    }
+    try std.testing.expect(saw_dt);
+
+    // 验证双讲区近端能量被完整保留（>= 65% 的近端 RMS）
+    var near_sq: f64 = 0;
+    var out_sq: f64 = 0;
+    const eval_start = dt_start + 3200;
+    for (eval_start..total) |i| {
+        near_sq += @as(f64, @floatFromInt(near[i])) * @as(f64, @floatFromInt(near[i]));
+        out_sq += @as(f64, @floatFromInt(out[i])) * @as(f64, @floatFromInt(out[i]));
+    }
+    const near_rms = @sqrt(near_sq / @as(f64, @floatFromInt(total - eval_start)));
+    const out_rms = @sqrt(out_sq / @as(f64, @floatFromInt(total - eval_start)));
+    try std.testing.expect(out_rms >= near_rms * 0.65);
 }

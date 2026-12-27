@@ -154,7 +154,7 @@ pub fn encodeEventJson(
     return out[0..fbs.end];
 }
 
-/// 零分配提取 JSON 顶层简单字符串字段（`"key":"value"`，与 doubao_o2 同款策略）。
+/// 零分配提取 JSON 顶层简单字符串字段（保留供单测/外部工具使用；信封分发已走 std.json）。
 pub fn jsonStringField(json: []const u8, key: []const u8) ?[]const u8 {
     var pat_buf: [64]u8 = undefined;
     const pat = std.fmt.bufPrint(&pat_buf, "\"{s}\"", .{key}) catch return null;
@@ -247,6 +247,9 @@ pub const Conn = struct {
 
     rx_buf: [RX_BUF_SIZE]u8 = undefined,
     rx_len: usize = 0,
+    tx_buf: [16 * 1024]u8 = undefined,
+    raw_rx_buf: [8192]u8 = undefined,
+    raw_stream: bool = false,
 
     frag_buf: [FRAG_BUF_SIZE]u8 = undefined,
     frag_len: usize = 0,
@@ -286,6 +289,7 @@ pub const Conn = struct {
     pub fn connect(self: *Conn, url_text: []const u8) !void {
         const parsed = try ox.parseWsUrl(url_text);
         if (parsed.tls) return error.TlsNotSupportedHere;
+        self.raw_stream = std.mem.indexOf(u8, url_text, "raw_stream=1") != null;
 
         // Basic Auth 头（URL query 凭据，本地提取、query 不上送，audit:41,45-49）
         var auth_buf: [384]u8 = undefined;
@@ -307,12 +311,25 @@ pub const Conn = struct {
             self.stream.?.close(self.io);
             self.stream = null;
         }
+        // 关闭 Nagle 算法消除 ~40ms Delayed ACK 粘滞，启用保活
+        {
+            const sock = self.stream.?.socket.handle;
+            const one: c_int = 1;
+            std.posix.setsockopt(sock, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+            std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.KEEPALIVE, std.mem.asBytes(&one)) catch {};
+        }
 
         var host_hdr_buf: [256]u8 = undefined;
         const host_hdr = try std.fmt.bufPrint(&host_hdr_buf, "{s}:{d}", .{ parsed.host, parsed.port });
 
+        var path_buf: [512]u8 = undefined;
+        const req_path: []const u8 = if (self.raw_stream)
+            try std.fmt.bufPrint(&path_buf, "{s}?raw_stream=1", .{parsed.path})
+        else
+            parsed.path;
+
         var req_buf: [1024]u8 = undefined;
-        const req = try buildUpgradeRequest(parsed.path, host_hdr, key_b64, auth_hdr, &req_buf);
+        const req = try buildUpgradeRequest(req_path, host_hdr, key_b64, auth_hdr, &req_buf);
         try self.writeAll(req);
 
         // 读响应头直到 \r\n\r\n（服务器可能紧跟 WS 帧，剩余字节转入 rx_buf）
@@ -407,6 +424,12 @@ pub const Conn = struct {
     // ---- 帧发送 ----
 
     fn sendFrame(self: *Conn, opcode: ox.WsOpcode, payload: []const u8) !void {
+        if (payload.len + 14 <= self.tx_buf.len) {
+            var mask: [4]u8 = undefined;
+            self.prng.random().bytes(&mask);
+            const n = try ox.encodeWsClientFrame(opcode, payload, mask, &self.tx_buf);
+            return self.writeAll(self.tx_buf[0..n]);
+        }
         const out = try self.gpa.alloc(u8, payload.len + 14); // 2 + 8 + 4 = 最大帧头
         defer self.gpa.free(out);
         var mask: [4]u8 = undefined;
@@ -420,8 +443,29 @@ pub const Conn = struct {
         try self.sendFrame(.text, envelope_json);
     }
 
-    /// 发送 binary 帧 Stream（勘误 #7：JSON+base64 包装）。
+    /// 零堆分配音频上行：协商 raw_stream=1 时发 [0x01][裸 PCM]，否则在 4096B 栈缓冲原位拼 JSON+Base64。
     pub fn sendStreamPcm(self: *Conn, id: []const u8, tag: []const u8, pcm: []const u8) !void {
+        if (self.raw_stream and std.mem.eql(u8, tag, "record") and pcm.len + 1 <= 8192) {
+            var raw_pkt: [8193]u8 = undefined;
+            raw_pkt[0] = 0x01; // 0x01 = record, 0x02 = play
+            @memcpy(raw_pkt[1 .. 1 + pcm.len], pcm);
+            return self.sendFrame(.binary, raw_pkt[0 .. 1 + pcm.len]);
+        }
+        if (pcm.len <= 2880 and id.len <= 40 and tag.len <= 16) {
+            var jbuf: [4096]u8 = undefined;
+            var fbs = std.Io.Writer.fixed(&jbuf);
+            const w = &fbs;
+            try w.writeAll("{\"id\":");
+            try ox.writeJsonStr(w, id);
+            try w.writeAll(",\"tag\":");
+            try ox.writeJsonStr(w, tag);
+            try w.writeAll(",\"bytes\":\"");
+            const b64_len = std.base64.standard.Encoder.calcSize(pcm.len);
+            _ = std.base64.standard.Encoder.encode(jbuf[fbs.end .. fbs.end + b64_len], pcm);
+            fbs.end += b64_len;
+            try w.writeAll("\"}");
+            return self.sendFrame(.binary, jbuf[0..fbs.end]);
+        }
         const json_payload = try ox.encodeStreamJson(id, tag, pcm, self.gpa);
         defer self.gpa.free(json_payload);
         try self.sendFrame(.binary, json_payload);
@@ -610,8 +654,31 @@ pub const Conn = struct {
     /// `payload` 必须是调用方保证稳定的缓冲视图。
     fn handleMessage(self: *Conn, is_text: bool, payload: []const u8) !?Inbound {
         if (!is_text) {
+            if (self.stream_owned) |*s| {
+                s.deinit(self.gpa);
+                self.stream_owned = null;
+            }
+            if (payload.len >= 1 and (payload[0] == 0x01 or payload[0] == 0x02)) {
+                if (payload.len == 1) return null;
+                const tag_lit: []const u8 = if (payload[0] == 0x02) "play" else "record";
+                const pcm = payload[1..];
+                if (pcm.len <= self.raw_rx_buf.len) {
+                    @memcpy(self.raw_rx_buf[0..pcm.len], pcm);
+                    return .{ .stream = .{
+                        .tag = tag_lit,
+                        .bytes = self.raw_rx_buf[0..pcm.len],
+                    } };
+                }
+                const tag_copy = try self.gpa.dupe(u8, tag_lit);
+                errdefer self.gpa.free(tag_copy);
+                const bytes_copy = try self.gpa.dupe(u8, pcm);
+                self.stream_owned = .{ .tag = tag_copy, .bytes = bytes_copy };
+                return .{ .stream = .{
+                    .tag = self.stream_owned.?.tag,
+                    .bytes = self.stream_owned.?.bytes,
+                } };
+            }
             // 勘误 #7：binary 帧载荷是 JSON，bytes 为 base64 PCM
-            if (self.stream_owned) |*s| s.deinit(self.gpa);
             self.stream_owned = try ox.decodeStreamJson(payload, self.gpa);
             return .{ .stream = .{
                 .tag = self.stream_owned.?.tag,
@@ -619,16 +686,22 @@ pub const Conn = struct {
             } };
         }
 
-        // 单键信封（audit:81-90）：跳过空白与 '{' 后比对首个键
-        var i: usize = 0;
-        while (i < payload.len and (payload[i] == ' ' or payload[i] == '\t' or
-            payload[i] == '\n' or payload[i] == '\r' or payload[i] == '{')) : (i += 1)
-        {}
-        if (i < payload.len and payload[i] == '"') i += 1;
+        // 单键信封解析走 std.json（Echo P2-1：取代全文子串匹配 jsonStringField，
+        // 避免 payload 内嵌同名键或键序差异劫持展示字段/Response id 配对）
+        const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, payload, .{}) catch {
+            log.print("ox_conn: 非法 JSON text 消息，丢弃 {d}B\n", .{payload.len});
+            return null;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            log.print("ox_conn: 非对象 JSON 信封，丢弃 {d}B text 消息\n", .{payload.len});
+            return null;
+        }
+        const root = parsed.value.object;
 
-        if (std.mem.startsWith(u8, payload[i..], "Request")) {
-            const id = jsonStringField(payload, "id") orelse "";
-            const cmd = jsonStringField(payload, "command") orelse "";
+        if (root.get("Request")) |req_val| {
+            const id = jsonObjString(req_val, "id") orelse "";
+            const cmd = jsonObjString(req_val, "command") orelse "";
             self.req_id_len = @min(id.len, self.req_id_buf.len);
             @memcpy(self.req_id_buf[0..self.req_id_len], id[0..self.req_id_len]);
             self.req_cmd_len = @min(cmd.len, self.req_cmd_buf.len);
@@ -659,11 +732,11 @@ pub const Conn = struct {
                 .action = r.action,
             } };
         }
-        if (std.mem.startsWith(u8, payload[i..], "Response")) {
-            const id = jsonStringField(payload, "id") orelse "";
+        if (root.get("Response")) |resp_val| {
+            const id = jsonObjString(resp_val, "id") orelse "";
             self.resp_id_len = @min(id.len, self.resp_id_buf.len);
             @memcpy(self.resp_id_buf[0..self.resp_id_len], id[0..self.resp_id_len]);
-            // 配对 pending（audit:109：无匹配 id 的响应直接丢弃）
+            // 配对 pending（audit:109：无匹配 id 的响应直接丢弃；使用完整 id 配对）
             var matched = false;
             if (self.matchPending(id)) |idx| {
                 self.pending[idx].resp = try self.gpa.dupe(u8, payload);
@@ -675,8 +748,8 @@ pub const Conn = struct {
                 .matched = matched,
             } };
         }
-        if (std.mem.startsWith(u8, payload[i..], "Event")) {
-            const name = jsonStringField(payload, "event") orelse "";
+        if (root.get("Event")) |evt_val| {
+            const name = jsonObjString(evt_val, "event") orelse "";
             self.evt_len = @min(name.len, self.evt_buf.len);
             @memcpy(self.evt_buf[0..self.evt_len], name[0..self.evt_len]);
             return .{ .event = .{ .name = self.evt_buf[0..self.evt_len] } };
@@ -963,12 +1036,48 @@ test "matchPending：精确 id 匹配 + 旧服务端 \"0\" 兼容（P2-11 回归
     try std.testing.expectEqual(@as(?usize, null), conn.matchPending("0"));
 }
 
+fn jsonObjString(val: std.json.Value, key: []const u8) ?[]const u8 {
+    if (val != .object) return null;
+    const field = val.object.get(key) orelse return null;
+    if (field != .string) return null;
+    return field.string;
+}
+
 test "jsonStringField 提取与缺失" {
     try std.testing.expectEqualStrings(
         "abc-123",
         jsonStringField("{\"Response\":{\"id\":\"abc-123\",\"code\":0}}", "id").?,
     );
     try std.testing.expect(jsonStringField("{\"Response\":{}}", "id") == null);
+}
+
+test "handleMessage 信封展示字段与 Response id 走 std.json（Echo P2-1 回归）" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var conn = Conn.init(io, gpa, 0xE13);
+    defer conn.deinit();
+
+    // data 内嵌 "\"id\":\"fake\"" 且 id 位于末尾：旧 jsonStringField 会被劫持
+    conn.pending[0] = .{ .active = true, .deadline_ns = 0 };
+    @memcpy(&conn.pending[0].id, "00000000-0000-4000-8000-000000000001");
+    const ev_resp = (try conn.handleMessage(
+        true,
+        "{\"Response\":{\"data\":{\"id\":\"fake\"},\"id\":\"00000000-0000-4000-8000-000000000001\"}}",
+    )).?;
+    try std.testing.expect(ev_resp == .response);
+    try std.testing.expect(ev_resp.response.matched);
+    try std.testing.expectEqualStrings("00000000-0000-4000-8000-000000000001", ev_resp.response.id);
+
+    // Event data 内嵌 "\"event\":\"fake\"" 且键序任意
+    const ev_evt = (try conn.handleMessage(
+        true,
+        "{\"Event\":{\"data\":{\"event\":\"fake\"},\"event\":\"playing\"}}",
+    )).?;
+    try std.testing.expect(ev_evt == .event);
+    try std.testing.expectEqualStrings("playing", ev_evt.event.name);
+
+    // 非法 JSON 安静丢弃
+    try std.testing.expect((try conn.handleMessage(true, "{bad json")) == null);
 }
 
 // ---- loopback mock 服务端（同文件内嵌的「自写临时 mock」，pub 供 ox_rpc 联调复用）----
@@ -998,6 +1107,10 @@ pub const MockServer = struct {
     /// 8s 超时兜底）再走 close 流程——供 ox_runtime loopback 全链路测试
     /// （否则 close_after 在同一 tick 内断开，recording 刚置位连接就没了）。
     wait_record_then_close: bool = false,
+    /// true 时：握手后只等待客户端发来一条 kws Event（含 `kws_expected`）即收尾。
+    wait_kws_only: bool = false,
+    kws_expected: []const u8 = "",
+    got_kws_event: bool = false,
     /// readServerFrame 的跨调用遗留字节（一条 TCP 流上多帧交错时保留未消费部分）
     pending_len: usize = 0,
 
@@ -1183,6 +1296,26 @@ pub const MockServer = struct {
 
         var rbuf: [16384]u8 = undefined;
         m.pending_len = 0;
+
+        if (m.wait_kws_only) {
+            if (m.expectServerFrame(st, &rbuf, .text, 5000)) |kf| {
+                if (std.mem.indexOf(u8, kf.payload, "\"event\":\"kws\"") != null and
+                    std.mem.indexOf(u8, kf.payload, m.kws_expected) != null)
+                {
+                    m.got_kws_event = true;
+                } else m.failNow("kws event mismatch");
+            } else |err| switch (err) {
+                error.Timeout, error.EndOfStream, error.ConnectionResetByPeer => return,
+                else => return err,
+            }
+            if (m.close_after) {
+                var close_payload: [2]u8 = undefined;
+                std.mem.writeInt(u16, &close_payload, 1000, .big);
+                try m.sendServerFrame(st, .close, &close_payload);
+                _ = m.readServerFrame(st, &rbuf, 2000) catch {};
+            }
+            return;
+        }
 
         // ---- 1) 发 ping("hb")，期待 pong ----
         try m.sendServerFrame(st, .ping, "hb");
@@ -1390,4 +1523,133 @@ test "ReconnectDriver 退避 1s→30s 与成功复位" {
     var i: usize = 0;
     while (i < 10) : (i += 1) _ = d.markDisconnected();
     try std.testing.expectEqual(@as(u32, 30000), d.markDisconnected());
+}
+
+test "ox_conn sendStreamPcm zero-alloc JSON and raw_stream 0x01 paths" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const srv_addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var listener = try srv_addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Capture = struct {
+        listener: *std.Io.net.Server,
+        io: std.Io,
+        raw_byte0: u8 = 0,
+        raw_len: usize = 0,
+        json_ok: bool = false,
+        req_has_raw_query: bool = false,
+        fn acceptOne(self: *@This(), is_raw: bool) !void {
+            var stream = try self.listener.accept(self.io);
+            defer stream.close(self.io);
+            var hbuf: [1024]u8 = undefined;
+            var hlen: usize = 0;
+            while (std.mem.indexOf(u8, hbuf[0..hlen], "\r\n\r\n") == null) {
+                var iov: [1][]u8 = .{hbuf[hlen..]};
+                const r = try self.io.operate(.{ .net_read = .{ .socket_handle = stream.socket.handle, .data = &iov } });
+                const n = (try r.net_read).data_len;
+                if (n == 0) return error.UnexpectedEof;
+                hlen += n;
+            }
+            self.req_has_raw_query = std.mem.indexOf(u8, hbuf[0..hlen], "GET /?raw_stream=1 HTTP/1.1") != null;
+            // Extract Sec-WebSocket-Key
+            var key: []const u8 = "";
+            var it = std.mem.splitSequence(u8, hbuf[0..hlen], "\r\n");
+            while (it.next()) |line| {
+                if (std.ascii.startsWithIgnoreCase(line, "sec-websocket-key:")) {
+                    key = std.mem.trim(u8, line["sec-websocket-key:".len..], " \t");
+                }
+            }
+            var expect: [28]u8 = undefined;
+            const accept = computeAccept(key, &expect);
+            var resp_buf: [256]u8 = undefined;
+            const resp = try std.fmt.bufPrint(&resp_buf, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n", .{accept});
+            _ = try self.io.operate(.{ .net_write = .{ .socket_handle = stream.socket.handle, .data = &.{resp} } });
+
+            var fbuf: [4096]u8 = undefined;
+            var flen: usize = 0;
+            while (true) {
+                if (ox.decodeWsFrame(fbuf[0..flen])) |dec| {
+                    if (is_raw) {
+                        self.raw_byte0 = dec.frame.payload[0];
+                        self.raw_len = dec.frame.payload.len;
+                    } else {
+                        self.json_ok = std.mem.indexOf(u8, dec.frame.payload, "\"tag\":\"record\"") != null and
+                            std.mem.indexOf(u8, dec.frame.payload, "\"bytes\":\"") != null;
+                    }
+                    return;
+                } else |err| switch (err) {
+                    error.IncompleteFrame => {},
+                    else => return err,
+                }
+                var iov: [1][]u8 = .{fbuf[flen..]};
+                const r = try self.io.operate(.{ .net_read = .{ .socket_handle = stream.socket.handle, .data = &iov } });
+                const n = (try r.net_read).data_len;
+                if (n == 0) return error.UnexpectedEof;
+                flen += n;
+            }
+        }
+    };
+
+    const pcm = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
+    var url_buf: [128]u8 = undefined;
+
+    // 1) Legacy zero-alloc JSON path
+    var cap1 = Capture{ .listener = &listener, .io = io };
+    const th1 = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Capture) void {
+            c.acceptOne(false) catch {};
+        }
+    }.run, .{&cap1});
+    var c1 = Conn.init(io, gpa, 7);
+    const url1 = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/", .{port});
+    try c1.connect(url1);
+    try c1.sendStreamPcm("id-1", "record", &pcm);
+    th1.join();
+    c1.deinit();
+    try std.testing.expect(cap1.json_ok);
+    try std.testing.expect(!cap1.req_has_raw_query);
+
+    // 2) raw_stream=1 fast lane ([0x01][pcm])
+    var cap2 = Capture{ .listener = &listener, .io = io };
+    const th2 = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Capture) void {
+            c.acceptOne(true) catch {};
+        }
+    }.run, .{&cap2});
+    var c2 = Conn.init(io, gpa, 8);
+    const url2 = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/?raw_stream=1", .{port});
+    try c2.connect(url2);
+    try std.testing.expect(c2.raw_stream);
+    try c2.sendStreamPcm("id-2", "record", &pcm);
+    th2.join();
+    c2.deinit();
+    try std.testing.expect(cap2.req_has_raw_query);
+    try std.testing.expectEqual(@as(u8, 0x01), cap2.raw_byte0);
+    try std.testing.expectEqual(@as(usize, 1 + pcm.len), cap2.raw_len);
+}
+
+test "ox_conn handleMessage inbound raw binary 0x02 play and 1-byte flush" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var c = Conn.init(io, gpa, 9);
+    defer c.deinit();
+
+    // 1-byte empty flush frame must be ignored without error or allocation.
+    try std.testing.expect((try c.handleMessage(false, &.{0x02})) == null);
+    try std.testing.expect((try c.handleMessage(false, &.{0x01})) == null);
+
+    // [0x02][PCM] must copy into stream_owned (safe across rx_buf consumeBytes).
+    var pkt = [_]u8{ 0x02, 0xAA, 0xBB, 0xCC, 0xDD };
+    const ev = (try c.handleMessage(false, &pkt)) orelse return error.ExpectedStreamEvent;
+    pkt[1] = 0x00; // Mutate caller buffer to prove payload was copied.
+    switch (ev) {
+        .stream => |s| {
+            try std.testing.expectEqualStrings("play", s.tag);
+            try std.testing.expectEqualSlices(u8, &.{ 0xAA, 0xBB, 0xCC, 0xDD }, s.bytes);
+        },
+        else => return error.ExpectedStreamEvent,
+    }
 }

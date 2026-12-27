@@ -590,11 +590,19 @@ test "deinit：killAll 后阻塞收尸无僵尸残留（P1-4 回归）" {
     ox_sleep(30); // 等子进程真正起来
     runner.deinit();
 
-    // 已被阻塞 waitpid 收掉：再 waitpid(WNOHANG) 应得 ECHILD（rc < 0）；
-    // 若残留僵尸则返回 pid 本身（rc == pid）——断言收尸确实发生。
-    var st: c_int = 0;
-    const rc = std.c.waitpid(pid, &st, std.c.W.NOHANG);
-    try std.testing.expect(rc < 0);
+    // 已被阻塞 waitpid 收掉：再 waitpid(WNOHANG) 应得 ECHILD；
+    // 若残留僵尸则返回 pid 本身——断言收尸确实发生。
+    const builtin_local = @import("builtin");
+    if (builtin_local.os.tag == .linux) {
+        const linux = std.os.linux;
+        var st: i32 = 0;
+        const rc = linux.wait4(pid, &st, linux.W.NOHANG, null);
+        try std.testing.expect(linux.errno(rc) != .SUCCESS);
+    } else {
+        var st: c_int = 0;
+        const rc = std.c.waitpid(pid, &st, std.c.W.NOHANG);
+        try std.testing.expect(rc < 0);
+    }
 }
 
 /// 测试用毫秒睡眠（0.17 无 std.Thread.sleep，走 Io.Timeout.sleep）。

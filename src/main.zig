@@ -494,12 +494,16 @@ fn runMain(init: std.process.Init) !void {
     const raw_chunk = std.mem.sliceAsBytes(raw_chunk_s32);
     var pcm16_8ch: [1440 * 8]i16 = undefined;
     var kws_mono: [1440]i16 = undefined;
+    var asr_mono: [1440]i16 = undefined;
     var lag0_mic: [1440]i16 = undefined;
     var ref_ch7: [1440]i16 = undefined;
     var aec_out: [1440]i16 = undefined;
     var fb_chunk: [zipformer_mod.CHUNK_SIZE * fbank_mod.NUM_BINS]f32 = undefined;
 
     var aec_cooldown_chunks: u8 = 0;
+    var quiet_chunks: u8 = 0;
+    var kws_was_sleeping = false;
+    var led_test_off_at_ms: u64 = 0;
     var last_poll_ms: u64 = 0;
     var last_diag_ms: u64 = nowMs(io);
     var last_ui_sync_ms: u64 = nowMs(io);
@@ -508,10 +512,14 @@ fn runMain(init: std.process.Init) !void {
     var enc_total_ms: u64 = 0;
     var dec_total_ms: u64 = 0;
     var kws_steps: u64 = 0;
-    var play_gen: u32 = 0; // ox play 流的 AplayPlayer 播放代（start 时取，interrupt 后作废）
+    var play_gen: ?u32 = null; // ox play 流的 AplayPlayer 播放代（仅 start 成功后置位，防 gen==0 首帧误起 aplay）
     var applied_play_rate: u32 = 0; // 当前 aplay 已对齐的采样率（变化即重启，评审 P1-7）
     var play_read_buf: [4096]u8 = undefined; // play 环 → AplayPlayer 读出段
     var play_scratch: [2048]i16 = undefined; // writePcmS16 软限幅 scratch
+    var wake_child_pid: std.posix.pid_t = 0; // 本地唤醒提示音 aplay 子进程 PID（非阻塞回收）
+    var wake_sound_played = false;
+    var last_wake_sound_ms: u64 = 0;
+    defer if (builtin.os.tag == .linux and wake_child_pid > 0) lx06_mod.reapBlocking(wake_child_pid);
 
     log.print("xiaoai-zig ready (keywords={d}, kws_only={any}, ox_only={any}, ox_servers={d}, web={any}:{d})\n", .{
         cg.num_keywords, cli.kws_only, cli.ox_only, cfg.servers().len, cfg.web_enabled, cfg.web_port,
@@ -523,6 +531,9 @@ fn runMain(init: std.process.Init) !void {
         // 每 30ms 轮询一次 /tmp/log/messages 监听原生「小爱同学」唤醒 + 处理网页热重载/快捷动作
         if (t_now -| last_poll_ms >= lx06_mod.NATIVE_POLL_MS) {
             last_poll_ms = t_now;
+            if (builtin.os.tag == .linux and wake_child_pid > 0) {
+                if (lx06_mod.tryReap(wake_child_pid) != null) wake_child_pid = 0;
+            }
             if (native_mon.pollFile(io, t_now) == .wake) {
                 const eff = router.onNativeXiaoAiWake(t_now);
                 if (eff.interrupt_playback) _ = aplay.interrupt();
@@ -582,9 +593,13 @@ fn runMain(init: std.process.Init) !void {
             }
             if (web_state.action_led_test.swap(false, .acq_rel)) {
                 led.setMode(io, .listen);
-                std.Io.sleep(io, .fromMilliseconds(400), .awake) catch {};
+                led_test_off_at_ms = t_now + 400;
+            }
+            if (led_test_off_at_ms != 0 and t_now >= led_test_off_at_ms) {
+                led_test_off_at_ms = 0;
                 led.setMode(io, .off);
             }
+            led.reapIfDone();
             if (web_state.action_restore.swap(false, .acq_rel)) {
                 _ = aplay.interrupt();
                 o2_sess.cancelResponse();
@@ -597,23 +612,21 @@ fn runMain(init: std.process.Init) !void {
             // --ox-only：无音频块，10ms 步进驱动媒体下行泵/网页/遥测
             std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
         }
-        if (audio_on) {
-            if (!cap.readChunk48k(raw_chunk)) {
-                std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
-                continue;
-            }
+        const have_capture_chunk = audio_on and cap.readChunk48k(raw_chunk);
+        if (have_capture_chunk) blk: {
             chunks_processed += 1;
             const t_dsp0 = nowMs(io);
 
             // 48k/8ch/S32 -> 16k/8ch/S16（ch7 取高 16 位 >>16）
             const out_frames = decim.process(raw_chunk_s32, &pcm16_8ch);
-            if (out_frames == 0) continue;
+            if (out_frames == 0) break :blk;
 
+            const wake_playing = (builtin.os.tag == .linux and wake_child_pid > 0);
             const ref_playing = aec_agc_mod.extractKwsAecPair(
                 pcm16_8ch[0 .. out_frames * 8],
                 lag0_mic[0..out_frames],
                 ref_ch7[0..out_frames],
-            );
+            ) or wake_playing or aplay.playing.load(.acquire);
             if (ref_playing) {
                 aec_cooldown_chunks = 8; // 停播后继续消尾 ~720ms（audit D.2）
             } else if (aec_cooldown_chunks > 0) {
@@ -623,11 +636,26 @@ fn runMain(init: std.process.Init) !void {
             // 12 向波束成形（自播报期间冻结 TV 方向追踪）
             _ = bf.process(pcm16_8ch[0 .. out_frames * 8], 8, ref_playing, kws_mono[0..out_frames]);
 
-            // 播放中启用 SubbandAec（lag-0 六麦平均 vs ch7 回采）覆写 KWS 通路
-            if (ref_playing or aec_cooldown_chunks > 0) {
-                kws_aec.process(lag0_mic[0..out_frames], ref_ch7[0..out_frames], aec_out[0..out_frames]);
+            // 播放中启用 SubbandAec（波束成形输出 vs ch7 回采，DTD+RES 保护近端唤醒与空间指向）
+            const aec_active = ref_playing or aec_cooldown_chunks > 0;
+            if (aec_active) {
+                kws_aec.process(kws_mono[0..out_frames], ref_ch7[0..out_frames], aec_out[0..out_frames]);
                 @memcpy(kws_mono[0..out_frames], aec_out[0..out_frames]);
             }
+
+            // 深度静默门控（未过 AGC 的干净波束能量 < 3600 连续 20 块 ≈ 1.8s 时暂停跑 Zipformer Encoder）
+            var raw_energy_sq: u64 = 0;
+            for (kws_mono[0..out_frames]) |s| {
+                const v: i64 = s;
+                raw_energy_sq += @intCast(v * v);
+            }
+            const mean_sq = raw_energy_sq / @max(out_frames, 1);
+            if (!ref_playing and aec_cooldown_chunks == 0 and mean_sq < 3600) {
+                if (quiet_chunks < 255) quiet_chunks += 1;
+            } else {
+                quiet_chunks = 0;
+            }
+            const kws_sleeping = quiet_chunks >= 20;
 
             // 将未过 AGC 的干净 6 麦波束人声写入 1.6s 声纹滚动窗，并响应网页端声纹录制
             for (kws_mono[0..out_frames]) |s| {
@@ -636,99 +664,145 @@ fn runMain(init: std.process.Init) !void {
             }
             web_state.feedRecordingAudio(io, kws_mono[0..out_frames]);
 
+            // open-xiaoai record 上行桥：与 KwsAgc 解耦，采用固定软限幅增益（正常聆听 8.0× / 喇叭发声期 3.5×），
+            // 避免 KwsAgc 强音节瞬时压增益（ducking）把整句语音切碎丢弃，同时避免放大残留回声误触发 barge-in。
+            if (!cli.kws_only and !wake_playing) {
+                @memcpy(asr_mono[0..out_frames], kws_mono[0..out_frames]);
+                aec_agc_mod.scalePcmS16InPlace(asr_mono[0..out_frames], if (ref_playing) 3.5 else 8.0);
+                ox_rt.pushRecordPcm(asr_mono[0..out_frames]);
+            }
+
             // KWS 专用因果 AGC（首字零削波）
             if (cfg.kws_agc) {
                 kws_agc.process(kws_mono[0..out_frames]);
             }
-
-            // open-xiaoai record 上行桥（Round 4）：增益规整后的 16k 单声道入 SPSC 环，
-            // ox 线程在服务端 start_recording 后按 1280 样本分块上行（未录音时排空）。
-            ox_rt.pushRecordPcm(kws_mono[0..out_frames]);
             const t_kws0 = nowMs(io);
             dsp_total_ms += t_kws0 -| t_dsp0;
 
-            // 原生让位 2s 窗内不喂 KWS
+            // 原生让位 2s 窗内不喂 KWS；深度静默期仅更新 Fbank 左上下文环形帧
             if (!native_mon.isBlocked(t_now)) {
-                var fed: usize = 0;
-                while (fed < out_frames) {
-                    fed += chunker.acceptPcmS16(kws_mono[fed..out_frames]);
-                    while (chunker.popChunk(&fb_chunk)) {
-                        const t_e0 = nowMs(io);
-                        const enc_out = try zf.runEncoderChunk(&fb_chunk);
-                        const t_e1 = nowMs(io);
-                        enc_total_ms += t_e1 -| t_e0;
-                        kws_steps += 1;
-                        const hit_opt = try kws_dec.decodeFrames(&zf, enc_out, &cg);
-                        dec_total_ms += nowMs(io) -| t_e1;
-                        if (hit_opt) |hit| {
-                            log.print("[kws] HIT @{s} score={d:.3} frame={d}\n", .{
-                                hit.phrase, hit.score, hit.frame_offset,
-                            });
-                            // 唤醒瞬间提取声纹 + 老人/小孩零样本人群识别（复用 enc_out，耗时 <2ms）
-                            var spk_match = voiceprint_mod.MatchResult{};
-                            var prompt_buf: [512]u8 = undefined;
-                            var spk_prompt: []const u8 = "";
-                            if (cfg.voiceprint_enabled) {
-                                const tail = VP_RING_LEN - vp_ring_pos;
-                                @memcpy(vp_win[0..tail], vp_ring[vp_ring_pos..VP_RING_LEN]);
-                                @memcpy(vp_win[tail..VP_RING_LEN], vp_ring[0..vp_ring_pos]);
-                                const feat = voiceprint_mod.extractFeatures(vp_win, enc_out);
-                                web_state.mu.lockUncancelable(io);
-                                spk_match = web_state.vp_bank.identify(&feat, cfg.voiceprint_threshold);
-                                spk_prompt = voiceprint_mod.formatSpeakerPrompt(&spk_match, &prompt_buf);
-                                web_state.metrics.setWake(hit.phrase, hit.score);
-                                web_state.metrics.setSpeaker(spk_match, spk_prompt);
-                                web_state.mu.unlock(io);
-                                if (cfg.voiceprint_auto_prompt) {
-                                    o2_sess.setSpeakerPrompt(spk_prompt);
-                                }
-                                log.print("[vp] speaker={s} group={s} f0={d:.1}Hz sim={d:.3} elderly={d:.2}\n", .{
-                                    if (spk_match.is_registered) spk_match.name() else "(guest)",
-                                    spk_match.group.zhLabel(),
-                                    spk_match.f0_median_hz,
-                                    spk_match.similarity,
-                                    spk_match.elderly_score,
+                if (kws_sleeping) {
+                    _ = chunker.acceptPcmS16(kws_mono[0..out_frames]);
+                    chunker.trimToTail(zipformer_mod.LEFT_CONTEXT);
+                    kws_was_sleeping = true;
+                } else {
+                    if (kws_was_sleeping) {
+                        zf.reset();
+                        kws_dec.reset();
+                        kws_was_sleeping = false;
+                    }
+                    var fed: usize = 0;
+                    while (fed < out_frames) {
+                        fed += chunker.acceptPcmS16(kws_mono[fed..out_frames]);
+                        while (chunker.popChunk(&fb_chunk)) {
+                            const t_e0 = nowMs(io);
+                            const enc_out = try zf.runEncoderChunk(&fb_chunk);
+                            const t_e1 = nowMs(io);
+                            enc_total_ms += t_e1 -| t_e0;
+                            kws_steps += 1;
+                            const hit_opt = try kws_dec.decodeFrames(&zf, enc_out, &cg);
+                            dec_total_ms += nowMs(io) -| t_e1;
+                            if (hit_opt) |hit| {
+                                log.print("[kws] HIT @{s} score={d:.3} frame={d}\n", .{
+                                    hit.phrase, hit.score, hit.frame_offset,
                                 });
-                            } else {
-                                web_state.mu.lockUncancelable(io);
-                                web_state.metrics.setWake(hit.phrase, hit.score);
-                                web_state.mu.unlock(io);
-                            }
-                            if (!cli.kws_only) {
-                                const eff = router.onKwsHit(hit, t_now);
-                                if (eff.interrupt_playback) _ = aplay.interrupt();
-                                if (eff.cancel_cloud_response) o2_sess.cancelResponse();
-                                if (eff.led_mode) |lm| led.setMode(io, lm);
-                                // 唤醒词 A（小智/音乐标签）→ switch 到 open-xiaoai 后端：
-                                // 真实拨号当前 activeUrl（Round 4：替换 activeUrl() 占位），
-                                // 连接后服务端驱动 start_recording/play 会话流转
-                                if (eff.switch_open_xiaoai) {
-                                    ox_rt.requestConnect();
-                                    log.print("[kws] 唤醒词 A 命中 -> 请求连接 open-xiaoai\n", .{});
+                                // 唤醒瞬间提取声纹 + 老人/小孩零样本人群识别（复用 enc_out，耗时 <2ms）
+                                var spk_match = voiceprint_mod.MatchResult{};
+                                var prompt_buf: [512]u8 = undefined;
+                                var spk_prompt: []const u8 = "";
+                                if (cfg.voiceprint_enabled) {
+                                    const tail = VP_RING_LEN - vp_ring_pos;
+                                    @memcpy(vp_win[0..tail], vp_ring[vp_ring_pos..VP_RING_LEN]);
+                                    @memcpy(vp_win[tail..VP_RING_LEN], vp_ring[0..vp_ring_pos]);
+                                    const feat = voiceprint_mod.extractFeatures(vp_win, enc_out);
+                                    web_state.mu.lockUncancelable(io);
+                                    spk_match = web_state.vp_bank.identify(&feat, cfg.voiceprint_threshold);
+                                    spk_prompt = voiceprint_mod.formatSpeakerPrompt(&spk_match, &prompt_buf);
+                                    web_state.metrics.setWake(hit.phrase, hit.score);
+                                    web_state.metrics.setSpeaker(spk_match, spk_prompt);
+                                    web_state.mu.unlock(io);
+                                    if (cfg.voiceprint_auto_prompt) {
+                                        o2_sess.setSpeakerPrompt(spk_prompt);
+                                    }
+                                    log.print("[vp] speaker={s} group={s} f0={d:.1}Hz sim={d:.3} elderly={d:.2}\n", .{
+                                        if (spk_match.is_registered) spk_match.name() else "(guest)",
+                                        spk_match.group.zhLabel(),
+                                        spk_match.f0_median_hz,
+                                        spk_match.similarity,
+                                        spk_match.elderly_score,
+                                    });
+                                } else {
+                                    web_state.mu.lockUncancelable(io);
+                                    web_state.metrics.setWake(hit.phrase, hit.score);
+                                    web_state.mu.unlock(io);
                                 }
-                                // 原生让位残留退出 / `@结束` 退出词 → ox 会话 dispose
-                                if (eff.close_session) {
-                                    ox_rt.requestDispose();
-                                    log.print("[kws] 会话退出 -> ox 连接 dispose\n", .{});
+                                if (!cli.kws_only) {
+                                    const eff = router.onKwsHit(hit, t_now);
+                                    if (eff.interrupt_playback) _ = aplay.interrupt();
+                                    if (eff.cancel_cloud_response) o2_sess.cancelResponse();
+                                    if (eff.led_mode) |lm| led.setMode(io, lm);
+                                    // 唤醒词 A（小智/音乐标签）→ switch 到 open-xiaoai 后端：
+                                    // 真实拨号当前 activeUrl（Round 4：替换 activeUrl() 占位），
+                                    // 连接后服务端驱动 start_recording/play 会话流转
+                                    if (eff.switch_open_xiaoai) {
+                                        // 本地毫秒级先暂停音乐再播「我在」（不走 WS/云端 TTS，首唤及已连接二次唤醒均即时响应）
+                                        if (builtin.os.tag == .linux and wake_child_pid == 0 and
+                                            (!wake_sound_played or t_now -| last_wake_sound_ms >= 1500))
+                                        {
+                                            if (std.process.spawn(io, .{
+                                                .argv = &.{
+                                                    "/bin/sh",
+                                                    "-c",
+                                                    "/usr/bin/mphelper pause >/dev/null 2>&1; /usr/bin/aplay -q /usr/share/sound/wakeup_wozai.wav",
+                                                },
+                                                .stdin = .ignore,
+                                                .stdout = .ignore,
+                                                .stderr = .ignore,
+                                            })) |child| {
+                                                if (child.id) |pid| {
+                                                    wake_child_pid = pid;
+                                                    wake_sound_played = true;
+                                                    last_wake_sound_ms = t_now;
+                                                }
+                                            } else |err| {
+                                                log.print("[kws] 唤醒提示音播放失败: {s}\n", .{@errorName(err)});
+                                            }
+                                        }
+                                        ox_rt.notifyLocalKwsWithSpeaker(
+                                            io,
+                                            hit.phrase,
+                                            if (spk_match.is_registered) spk_match.name() else "",
+                                            spk_match.group.code(),
+                                        );
+                                        ox_rt.requestConnect();
+                                        log.print("[kws] 唤醒词 A 命中 -> 暂停/提示并请求连接 open-xiaoai\n", .{});
+                                    }
+                                    // 原生让位残留退出 / `@结束` 退出词 → ox 会话 dispose
+                                    if (eff.close_session) {
+                                        ox_rt.requestDispose();
+                                        log.print("[kws] 会话退出 -> ox 连接 dispose\n", .{});
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        } // if (audio_on)：DSP/KWS 段（--ox-only 跳过；zig fmt 会归位内层缩进）
+        } // if (have_capture_chunk)：DSP/KWS 段（无新录音块时直达下方 play 泵水，消除 90ms 断音）
 
         // open-xiaoai play 下行泵（Round 4）：ox 线程把 tag=play 的 Stream PCM 入
         // SPSC 环，这里消费到 AplayPlayer（对齐 start_play 下发的采样率）；
         // media_stop_request（stop_tts/stop_play）→ 打断当前播放代
         if (ox_rt.media_stop_request.swap(false, .acq_rel)) {
             _ = aplay.interrupt();
+            play_gen = null;
         }
         // 采样率变化重启 aplay（评审 P1-7：连续 start_play 换采样率而无
         // stop_play 边沿时，playing 不翻转、rate 已变——须主动重启对齐）
         const want_rate = ox_rt.play_rate.load(.acquire);
         if (aplay.playing.load(.acquire) and want_rate != applied_play_rate) {
             _ = aplay.interrupt();
+            play_gen = null;
             log.print("[ox] play 采样率变化 {d} -> {d}：重启 aplay\n", .{ applied_play_rate, want_rate });
         }
         // 仅在 play_active 且需播时起 aplay；透传完整 AudioConfig（评审 P1-7）
@@ -740,19 +814,34 @@ fn runMain(init: std.process.Init) !void {
                 aplay.cfg.period_size = ox_rt.play_period.load(.acquire);
                 aplay.cfg.buffer_size = ox_rt.play_buffer.load(.acquire);
                 applied_play_rate = want_rate;
-                aplay.start(io) catch {};
-                play_gen = aplay.generation.load(.acquire);
+                if (aplay.start(io)) |_| {
+                    play_gen = aplay.generation.load(.acquire);
+                } else |_| {
+                    play_gen = null;
+                }
             }
         }
+        // 排空 play 环：仅在 play_active 且 aplay 已启动时写入（Echo P2-2：
+        // 防止 generation==0 时未收到 start_play 的首帧被 writePcmS16 懒拉起 aplay）
+        const can_write_play = ox_rt.play_active.load(.acquire) and aplay.playing.load(.acquire);
         while (true) {
             const n = ox_rt.readPlayPcm(&play_read_buf);
             if (n == 0) break;
-            aplay.writePcmS16(io, play_gen, play_read_buf[0..n], &play_scratch) catch {
-                _ = aplay.interrupt();
-                break;
-            };
+            if (can_write_play) {
+                if (play_gen) |gen| {
+                    aplay.writePcmS16(io, gen, play_read_buf[0..n], &play_scratch) catch {
+                        _ = aplay.interrupt();
+                        play_gen = null;
+                        break;
+                    };
+                }
+            }
         }
         ox_rt.noteLocalPlaying(aplay.playing.load(.acquire));
+
+        if (audio_on and !have_capture_chunk) {
+            std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+        }
 
         // 每 1s 同步实时遥测到网页后台
         if (t_now -| last_ui_sync_ms >= 1000) {

@@ -281,6 +281,20 @@ pub const FbankChunker = struct {
         }
     }
 
+    /// 静默休眠期间仅保留最近 keep_frames 帧 Fbank 左上下文，丢弃更早帧。
+    pub fn trimToTail(self: *FbankChunker, keep_frames: usize) void {
+        if (self.num_frames <= keep_frames) return;
+        const drop = self.num_frames - keep_frames;
+        if (keep_frames > 0) {
+            std.mem.copyForwards(
+                f32,
+                self.frames[0 .. keep_frames * fbank_mod.NUM_BINS],
+                self.frames[drop * fbank_mod.NUM_BINS .. self.num_frames * fbank_mod.NUM_BINS],
+            );
+        }
+        self.num_frames = keep_frames;
+    }
+
     /// 若已攒够 45 帧，返回当前 45×80 窗口视图并按 32 帧步进消费。
     pub fn popChunk(self: *FbankChunker, dst: *[CHUNK_SIZE * fbank_mod.NUM_BINS]f32) bool {
         if (self.num_frames < CHUNK_SIZE) return false;

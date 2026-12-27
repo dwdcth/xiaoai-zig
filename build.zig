@@ -48,10 +48,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        // musl 纯静态链接 libc：Round 2 ox 栈的进程组原语引用了 std.c.waitpid
-        // （std.c.* 符号要求构建命令显式声明 libc 依赖，native/macOS 隐式满足、
-        // musl 交叉构建必须显式 link_libc=true）
-        .link_libc = true,
+        // Linux 生产固件已将 waitpid/fcntl 迁至 std.os.linux 原生系统调用，彻底剥离 musl libc（~100 KiB）；
+        // macOS 宿主机单测/联调工具按需保留 libc。
+        .link_libc = if (target.result.os.tag == .linux) false else true,
         .strip = true, // 体积预算：去符号表
         .unwind_tables = if (optimize == .debug) .sync else .none, // 剥离 .eh_frame + .eh_frame_hdr (-38.6 KB)
         .error_tracing = if (optimize == .debug) true else false, // 剥离错误返回轨迹表

@@ -225,6 +225,19 @@ pub const InstructionMonitor = struct {
         return .{ .tail = FileTail.init(path), .gpa = gpa };
     }
 
+    /// 就地初始化（消除 ~45 KiB 按值返回栈拷贝）。
+    pub fn initInPlace(self: *InstructionMonitor, path: []const u8, gpa: std.mem.Allocator) void {
+        self.tail = FileTail.init(path);
+        self.gpa = gpa;
+        self.line_len = 0;
+        @memset(&self.pending_lens, 0);
+        self.pending_head = 0;
+        self.pending_count = 0;
+        self.pending_dropped = 0;
+        self.lines_seen = 0;
+        self.lines_matched = 0;
+    }
+
     /// 判定固件识别日志行是否为最终识别结果（audit §4.2 行 243）：
     /// `header.namespace == "SpeechRecognizer"`（忽略大小写）且
     /// `header.name == "RecognizeResult"` 且 `payload.is_final == true`。

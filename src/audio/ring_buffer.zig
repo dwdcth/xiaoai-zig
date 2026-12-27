@@ -38,11 +38,12 @@ pub const RingBuffer = struct {
         return if (used >= self.buf.len) 0 else self.buf.len - used;
     }
 
-    /// 当前可读字节数（同上，atomic load；瞬时近似值）。
+    /// 当前可读字节数（同上，atomic load；瞬时近似值，钳到缓冲容量防抢占撕裂）。
     pub fn readable(self: *const RingBuffer) usize {
         const head = self.head.load(.monotonic);
         const tail = self.tail.load(.monotonic);
-        return tail -% head;
+        const used = tail -% head;
+        return @min(used, self.buf.len);
     }
 
     /// 生产者写入：拷贝 `src` 中尽量多的字节，返回实际写入数。
@@ -144,24 +145,32 @@ test "readable/writable 并发直读安全且静置守恒（P1-10 回归）" {
     var backing: [1024]u8 = undefined;
     var rb = try RingBuffer.init(&backing);
 
+    var stop = std.atomic.Value(bool).init(false);
     const Worker = struct {
-        fn run(r: *RingBuffer) void {
+        fn run(r: *RingBuffer, stop_flag: *std.atomic.Value(bool)) void {
             var buf: [7]u8 = undefined;
-            for (0..20000) |_| {
+            var n: usize = 0;
+            while (n < 20000 and !stop_flag.load(.acquire)) : (n += 1) {
                 _ = r.write(&buf);
                 _ = r.read(&buf);
             }
         }
     };
-    const t = try std.Thread.spawn(.{}, Worker.run, .{&rb});
+    const t = try std.Thread.spawn(.{}, Worker.run, .{ &rb, &stop });
+    var joined = false;
+    // defer join：即使断言提前返回，也先停下并回收工作线程，防止栈释放后写坏后续测试
+    defer if (!joined) {
+        stop.store(true, .release);
+        t.join();
+    };
     var i: usize = 0;
     while (i < 20000) : (i += 1) {
-        // 松弛界：并发瞬时可轻微超出（采样窗口内游标错位）， catastrophic
-        // 回绕（u64 下溢出天文数字）才判失败
-        try std.testing.expect(rb.readable() <= 4 * backing.len);
+        try std.testing.expect(rb.readable() <= backing.len);
         try std.testing.expect(rb.writable() <= backing.len);
     }
+    stop.store(true, .release);
     t.join(); // 先停下再断言守恒（线程在跑时两计数是瞬时近似值）
+    joined = true;
     try std.testing.expectEqual(backing.len, rb.readable() + rb.writable());
 }
 

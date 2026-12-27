@@ -23,6 +23,13 @@ const ox_shell = @import("ox_shell.zig");
 const ox_media = @import("ox_media.zig");
 const lx06 = @import("../system/lx06.zig");
 
+pub const MUTE_STAT_ID = "__ox_mute_stat";
+
+pub const MuteStatResult = struct {
+    stdout: []const u8,
+    exit_code: i32,
+};
+
 pub const Bridge = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -40,9 +47,15 @@ pub const Bridge = struct {
     /// stop_tts 单调计数（评审 P1-6：bool 只能触发一次本地打断，服务端
     /// 连发两次 stop_tts 时第二次会被吞；上层比对计数差触发）。
     stop_tts_count: u64 = 0,
-    /// 系统停播脚本（mphelper pause）已提交、待 ox 线程按需探测
-    /// mute_stat 上报 Paused（评审 P1-7）。
+    /// 系统停播脚本（mphelper pause）已提交、待 ox 线程立即触发
+    /// 异步 mute_stat 探测上报 Paused（评审 P1-7 / Echo P2-2）。
     system_pause_pending: bool = false,
+    /// 异步 mphelper mute_stat 探测槽（audit §4.3 持续 200ms 非阻塞轮询）。
+    mute_stat_in_flight: bool = false,
+    mute_stat_ready: bool = false,
+    mute_stat_buf: [64]u8 = undefined,
+    mute_stat_len: usize = 0,
+    mute_stat_exit_code: i32 = 0,
 
     /// 测试观察：最近一次收到的媒体动作。
     last_action: ?ox.RpcAction = null,
@@ -68,16 +81,51 @@ pub const Bridge = struct {
 
     /// 主循环每轮调用：推进异步 shell 完成事件并回发 Response。
     /// **不得**在 request_sink 回调内调用（读循环重入，audit §2.4 行 123）。
-    /// 内部派生脚本（`<id>-sys`，ShellCompletion.internal）静默丢弃。
+    /// 内部派生脚本（`<id>-sys` / `MUTE_STAT_ID`，ShellCompletion.internal）
+    /// 不回包；`MUTE_STAT_ID` 结果缓存供 playing 状态轮询读取。
     pub fn pump(self: *Bridge, conn: *ox_conn.Conn) void {
         while (self.runner.pump()) |c| {
-            if (c.internal) continue; // 内部脚本不回包（服务端曾容忍丢弃并打日志）
+            if (c.internal) {
+                if (std.mem.eql(u8, c.id, MUTE_STAT_ID)) {
+                    const n = @min(c.stdout.len, self.mute_stat_buf.len);
+                    @memcpy(self.mute_stat_buf[0..n], c.stdout[0..n]);
+                    self.mute_stat_len = n;
+                    self.mute_stat_exit_code = c.exit_code;
+                    self.mute_stat_ready = true;
+                    self.mute_stat_in_flight = false;
+                }
+                continue; // 内部脚本不回包（服务端曾容忍丢弃并打日志）
+            }
             self.sendShellResponse(conn, c) catch |err| {
                 // 发送失败 = 连接已断；丢弃完成事件（pending 已由 conn 侧清理）
                 std.log.debug("ox_rpc: shell response send failed: {s}", .{@errorName(err)});
                 return;
             };
         }
+    }
+
+    /// 提交一次非阻塞 `mphelper mute_stat` 探测（Echo P2-2 / audit §4.3）。
+    /// `urgent=true`（stop_tts 后）仅需 1 空槽；常规轮询预留 2 槽给业务 run_shell。
+    pub fn requestMuteStatProbe(self: *Bridge, urgent: bool) bool {
+        if (!self.exec_shell or self.mute_stat_in_flight) return false;
+        var active: usize = 0;
+        for (&self.runner.tasks) |*t| {
+            if (t.active) active += 1;
+        }
+        const reserve: usize = if (urgent) 1 else 2;
+        if (active + reserve > ox_shell.MAX_CONCURRENT) return false;
+        _ = self.runner.submitInternal(MUTE_STAT_ID, "mphelper mute_stat") catch return false;
+        self.mute_stat_in_flight = true;
+        return true;
+    }
+
+    /// 消费已完成的异步 `mphelper mute_stat` 结果（拷贝到 out，避免悬空视图）。
+    pub fn takeMuteStatResult(self: *Bridge, out: []u8) ?MuteStatResult {
+        if (!self.mute_stat_ready) return null;
+        self.mute_stat_ready = false;
+        const n = @min(self.mute_stat_len, out.len);
+        @memcpy(out[0..n], self.mute_stat_buf[0..n]);
+        return .{ .stdout = out[0..n], .exit_code = self.mute_stat_exit_code };
     }
 
     fn onRequestTrampoline(ctx: *anyopaque, conn: *ox_conn.Conn, req_json: []const u8) void {
@@ -89,7 +137,8 @@ pub const Bridge = struct {
     pub fn onRequest(self: *Bridge, conn: *ox_conn.Conn, req_json: []const u8) void {
         self.onRequestInner(conn, req_json) catch |err| {
             // 兜底：出错也回 code=-1（audit §2.3 行 105 handler 出错语义）
-            const id = bridgeErrRequestId(self.gpa, req_json) orelse "";
+            var id_buf: [64]u8 = undefined;
+            const id = bridgeErrRequestId(self.gpa, req_json, &id_buf) orelse "";
             var buf: [256]u8 = undefined;
             var msg_buf: [128]u8 = undefined;
             const msg = std.fmt.bufPrint(&msg_buf, "{s}", .{@errorName(err)}) catch "internal error";
@@ -241,14 +290,18 @@ fn jsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return v.string;
 }
 
-/// 错误兜底回包的 id 尽力提取（std.json；失败返回 null 用空 id）。
-fn bridgeErrRequestId(gpa: std.mem.Allocator, req_json: []const u8) ?[]const u8 {
+/// 错误兜底回包的 id 尽力提取（std.json；拷贝进 out_buf 后再释放 arena，
+/// 避免返回已释放切片导致 UAF/segfault）。失败返回 null 用空 id。
+fn bridgeErrRequestId(gpa: std.mem.Allocator, req_json: []const u8, out_buf: []u8) ?[]const u8 {
     const parsed = std.json.parseFromSlice(std.json.Value, gpa, req_json, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const req_val = parsed.value.object.get("Request") orelse return null;
     if (req_val != .object) return null;
-    return jsonStr(req_val.object, "id");
+    const id = jsonStr(req_val.object, "id") orelse return null;
+    const n = @min(id.len, out_buf.len);
+    @memcpy(out_buf[0..n], id[0..n]);
+    return out_buf[0..n];
 }
 
 fn isMediaCommand(cmd: []const u8) bool {
@@ -532,4 +585,33 @@ test "Bridge loopback：run_shell 转义脚本经 std.json 还原后真实执行
     try std.testing.expect(m.got_pong);
     try std.testing.expect(m.got_response);
     try std.testing.expect(bridge.runner.completed >= 1);
+}
+
+test "requestMuteStatProbe 异步探测不回发 Response 且回传结果（Echo P2-2）" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var bridge = Bridge.init(io, gpa);
+    defer bridge.deinit();
+    bridge.exec_shell = true;
+    var conn = ox_conn.Conn.init(io, gpa, 0xB0F);
+    defer conn.deinit();
+
+    // 使用受控内部任务模拟 mphelper 输出（避免依赖宿主机安装 mphelper）
+    _ = try bridge.runner.submitInternal(MUTE_STAT_ID, "echo 2");
+    bridge.mute_stat_in_flight = true;
+
+    var buf: [64]u8 = undefined;
+    var res: ?MuteStatResult = null;
+    var spins: usize = 0;
+    while (spins < 500) : (spins += 1) {
+        bridge.pump(&conn);
+        res = bridge.takeMuteStatResult(&buf);
+        if (res != null) break;
+        std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+    }
+    const r = res orelse return error.MuteStatDidNotComplete;
+    try std.testing.expect(!bridge.mute_stat_in_flight);
+    try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+    try std.testing.expectEqual(ox.PlayingState.Paused, ox_media.parseMuteStat(r.stdout));
+    try std.testing.expect(bridge.takeMuteStatResult(&buf) == null);
 }

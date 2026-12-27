@@ -93,6 +93,17 @@ pub const OxRuntime = struct {
     connect_requested: std.atomic.Value(bool) = .init(false),
     dispose_requested: std.atomic.Value(bool) = .init(false),
     cfg_dirty: std.atomic.Value(bool) = .init(false),
+    local_kws_pending: std.atomic.Value(bool) = .init(false),
+    local_kws_mu: std.Io.Mutex = .init,
+    local_kws_buf: [64]u8 = undefined,
+    local_kws_len: usize = 0,
+    local_kws_spk_buf: [32]u8 = undefined,
+    local_kws_spk_len: usize = 0,
+    local_kws_grp_buf: [16]u8 = undefined,
+    local_kws_grp_len: usize = 0,
+    /// 本地唤醒后 2s 建连握手窗内保留 ~640ms (20KB) 预滚语音不排空（u32 兼容 arm32 原子操作）
+    kws_preroll_hold_active: std.atomic.Value(bool) = .init(false),
+    kws_preroll_hold_until_ms: std.atomic.Value(u32) = .init(0),
 
     // ---- 配置快照（cfg_mu 保护；主循环写、ox 线程读后重建 driver）----
     cfg_mu: std.Io.Mutex = .init,
@@ -179,6 +190,55 @@ pub const OxRuntime = struct {
         self.dispose_requested.store(true, .release);
     }
 
+    /// 本地 KWS 命中（如「小智小智」）：挂起一条 kws Event（可选附带声纹 speaker_id/group），
+    /// 并打开 2s 预滚语音保留窗口防建连期间连说丢字。
+    pub fn notifyLocalKws(self: *OxRuntime, io: std.Io, phrase: []const u8) void {
+        self.notifyLocalKwsWithSpeaker(io, phrase, "", "");
+    }
+
+    pub fn notifyLocalKwsWithSpeaker(
+        self: *OxRuntime,
+        io: std.Io,
+        phrase: []const u8,
+        speaker_id: []const u8,
+        speaker_group: []const u8,
+    ) void {
+        self.local_kws_mu.lockUncancelable(io);
+        const n = @min(phrase.len, self.local_kws_buf.len);
+        @memcpy(self.local_kws_buf[0..n], phrase[0..n]);
+        self.local_kws_len = n;
+        const sn = @min(speaker_id.len, self.local_kws_spk_buf.len);
+        @memcpy(self.local_kws_spk_buf[0..sn], speaker_id[0..sn]);
+        self.local_kws_spk_len = sn;
+        const gn = @min(speaker_group.len, self.local_kws_grp_buf.len);
+        @memcpy(self.local_kws_grp_buf[0..gn], speaker_group[0..gn]);
+        self.local_kws_grp_len = gn;
+        self.local_kws_mu.unlock(io);
+        self.kws_preroll_hold_until_ms.store(@truncate(nowMs(io) +% 2000), .release);
+        self.kws_preroll_hold_active.store(true, .release);
+        self.local_kws_pending.store(true, .release);
+    }
+
+    fn flushLocalKws(self: *OxRuntime, io: std.Io, conn: *ox_conn.Conn) void {
+        if (!conn.connected()) return;
+        if (!self.local_kws_pending.swap(false, .acq_rel)) return;
+        var buf: [64]u8 = undefined;
+        var spk_buf: [32]u8 = undefined;
+        var grp_buf: [16]u8 = undefined;
+        self.local_kws_mu.lockUncancelable(io);
+        const n = self.local_kws_len;
+        @memcpy(buf[0..n], self.local_kws_buf[0..n]);
+        const sn = self.local_kws_spk_len;
+        @memcpy(spk_buf[0..sn], self.local_kws_spk_buf[0..sn]);
+        const gn = self.local_kws_grp_len;
+        @memcpy(grp_buf[0..gn], self.local_kws_grp_buf[0..gn]);
+        self.local_kws_mu.unlock(io);
+        sendKwsEvent(conn, buf[0..n], spk_buf[0..sn], grp_buf[0..gn]) catch {
+            // 发送失败（刚断线）：重新挂起供下次重连补发
+            self.local_kws_pending.store(true, .release);
+        };
+    }
+
     /// 主循环：把 16k 单声道 S16 喂上行环（未录音时由 ox 线程排空）。
     /// 只写完整样本对：环满截断不破坏 16-bit 样本流对齐。
     pub fn pushRecordPcm(self: *OxRuntime, samples: []const i16) void {
@@ -255,10 +315,7 @@ pub const OxRuntime = struct {
 
         const instr_mon = self.gpa.create(ox_watcher.InstructionMonitor) catch return;
         defer self.gpa.destroy(instr_mon);
-        instr_mon.* = ox_watcher.InstructionMonitor.init(
-            "/tmp/mico_aivs_lab/instruction.log",
-            self.gpa,
-        );
+        instr_mon.initInPlace("/tmp/mico_aivs_lab/instruction.log", self.gpa);
 
         const playing_mon = self.gpa.create(ox_media.PlayingMonitor) catch return;
         defer self.gpa.destroy(playing_mon);
@@ -300,6 +357,8 @@ pub const OxRuntime = struct {
         // 已处理的 stop_tts 单调计数（评审 P1-6：bool 只能触发一次）
         var stop_tts_handled: u64 = 0;
         var last_watcher_ms: u64 = 0;
+        var last_mute_poll_ms: u64 = 0;
+        var mute_poll_backoff_ms: u64 = self.watcher_poll_ms;
         var uplink = ox_media.RecordUplink{};
 
         while (!self.stop_flag.load(.acquire)) {
@@ -355,10 +414,12 @@ pub const OxRuntime = struct {
                 // 断线重连后的旧会话残余意图对齐（防误判边沿）
                 recording_prev = bridge.recording;
                 playing_prev = bridge.playing;
+                self.flushLocalKws(io, conn);
             }
 
-            // ---- E) 连接活跃：泵入站（100ms 节律；ping 自动回 pong）----
-            const ev = conn.pump(100) catch {
+            // ---- E) 连接活跃：录音态 10ms 快轮询消除 100ms 上行阶梯抖动；空闲 100ms ----
+            const pump_ms: i64 = if (bridge.recording) 10 else 100;
+            const ev = conn.pump(pump_ms) catch {
                 // 协议错误：按断线处理（被顶替容忍，audit:63）；走退避睡眠
                 // 防 0ms 紧循环（评审 P1-6），并清会话残余
                 conn.close(1000);
@@ -406,8 +467,9 @@ pub const OxRuntime = struct {
                 }
             }
 
-            // ---- F) Bridge 异步 shell 完成事件回发 ----
+            // ---- F) Bridge 异步 shell 完成事件回发 + 本地 KWS 事件转发 ----
             bridge.pump(conn);
+            self.flushLocalKws(io, conn);
 
             // ---- G) 媒体边沿检测（bridge 在本线程；播放执行权在主循环）----
             if (bridge.playing != playing_prev) {
@@ -461,9 +523,18 @@ pub const OxRuntime = struct {
                     if (flushed > 0) self.bump(io, .record_frame, flushed);
                     self.setViewRecording(io, false);
                 }
-                // 未录音：排空环（start 前语音不上行，Go 客户端同款语义）
-                var drop_buf: [4096]u8 = undefined;
-                while (self.record_ring.read(&drop_buf) > 0) {}
+                // 未录音：唤醒建连 2s 窗口内保留最近 20KB (~640ms) 预滚语音不排空
+                const hold_until = self.kws_preroll_hold_until_ms.load(.acquire);
+                const hold_active = self.kws_preroll_hold_active.load(.acquire) and
+                    @as(i32, @bitCast(hold_until -% @as(u32, @truncate(t_now)))) > 0;
+                if (!hold_active) self.kws_preroll_hold_active.store(false, .release);
+                const keep_bytes: usize = if (hold_active) 20_480 else 0;
+                var drop_buf: [2048]u8 = undefined;
+                while (self.record_ring.readable() > keep_bytes) {
+                    const over = self.record_ring.readable() - keep_bytes;
+                    const n = self.record_ring.read(drop_buf[0..@min(over, drop_buf.len)]);
+                    if (n == 0) break;
+                }
                 recording_prev = false;
             }
 
@@ -474,7 +545,7 @@ pub const OxRuntime = struct {
                 // switch 匹配不在 kws 路径——Go 端 main.go:98 直发）
                 while (kws_mon.poll(io)) |kw| {
                     log.print("[ox] kws.log 唤醒：{s}\n", .{kw});
-                    if (conn.connected()) sendKwsEvent(conn, kw) catch break;
+                    if (conn.connected()) sendKwsEvent(conn, kw, "", "") catch break;
                 }
                 // instruction.log 最终识别 → switch 词命中即轮换端点重连
                 // （不转发，audit §4.2 / Go 端 main.go:92-104）；否则转发 NewLine。
@@ -501,21 +572,43 @@ pub const OxRuntime = struct {
                     if (conn.connected()) sendNewLineEvent(conn, line) catch break;
                 }
                 // playing 变化边沿（主循环上报的本地播放状态 → playing 事件，
-                // audit §4.3「只在变化时上报」）；系统停播后按需探测
-                // mphelper mute_stat 上报 Paused（评审 P1-7）
+                // audit §4.3「每 200ms 跑 mphelper mute_stat，只在变化时上报」）；
+                // 持续走 Bridge 异步探测，不阻塞 ox 线程；宿主机无 mphelper
+                // （exit_code=127）时退避 30s 避免空转 fork（Echo P2-2）
                 const pl = self.playing_local.load(.acquire);
                 var probe_buf: [64]u8 = undefined;
-                const obs_in: []const u8 = if (pl) "1" else if (bridge.system_pause_pending and self.exec_shell) blk: {
-                    // stop_tts 系统停播脚本（mphelper pause）已跑：探测一次
-                    // mute_stat（输出含 "2" → Paused），之后不再探测
+                var obs_in: ?[]const u8 = null;
+                if (pl) {
+                    obs_in = "1";
+                    mute_poll_backoff_ms = self.watcher_poll_ms;
                     bridge.system_pause_pending = false;
-                    var res = lx06.runShell(io, "mphelper mute_stat", self.gpa) catch break :blk "";
-                    defer res.deinit(self.gpa);
-                    const n = @min(res.stdout.len, probe_buf.len);
-                    @memcpy(probe_buf[0..n], res.stdout[0..n]);
-                    break :blk probe_buf[0..n];
-                } else "";
-                if (playing_mon.observe(obs_in)) |st| {
+                } else if (self.exec_shell and conn.connected()) {
+                    if (bridge.takeMuteStatResult(&probe_buf)) |mr| {
+                        mute_poll_backoff_ms = if (mr.exit_code == 127) 30_000 else self.watcher_poll_ms;
+                        obs_in = mr.stdout;
+                    }
+                    const hw = lx06.probeAlsaPlaybackHw(io);
+                    const cur_st = playing_mon.state() orelse .Idle;
+                    const urgent = bridge.system_pause_pending;
+                    if (!urgent and hw == .closed and cur_st == .Idle) {
+                        // 硬件声卡明确 closed 且状态 Idle：完全跳过 fork mphelper
+                        obs_in = "";
+                    } else {
+                        const interval: u64 = if (cur_st == .Idle and hw != .running) 1500 else mute_poll_backoff_ms;
+                        if (urgent or t_now -| last_mute_poll_ms >= interval) {
+                            if (bridge.requestMuteStatProbe(urgent)) {
+                                last_mute_poll_ms = t_now;
+                                if (urgent) bridge.system_pause_pending = false;
+                            }
+                        }
+                    }
+                    if (obs_in == null and playing_mon.state() == .Playing) {
+                        obs_in = "";
+                    }
+                } else {
+                    obs_in = "";
+                }
+                if (obs_in) |in_str| if (playing_mon.observe(in_str)) |st| {
                     self.setViewPlaying(io, st != .Idle);
                     if (conn.connected()) {
                         var id_buf: [36]u8 = undefined;
@@ -530,7 +623,7 @@ pub const OxRuntime = struct {
                             conn.sendText(playing_ev) catch {};
                         } else |_| {}
                     }
-                }
+                };
             }
         }
     }
@@ -711,7 +804,9 @@ fn feedUplink(uplink: *ox_media.RecordUplink, conn: *ox_conn.Conn, chunk: []cons
     var pos: usize = 0;
     var emitted: usize = 0;
     while (pos < chunk.len) {
-        const take = @min(tmp.len, (chunk.len - pos) / 2);
+        // 显式 usize：tmp.len 为 comptime_int(2048)，Zig 0.17 会将 @min 推导为 u12(0..4095)，
+        // chunk.len==4096 时 take=2048，take*2=4096 直接溢出 u12（Debug panic / Release 回绕死循环）
+        const take: usize = @min(tmp.len, (chunk.len - pos) / 2);
         if (take == 0) break; // 残余 < 2B（理论不可达：环内恒偶数）
         for (0..take) |i| {
             tmp[i] = std.mem.readInt(i16, chunk[pos + i * 2 ..][0..2], .little);
@@ -739,16 +834,15 @@ fn flushUplink(uplink: *ox_media.RecordUplink, conn: *ox_conn.Conn) usize {
     return uplink.flush(ctx, Ctx.emit);
 }
 
-/// 发送 kws 唤醒事件（`{"Event":{...,"event":"kws","data":{"Type":"Keyword","Keyword":...}}}`，
-/// 与 Go 端 `SendEvent("kws", KwsMonitorEvent{Type:"Keyword",...})` 对齐）。
-fn sendKwsEvent(conn: *ox_conn.Conn, keyword: []const u8) !void {
+/// 发送 kws 唤醒事件（兼容附加端侧声纹 speaker_id 与 speaker_group）。
+fn sendKwsEvent(conn: *ox_conn.Conn, keyword: []const u8, speaker_id: []const u8, speaker_group: []const u8) !void {
     var id_buf: [36]u8 = undefined;
     var seed_bytes: [8]u8 = undefined;
     conn.io.random(&seed_bytes);
     const id = ox.formatUuidV4(std.mem.readInt(u64, &seed_bytes, .little), &id_buf);
-    // keyword 走统一转义（P1-9）：最坏 6 倍扩张，768B 兜住 64B 关键词
-    var ev_buf: [768]u8 = undefined;
-    const ev = try ox.encodeEventKws(id, keyword, &ev_buf);
+    // keyword/speaker 走统一转义（P1-9）：1024B 兜住转义扩张
+    var ev_buf: [1024]u8 = undefined;
+    const ev = try ox.encodeEventKwsWithSpeaker(id, keyword, speaker_id, speaker_group, &ev_buf);
     try conn.sendText(ev);
 }
 
@@ -1093,4 +1187,58 @@ test "OxRuntime dispose 后不再自动重连（连接意图清除）" {
     mth.join();
     // mock 静默期被客户端 close 断开：ping 写失败属预期（不算 fail）
     try std_testing.expect(m.fail == null);
+}
+
+test "feedUplink 满 4096B 分块不触发 u12 溢出（回归）" {
+    const io = std_testing.io;
+    const gpa = std_testing.allocator;
+
+    var conn = ox_conn.Conn.init(io, gpa, 0xF00D);
+    defer conn.deinit();
+    var uplink = ox_media.RecordUplink{};
+
+    var chunk: [4096]u8 = @splat(0);
+    // 4096B -> 2048 样本；首轮成 1 帧(2560B) 余 1536B；次轮再 4096B 共 5632B -> 成 2 帧(5120B) 余 512B
+    try std_testing.expectEqual(@as(usize, 1), feedUplink(&uplink, &conn, &chunk));
+    try std_testing.expectEqual(@as(usize, 1536), uplink.acc_len);
+    try std_testing.expectEqual(@as(usize, 2), feedUplink(&uplink, &conn, &chunk));
+    try std_testing.expectEqual(@as(usize, 512), uplink.acc_len);
+}
+
+test "notifyLocalKws 建连后立即向服务端发送 kws 事件" {
+    const io = std_testing.io;
+    const gpa = std_testing.allocator;
+
+    var m = ox_conn.MockServer{
+        .io = io,
+        .gpa = gpa,
+        .wait_kws_only = true,
+        .kws_expected = "小智小智",
+        .close_after = true,
+    };
+    const mth = try std.Thread.spawn(.{}, ox_conn.MockServer.run, .{&m});
+    const port = try ox_conn.waitForMockPort(&m, io);
+
+    var rt: OxRuntime = undefined;
+    try rt.init(io, gpa);
+    defer rt.deinitBacking();
+    rt.exec_shell = false;
+    rt.backoff_cap_ms = 50;
+    rt.watcher_poll_ms = 50;
+
+    var cfg = config_mod.Config{};
+    var url_buf: [64]u8 = undefined;
+    const mock_url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}", .{port});
+    cfg.open_xiaoai_servers_buf[0] = mock_url;
+    cfg.open_xiaoai_server_count = 1;
+    rt.applyConfig(io, &cfg);
+
+    rt.notifyLocalKws(io, "小智小智");
+    try rt.start();
+    rt.requestConnect();
+    mth.join();
+    rt.shutdown();
+
+    try std_testing.expect(m.fail == null);
+    try std_testing.expect(m.got_kws_event);
 }

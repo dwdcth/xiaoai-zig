@@ -272,12 +272,31 @@ pub fn encodeResponseDataRaw(id: []const u8, raw_json_data: []const u8, out: []u
 }
 
 pub fn encodeEventKws(id: []const u8, keyword: []const u8, out: []u8) ![]const u8 {
+    return encodeEventKwsWithSpeaker(id, keyword, "", "", out);
+}
+
+/// 扩展 kws 事件编码，向后兼容附加端侧声纹 speaker_id 与 speaker_group。
+pub fn encodeEventKwsWithSpeaker(
+    id: []const u8,
+    keyword: []const u8,
+    speaker_id: []const u8,
+    speaker_group: []const u8,
+    out: []u8,
+) ![]const u8 {
     var fbs = std.Io.Writer.fixed(out);
     const w = &fbs;
     try w.writeAll("{\"Event\":{\"id\":");
     try writeJsonStr(w, id);
     try w.writeAll(",\"event\":\"kws\",\"data\":{\"Type\":\"Keyword\",\"Keyword\":");
     try writeJsonStr(w, keyword);
+    if (speaker_id.len > 0) {
+        try w.writeAll(",\"speaker_id\":");
+        try writeJsonStr(w, speaker_id);
+    }
+    if (speaker_group.len > 0) {
+        try w.writeAll(",\"speaker_group\":");
+        try writeJsonStr(w, speaker_group);
+    }
     try w.writeAll("}}}");
     return out[0..fbs.end];
 }

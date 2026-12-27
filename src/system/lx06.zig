@@ -41,6 +41,7 @@ pub const LedMode = enum(u8) {
 
 pub const LedController = struct {
     current: LedMode = .off,
+    inflight_pid: std.posix.pid_t = 0,
 
     pub fn formatUbusCmd(action: enum { show, shut }, layer: u8, buf: []u8) ![]const u8 {
         const act_str = switch (action) {
@@ -50,20 +51,42 @@ pub const LedController = struct {
         return std.fmt.bufPrint(buf, "ubus -t 1 call led {s} '{{\"L\":{d}}}'", .{ act_str, layer });
     }
 
-    /// 切换灯环状态：先熄灭旧层，再点亮新层（audit G.3）。
+    fn spawnAsync(self: *LedController, io: std.Io, argv: []const []const u8) void {
+        if (self.inflight_pid > 0) {
+            if (tryReap(self.inflight_pid) == null) {
+                _ = std.posix.kill(self.inflight_pid, .KILL) catch {};
+                reapBlocking(self.inflight_pid);
+            }
+            self.inflight_pid = 0;
+        }
+        if (std.process.spawn(io, .{
+            .argv = argv,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        })) |child| {
+            self.inflight_pid = child.id orelse 0;
+        } else |_| {}
+    }
+
+    pub fn reapIfDone(self: *LedController) void {
+        if (self.inflight_pid > 0 and tryReap(self.inflight_pid) != null) {
+            self.inflight_pid = 0;
+        }
+    }
+
+    /// 切换灯环状态：异步 spawn ubus，主音频循环 0ms 阻塞。
     pub fn setMode(self: *LedController, io: std.Io, mode: LedMode) void {
         if (mode == self.current) return;
         if (mode == .off) {
-            execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "shut", "{\"L\":1}" });
-            execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "shut", "{\"L\":2}" });
-            execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "shut", "{\"L\":3}" });
-        } else {
-            if (self.current != .off) {
-                const old_json = layerJson(@backingInt(self.current));
-                execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "shut", old_json });
-            }
+            const old_json = layerJson(@backingInt(self.current));
+            self.spawnAsync(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "shut", old_json });
+        } else if (self.current == .off) {
             const new_json = layerJson(@backingInt(mode));
-            execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "show", new_json });
+            self.spawnAsync(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "show", new_json });
+        } else {
+            const cmd = layerSwitchCmd(@backingInt(self.current), @backingInt(mode));
+            self.spawnAsync(io, &.{ "/bin/sh", "-c", cmd });
         }
         self.current = mode;
     }
@@ -72,8 +95,11 @@ pub const LedController = struct {
     pub fn nativeTakeover(self: *LedController, io: std.Io) bool {
         const had_overlay = (self.current == .think or self.current == .speak);
         if (had_overlay) {
-            execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "shut", "{\"L\":2}" });
-            execQuiet(io, &.{ "/bin/ubus", "-t", "1", "call", "led", "shut", "{\"L\":3}" });
+            self.spawnAsync(io, &.{
+                "/bin/sh",
+                "-c",
+                "/bin/ubus -t 1 call led shut '{\"L\":2}' >/dev/null 2>&1; /bin/ubus -t 1 call led shut '{\"L\":3}' >/dev/null 2>&1",
+            });
         }
         self.current = .off;
         return had_overlay;
@@ -85,6 +111,26 @@ pub const LedController = struct {
             2 => "{\"L\":2}",
             3 => "{\"L\":3}",
             else => "{\"L\":1}",
+        };
+    }
+
+    fn layerSwitchCmd(old_l: u8, new_l: u8) []const u8 {
+        return switch (old_l) {
+            1 => switch (new_l) {
+                2 => "/bin/ubus -t 1 call led shut '{\"L\":1}' >/dev/null 2>&1; /bin/ubus -t 1 call led show '{\"L\":2}' >/dev/null 2>&1",
+                3 => "/bin/ubus -t 1 call led shut '{\"L\":1}' >/dev/null 2>&1; /bin/ubus -t 1 call led show '{\"L\":3}' >/dev/null 2>&1",
+                else => "/bin/ubus -t 1 call led shut '{\"L\":1}' >/dev/null 2>&1",
+            },
+            2 => switch (new_l) {
+                1 => "/bin/ubus -t 1 call led shut '{\"L\":2}' >/dev/null 2>&1; /bin/ubus -t 1 call led show '{\"L\":1}' >/dev/null 2>&1",
+                3 => "/bin/ubus -t 1 call led shut '{\"L\":2}' >/dev/null 2>&1; /bin/ubus -t 1 call led show '{\"L\":3}' >/dev/null 2>&1",
+                else => "/bin/ubus -t 1 call led shut '{\"L\":2}' >/dev/null 2>&1",
+            },
+            else => switch (new_l) {
+                1 => "/bin/ubus -t 1 call led shut '{\"L\":3}' >/dev/null 2>&1; /bin/ubus -t 1 call led show '{\"L\":1}' >/dev/null 2>&1",
+                2 => "/bin/ubus -t 1 call led shut '{\"L\":3}' >/dev/null 2>&1; /bin/ubus -t 1 call led show '{\"L\":2}' >/dev/null 2>&1",
+                else => "/bin/ubus -t 1 call led shut '{\"L\":3}' >/dev/null 2>&1",
+            },
         };
     }
 };
@@ -433,41 +479,88 @@ pub fn killProcessGroup(pid: std.posix.pid_t) void {
     _ = std.posix.kill(pid, .KILL) catch {};
 }
 
+/// 零 fork 的内核 ALSA 播放状态快筛（< 5 µs）。
+pub const AlsaHwState = enum { closed, open_idle, running, unavailable };
+
+pub fn probeAlsaPlaybackHw(io: std.Io) AlsaHwState {
+    if (builtin.os.tag != .linux) return .unavailable;
+    const f = std.Io.Dir.cwd().openFile(io, "/proc/asound/card0/pcm0p/sub0/status", .{}) catch
+        return .unavailable;
+    defer f.close(io);
+    var buf: [64]u8 = undefined;
+    const n = f.readPositionalAll(io, &buf, 0) catch return .unavailable;
+    const slice = buf[0..n];
+    if (std.mem.startsWith(u8, slice, "closed")) return .closed;
+    if (std.mem.indexOf(u8, slice, "RUNNING") != null) return .running;
+    return .open_idle;
+}
+
 /// 非阻塞收尸：仍在运行返回 null；已退出返回 exit code（信号终止按 0xFF）。
 /// 与 `spawnShellPgid` 配对使用（不能与 Child.wait 混用）。
 pub fn tryReap(pid: std.posix.pid_t) ?u32 {
     if (pid <= 0) return null;
-    var status: c_int = 0;
-    const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
-    if (rc == 0) return null; // 仍在运行
-    if (rc < 0) return 0xFF; // ECHILD 等：当已退出处理，避免僵尸循环
-    const s: u32 = @bitCast(status);
-    if (s == 0) return 0;
-    if (std.c.W.IFEXITED(s)) return std.c.W.EXITSTATUS(s);
-    return 0xFF;
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var status: i32 = 0;
+        const rc = linux.wait4(pid, &status, linux.W.NOHANG, null);
+        if (linux.errno(rc) != .SUCCESS) return 0xFF;
+        if (rc == 0) return null;
+        const s: u32 = @bitCast(status);
+        if (s == 0) return 0;
+        return if (linux.W.IFEXITED(s)) linux.W.EXITSTATUS(s) else 0xFF;
+    } else {
+        var status: c_int = 0;
+        const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+        if (rc == 0) return null; // 仍在运行
+        if (rc < 0) return 0xFF; // ECHILD 等：当已退出处理，避免僵尸循环
+        const s: u32 = @bitCast(status);
+        if (s == 0) return 0;
+        if (std.c.W.IFEXITED(s)) return std.c.W.EXITSTATUS(s);
+        return 0xFF;
+    }
 }
 
 /// 阻塞收尸（deinit/退出路径专用；评审 P1-4 防僵尸）。EINTR 重试，
 /// ECHILD（已被 pump 收掉）等其余情况直接返回，绝不挂死。
 pub fn reapBlocking(pid: std.posix.pid_t) void {
     if (pid <= 0) return;
-    var status: c_int = 0;
-    while (true) {
-        const rc = std.c.waitpid(pid, &status, 0);
-        if (rc == pid) return; // 收到了
-        if (rc < 0 and std.posix.errno(rc) == .INTR) continue;
-        return; // ECHILD 等：无此子进程（已收）或不可等待
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var status: i32 = 0;
+        while (true) {
+            const rc = linux.wait4(pid, &status, 0, null);
+            if (rc == @as(usize, @intCast(pid))) return;
+            if (linux.errno(rc) == .INTR) continue;
+            return;
+        }
+    } else {
+        var status: c_int = 0;
+        while (true) {
+            const rc = std.c.waitpid(pid, &status, 0);
+            if (rc == pid) return; // 收到了
+            if (rc < 0 and std.posix.errno(rc) == .INTR) continue;
+            return; // ECHILD 等：无此子进程（已收）或不可等待
+        }
     }
 }
 
 /// 把 fd 置 O_NONBLOCK（评审 P0-3：输出管道非阻塞化，杜绝未就绪阻塞读
 /// 卡死 ox 线程）。失败返回 false（调用方退化为「严格 revents 检查 + 单读」路径）。
 pub fn setNonblocking(fd: std.posix.fd_t) bool {
-    const rc = std.c.fcntl(fd, std.posix.F.GETFL);
-    if (rc < 0) return false;
-    // 全平台 O 均为 packed struct(u32)：位掩码经 bitCast 取出
-    const nb: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
-    return std.c.fcntl(fd, std.posix.F.SETFL, @as(c_int, @truncate(rc)) | nb) >= 0;
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const fl = linux.fcntl(fd, linux.F.GETFL, @as(usize, 0));
+        if (linux.errno(fl) != .SUCCESS) return false;
+        const nb: usize = @as(u32, @bitCast(linux.O{ .NONBLOCK = true }));
+        const rc = linux.fcntl(fd, linux.F.SETFL, fl | nb);
+        return linux.errno(rc) == .SUCCESS;
+    } else {
+        const rc = std.c.fcntl(fd, std.posix.F.GETFL);
+        if (rc < 0) return false;
+        // 全平台 O 均为 packed struct(u32)：位掩码经 bitCast 取出
+        const nb: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
+        return std.c.fcntl(fd, std.posix.F.SETFL, @as(c_int, @truncate(rc)) | nb) >= 0;
+    }
 }
 
 /// 等待任一 fd 可读（posix.poll 薄封装），返回就绪 fd 数。
