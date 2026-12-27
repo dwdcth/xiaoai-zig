@@ -746,3 +746,33 @@ func TestChatSkillExitInstructionClosesWakeWindowAndSpeaksFarewell(t *testing.T)
 		}
 	}
 }
+
+func TestChatSkillBareWakeWordSkipsLLMAndRepliesQuickly(t *testing.T) {
+	cfg := gateway.DefaultConfig()
+	cfg.CallAIKeywords = []string{}
+	llm := &fakeLLM{chunks: []string{"不应调用"}}
+	chat := NewChatSkill(cfg, llm, "m")
+	sess, _, cmds, mu := newMockSession(t)
+
+	var doneCalls int
+	chat.SetOnReplyFinished(func() { doneCalls++ })
+
+	if err := chat.HandleText(context.Background(), sess, "小智小智。"); err != nil {
+		t.Fatalf("HandleText bare wake word: %v", err)
+	}
+	if doneCalls != 1 {
+		t.Fatalf("expected onReplyFinished called once, got %d", doneCalls)
+	}
+	mu.Lock()
+	gotCmds := append([]string(nil), *cmds...)
+	mu.Unlock()
+	if len(gotCmds) != 1 || gotCmds[0] != "run_shell" {
+		t.Fatalf("expected single run_shell (tts_play.sh 我在), got %v", gotCmds)
+	}
+	llm.mu.Lock()
+	called := len(llm.lastReq.Messages) > 0
+	llm.mu.Unlock()
+	if called {
+		t.Fatalf("expected 0 LLM calls on bare wake word, got req=%+v", llm.lastReq)
+	}
+}

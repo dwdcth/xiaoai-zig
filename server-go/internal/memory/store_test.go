@@ -127,10 +127,22 @@ func TestExtractFactsFromText(t *testing.T) {
 		wantVal   string
 	}{
 		{"今天天气真不错", 0, "", ""},
+		{"我喜欢干啥", 0, "", ""},
+		{"我喜欢吃什么？", 0, "", ""},
+		{"你记得我喜欢什么吗", 0, "", ""},
+		{"我叫什么名字", 0, "", ""},
+		{"我在听歌", 0, "", ""},
 		{"请记住我叫小明", 1, "name", "小明"},
-		{"记住我最喜欢周杰伦！", 1, "favorite", "周杰伦"},
+		{"记住我最喜欢周杰伦！", 1, "favorite:周杰伦", "周杰伦"},
 		{"帮我记一下我家在上海", 1, "city", "上海"},
 		{"记住周二要给孩子交学费", 1, "note:周二要给孩子交学费", "周二要给孩子交学费"},
+		{"第组贡我喜欢吃面条。", 1, "favorite:吃面条", "吃面条"},
+		{"我喜欢吃面条", 1, "favorite:吃面条", "吃面条"},
+		{"我爱吃辣火锅", 1, "favorite:吃辣火锅", "吃辣火锅"},
+		{"我不喜欢香菜", 1, "dislike:香菜", "香菜"},
+		{"我讨厌下雨", 1, "dislike:下雨", "下雨"},
+		{"我住在重庆", 1, "city", "重庆"},
+		{"我叫范山", 1, "name", "范山"},
 	}
 	for _, tc := range tests {
 		got := ExtractFactsFromText("dad", tc.text)
@@ -140,6 +152,29 @@ func TestExtractFactsFromText(t *testing.T) {
 		if tc.wantCount > 0 && (got[0].Key != tc.wantKey || got[0].Value != tc.wantVal || got[0].SpeakerID != "dad") {
 			t.Fatalf("text=%q got %+v, want key=%q val=%q", tc.text, got[0], tc.wantKey, tc.wantVal)
 		}
+	}
+
+	// Multiple favorite preferences coexist and format with Chinese labels.
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "multi.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	for _, txt := range []string{"记住我最喜欢周杰伦", "我喜欢吃面条"} {
+		for _, f := range ExtractFactsFromText("dad", txt) {
+			if _, err := store.UpsertFact(ctx, f); err != nil {
+				t.Fatalf("UpsertFact(%+v): %v", f, err)
+			}
+		}
+	}
+	facts, err := store.ListFacts(ctx, "dad", 10, 0)
+	if err != nil || len(facts) != 2 {
+		t.Fatalf("expected 2 coexisting favorite facts, got %d (%+v) err=%v", len(facts), facts, err)
+	}
+	prompt := FormatFactsPrompt("dad", facts)
+	if !strings.Contains(prompt, "- 喜欢: 周杰伦") || !strings.Contains(prompt, "- 喜欢: 吃面条") {
+		t.Fatalf("unexpected formatted multi-preference prompt: %q", prompt)
 	}
 }
 

@@ -390,6 +390,22 @@ func (c *ChatSkill) HandleTextForSpeaker(ctx context.Context, sess *device.Sessi
 		}
 	}
 
+	if isBareWakeWord(text) {
+		log.Printf("👋 [chat] bare wake word via ASR (%q) -> quick reply", text)
+		if sess != nil {
+			if err := c.SpeakProactive(ctx, sess, "我在"); err != nil {
+				return err
+			}
+		}
+		c.mu.RLock()
+		onDone := c.onReplyFinished
+		c.mu.RUnlock()
+		if onDone != nil {
+			onDone()
+		}
+		return nil
+	}
+
 	if cfg.CallAIKeyword(text) == "" {
 		return nil
 	}
@@ -722,6 +738,23 @@ func sanitizeForTTS(s string) string {
 		return ""
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func isBareWakeWord(text string) bool {
+	var b strings.Builder
+	b.Grow(len(text))
+	for _, r := range text {
+		if unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	switch b.String() {
+	case "小智小智", "小子小子", "小智":
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *ChatSkill) buildMessages(ctx context.Context, cfg *gateway.Config, mem *memory.Store, speakerID, userText string) []provider.ChatMessage {

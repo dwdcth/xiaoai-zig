@@ -774,52 +774,135 @@ func scanMessage(rows *sql.Rows) (Message, error) {
 // --- Explicit Chinese fact extraction & prompt formatting ---
 
 var (
-	rememberPrefixRe = regexp.MustCompile(`^(?:请|你|帮我|给我)?(?:记住|记一下|记下来|牢记)[：:，,\s]*(.+)$`)
+	rememberPrefixRe = regexp.MustCompile(`(?:^|[，,、。\s])(?:请|你|帮我|给我)?(?:记住|记一下|记下来|牢记)[：:，,\s]*(.+)$`)
 	factKVPatterns   = []struct {
-		key string
-		re  *regexp.Regexp
+		key      string
+		multiKey bool
+		re       *regexp.Regexp
 	}{
-		{"name", regexp.MustCompile(`^我(?:叫|的名字是|是)([^，。！？；,.!?]{1,24})`)},
-		{"city", regexp.MustCompile(`^我(?:住|家|现在)?在([^，。！？；,.!?]{1,24})`)},
-		{"city", regexp.MustCompile(`^我的城市是([^，。！？；,.!?]{1,24})`)},
-		{"favorite", regexp.MustCompile(`^我(?:最)?喜欢([^，。！？；,.!?]{1,40})`)},
-		{"dislike", regexp.MustCompile(`^我不喜欢([^，。！？；,.!?]{1,40})`)},
-		{"birthday", regexp.MustCompile(`^我的生日是([^，。！？；,.!?]{1,24})`)},
+		{"name", false, regexp.MustCompile(`^我(?:叫|的名字是|是)([^，。！？；,.!?]{1,16})`)},
+		{"city", false, regexp.MustCompile(`^我(?:住|家|现在)?在([^，。！？；,.!?]{1,20})`)},
+		{"city", false, regexp.MustCompile(`^我的城市是([^，。！？；,.!?]{1,20})`)},
+		{"dislike", true, regexp.MustCompile(`^我(?:不|最不)(?:喜欢|爱)([^，。！？；,.!?]{1,30})`)},
+		{"dislike", true, regexp.MustCompile(`^我(?:很|挺|特别|非常)?讨厌([^，。！？；,.!?]{1,30})`)},
+		{"favorite", true, regexp.MustCompile(`^我(?:最|很|非常|特别|超|比较)?喜欢([^，。！？；,.!?]{1,30})`)},
+		{"favorite", true, regexp.MustCompile(`^我(?:最|很|非常|特别|超|比较)?爱((?:吃|喝)[^，。！？；,.!?]{1,28})`)},
+		{"birthday", false, regexp.MustCompile(`^我的生日是([^，。！？；,.!?]{1,20})`)},
+	}
+	implicitFactPatterns = []struct {
+		key      string
+		multiKey bool
+		re       *regexp.Regexp
+	}{
+		{"dislike", true, regexp.MustCompile(`我(?:不|最不)(?:喜欢|爱)([^，。！？；,.!?]{1,30})`)},
+		{"dislike", true, regexp.MustCompile(`我(?:很|挺|特别|非常)?讨厌([^，。！？；,.!?]{1,30})`)},
+		{"favorite", true, regexp.MustCompile(`我(?:最|很|非常|特别|超|比较)?喜欢([^，。！？；,.!?]{1,30})`)},
+		{"favorite", true, regexp.MustCompile(`我(?:最|很|非常|特别|超|比较)?爱((?:吃|喝)[^，。！？；,.!?]{1,28})`)},
+		{"name", false, regexp.MustCompile(`我(?:叫|的名字是)([^，。！？；,.!?]{1,16})`)},
+		{"city", false, regexp.MustCompile(`我(?:住|家)在([^，。！？；,.!?]{1,20})`)},
+		{"city", false, regexp.MustCompile(`我的城市是([^，。！？；,.!?]{1,20})`)},
+		{"birthday", false, regexp.MustCompile(`我的生日是([^，。！？；,.!?]{1,20})`)},
+	}
+	questionTokens = []string{
+		"?", "？", "吗", "呢", "么", "什么", "啥", "哪", "谁", "怎么", "几", "多少",
+		"是不是", "对不对", "有没有", "叫啥", "干啥", "吃啥", "喜欢啥",
 	}
 )
 
-// ExtractFactsFromText extracts explicit speaker facts only when the utterance starts
-// with a remember directive (e.g. "记住我喜欢周杰伦", "请记住我叫小明", "记住我的咖啡不加糖").
+func isQuestionText(s string) bool {
+	for _, tok := range questionTokens {
+		if strings.Contains(s, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTrivialPronoun(val string) bool {
+	switch val {
+	case "这", "那", "你", "他", "她", "它":
+		return true
+	default:
+		return false
+	}
+}
+
+func makeFactKey(base string, multiKey bool, val string) string {
+	if multiKey {
+		return base + ":" + truncateRunes(val, 20)
+	}
+	return base
+}
+
+// ExtractFactsFromText extracts explicit speaker facts when the utterance contains
+// a remember directive (e.g. "记住我喜欢周杰伦", "请记住我叫小明") and also captures
+// clear declarative self-statements (e.g. "我喜欢吃面条", "我不喜欢香菜") in non-questions.
 func ExtractFactsFromText(speakerID, text string) []Fact {
 	cleaned := strings.TrimSpace(text)
-	m := rememberPrefixRe.FindStringSubmatch(cleaned)
-	if len(m) < 2 {
-		return nil
-	}
-	body := strings.Trim(strings.TrimSpace(m[1]), "。！？!?，, ")
-	if body == "" {
+	if cleaned == "" {
 		return nil
 	}
 	sp := NormalizeSpeakerID(speakerID)
-	for _, pat := range factKVPatterns {
-		if pm := pat.re.FindStringSubmatch(body); len(pm) >= 2 {
-			val := strings.TrimSpace(pm[1])
-			if val != "" {
-				return []Fact{{
-					SpeakerID: sp,
-					Key:       pat.key,
-					Value:     val,
-					Source:    "auto",
-				}}
+	if m := rememberPrefixRe.FindStringSubmatch(cleaned); len(m) >= 2 {
+		body := strings.Trim(strings.TrimSpace(m[1]), "。！？!?，, ")
+		if body == "" || isQuestionText(body) {
+			return nil
+		}
+		for _, pat := range factKVPatterns {
+			if pm := pat.re.FindStringSubmatch(body); len(pm) >= 2 {
+				val := strings.Trim(strings.TrimSpace(pm[1]), "。！？!?，, ")
+				if val != "" && !isQuestionText(val) {
+					return []Fact{{
+						SpeakerID: sp,
+						Key:       makeFactKey(pat.key, pat.multiKey, val),
+						Value:     val,
+						Source:    "auto",
+					}}
+				}
 			}
 		}
+		return []Fact{{
+			SpeakerID: sp,
+			Key:       "note:" + truncateRunes(body, 24),
+			Value:     body,
+			Source:    "auto",
+		}}
 	}
-	return []Fact{{
-		SpeakerID: sp,
-		Key:       "note:" + truncateRunes(body, 24),
-		Value:     body,
-		Source:    "auto",
-	}}
+
+	if isQuestionText(cleaned) {
+		return nil
+	}
+	var out []Fact
+	seen := make(map[string]struct{})
+	for _, pat := range implicitFactPatterns {
+		if pm := pat.re.FindStringSubmatch(cleaned); len(pm) >= 2 {
+			val := strings.Trim(strings.TrimSpace(pm[1]), "。！？!?，, ")
+			if val == "" || isQuestionText(val) {
+				continue
+			}
+			if (pat.key == "favorite" || pat.key == "dislike") && isTrivialPronoun(val) {
+				continue
+			}
+			// Prevent "我不喜欢X" from also matching the shorter "我喜欢X" pattern.
+			if pat.key == "favorite" {
+				if _, hasDislike := seen["dislike:"+truncateRunes(val, 20)]; hasDislike {
+					continue
+				}
+			}
+			k := makeFactKey(pat.key, pat.multiKey, val)
+			if _, ok := seen[k]; ok {
+				continue
+			}
+			seen[k] = struct{}{}
+			out = append(out, Fact{
+				SpeakerID: sp,
+				Key:       k,
+				Value:     val,
+				Source:    "auto",
+			})
+		}
+	}
+	return out
 }
 
 // FormatFactsPrompt formats speaker facts into a compact system prompt block.
@@ -830,11 +913,25 @@ func FormatFactsPrompt(speakerID string, facts []Fact) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("[说话人 %s 的长期记忆]\n", NormalizeSpeakerID(speakerID)))
 	for _, f := range facts {
-		key := strings.TrimPrefix(f.Key, "note:")
 		b.WriteString("- ")
-		if key != f.Value && !strings.HasPrefix(f.Key, "note:") {
-			b.WriteString(key)
-			b.WriteString(": ")
+		switch {
+		case f.Key == "name":
+			b.WriteString("姓名: ")
+		case f.Key == "city":
+			b.WriteString("城市: ")
+		case f.Key == "birthday":
+			b.WriteString("生日: ")
+		case f.Key == "favorite" || strings.HasPrefix(f.Key, "favorite:"):
+			b.WriteString("喜欢: ")
+		case f.Key == "dislike" || strings.HasPrefix(f.Key, "dislike:"):
+			b.WriteString("不喜欢: ")
+		case strings.HasPrefix(f.Key, "note:"):
+			// Print body directly without key prefix.
+		default:
+			if f.Key != f.Value {
+				b.WriteString(f.Key)
+				b.WriteString(": ")
+			}
 		}
 		b.WriteString(f.Value)
 		b.WriteByte('\n')
