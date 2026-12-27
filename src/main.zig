@@ -643,14 +643,14 @@ fn runMain(init: std.process.Init) !void {
                 @memcpy(kws_mono[0..out_frames], aec_out[0..out_frames]);
             }
 
-            // 深度静默门控（未过 AGC 的干净波束能量 < 3600 连续 20 块 ≈ 1.8s 时暂停跑 Zipformer Encoder）
+            // 深度静默门控（未过 AGC 的干净波束能量 < 900 连续 20 块 ≈ 1.8s 时暂停跑 Zipformer Encoder）
             var raw_energy_sq: u64 = 0;
             for (kws_mono[0..out_frames]) |s| {
                 const v: i64 = s;
                 raw_energy_sq += @intCast(v * v);
             }
             const mean_sq = raw_energy_sq / @max(out_frames, 1);
-            if (!ref_playing and aec_cooldown_chunks == 0 and mean_sq < 3600) {
+            if (!ref_playing and aec_cooldown_chunks == 0 and mean_sq < 900) {
                 if (quiet_chunks < 255) quiet_chunks += 1;
             } else {
                 quiet_chunks = 0;
