@@ -70,12 +70,44 @@ custom_replies:
   - match: "测试播放文字"
     text: "你好，很高兴认识你！"
 
-# ZeroClaw Gateway Agent 配置（enabled=true 或 llm.provider="zeroclaw" 时启用）
+# 内生轻量 Agent 配置（替代外部 zeroclaw 进程）
+agent:
+  enabled: true
+  max_steps: 4
+  tool_filler_text: "稍等，我查一下。"
+  search_provider: "auto" # auto (维基/百度百科+DDG免Key兜底) | tavily | brave | searxng
+  search_api_key: ""
+  searxng_url: ""
+  enable_music_tool: true
+  enable_memory_tool: true
+  enable_reminder_tool: true
+  enable_web_tool: true
+
+# 端侧快思考 LLM（可选，如 Fold6 Hexagon V75 NPU llama-server :18093）
+edge_llm:
+  enabled: false
+  provider: "openai"
+  base_url: "http://127.0.0.1:18093/v1"
+  api_key: "local"
+  model: "qwen2.5-1.5b-instruct"
+  max_runes: 36
+
+# 本地 24kHz PCM 流式 TTS（可选，如 Fold6 Adreno 750 Turnip Vulkan Kokoro-82M :18091）
+tts:
+  enabled: false
+  endpoint: "http://127.0.0.1:18091/v1/audio/speech"
+  model: "kokoro"
+  voice: "zf_xiaobei"
+  language: "zh"
+  api_key: ""
+  timeout_sec: 15
+
+# ZeroClaw Gateway Agent 配置（已弃用，由内生 agent 替代）
 zeroclaw:
   enabled: false
   base_url: "http://127.0.0.1:42617"
   api_key: ""
-  mode: "webhook"          # webhook | openai
+  mode: "webhook"          # webhook | openai | ws
   webhook_path: "/webhook"
   model: ""
   timeout_sec: 60
@@ -89,6 +121,24 @@ memory:
 # 管理台 Web UI 与 REST API（挂载于主端口 /admin/，若配置 auth.users 则自动受 Basic Auth 保护）
 admin:
   enabled: true
+
+# 本地 / 免费云端 ASR（订阅 record 16kHz 音频流，OpenAI 兼容 /v1/audio/transcriptions）
+# 配合 fold6-debian 自建 audio.cpp SenseVoice-Small Q8 或硅基流动免费 API 使用
+asr:
+  enabled: false
+  base_url: "http://192.168.5.48:18090"
+  api_key: ""
+  model: "sensevoice"
+  language: "zh"
+  timeout_sec: 15
+  auto_start_record: true
+  rms_threshold: 0.015
+  silence_ms: 750
+  min_speech_ms: 250
+  max_utterance_ms: 15000
+  pre_roll_ms: 280
+  sample_rate: 16000
+  speaker_id: "default"
 
 # 天气示例 Skill（插件 API 演示，默认走免 Key 的 Open-Meteo 接口）
 weather:
@@ -114,8 +164,8 @@ music:
     state_db: "data/music_state.db"  # SQLite 队列与播放进度持久化（重启自动恢复）
   lx:
     enabled: false
-    base_url: ""
-    # 注：内嵌 pkg/lx-go (goja JS 引擎) 未随 server-go 打包，如需在线兜底请配置外部 LX 服务 base_url
+    base_url: "http://192.168.5.48:18092"
+    # 注：内嵌 pkg/lx-go (goja JS 引擎) 未随 server-go 打包；已在 fold6-debian 部署独立 lxgo-server
     source: "kw"
     quality: "128k"
     download: false

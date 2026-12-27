@@ -1,0 +1,405 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"yinxiang/server-go/internal/memory"
+	"yinxiang/server-go/internal/provider"
+)
+
+const (
+	defaultMaxSteps       = 4
+	defaultFailoverCoolMs = 30000
+	voiceSystemTailAnchor = "【语音播报规则】始终使用简体中文口语化回复，简短自然（通常2到4句话），严禁输出Markdown符号、表格、代码块、URL链接或Emoji；若没听清用户意思，只用一句简短中文温和请对方再说一遍；用户要求讲笑话或故事时直接开讲，不要先加客套前缀或标题。"
+)
+
+// Config configures the in-process AgentProvider.
+type Config struct {
+	Primary        provider.LLMProvider
+	Fallback       provider.LLMProvider // Optional local Hexagon NPU LLM for offline/error failover
+	Registry       *Registry
+	Memory         *memory.Store
+	EnableReminder bool
+	MaxSteps       int
+	ToolFillerText string
+	ModelLabel     string
+	NowFunc        func() time.Time
+}
+
+// AgentProvider wraps an OpenAI-compatible streaming LLM with a lightweight ReAct tool loop,
+// streaming <think>/<tool_call> sanitization, 0ms spoken filler on slow tools, and automatic failover.
+type AgentProvider struct {
+	primary        provider.LLMProvider
+	fallback       provider.LLMProvider
+	registry       *Registry
+	store          *memory.Store
+	enableReminder bool
+	maxSteps       int
+	fillerText     string
+	modelLabel     string
+	nowFunc        func() time.Time
+
+	coolMu       sync.Mutex
+	primaryCool  time.Time
+	failoverCool time.Duration
+}
+
+// NewAgentProvider constructs an in-process AgentProvider implementing provider.LLMProvider.
+func NewAgentProvider(cfg Config) (*AgentProvider, error) {
+	if cfg.Primary == nil {
+		return nil, fmt.Errorf("agent primary LLM is required")
+	}
+	maxSteps := cfg.MaxSteps
+	if maxSteps <= 0 {
+		maxSteps = defaultMaxSteps
+	}
+	nowFn := cfg.NowFunc
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	reg := cfg.Registry
+	if reg == nil {
+		reg = NewRegistry()
+	}
+	model := strings.TrimSpace(cfg.ModelLabel)
+	if model == "" {
+		if meta, ok := cfg.Primary.(provider.LLMProviderMetadata); ok {
+			model = meta.Model()
+		}
+	}
+	return &AgentProvider{
+		primary:        cfg.Primary,
+		fallback:       cfg.Fallback,
+		registry:       reg,
+		store:          cfg.Memory,
+		enableReminder: cfg.EnableReminder,
+		maxSteps:       maxSteps,
+		fillerText:     strings.TrimSpace(cfg.ToolFillerText),
+		modelLabel:     model,
+		nowFunc:        nowFn,
+		failoverCool:   defaultFailoverCoolMs * time.Millisecond,
+	}, nil
+}
+
+// Name returns "agent(<primary>)".
+func (a *AgentProvider) Name() string {
+	return "agent(" + a.primary.Name() + ")"
+}
+
+// Model returns the active model label.
+func (a *AgentProvider) Model() string { return a.modelLabel }
+
+// Endpoint returns the primary backend endpoint when available.
+func (a *AgentProvider) Endpoint() string {
+	if meta, ok := a.primary.(provider.LLMProviderMetadata); ok {
+		return meta.Endpoint()
+	}
+	return "in-process"
+}
+
+// Close closes underlying providers implementing provider.LLMCloser.
+func (a *AgentProvider) Close() error {
+	var firstErr error
+	if c, ok := a.primary.(provider.LLMCloser); ok {
+		if err := c.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if c, ok := a.fallback.(provider.LLMCloser); ok {
+		if err := c.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (a *AgentProvider) isPrimaryCooling() bool {
+	a.coolMu.Lock()
+	defer a.coolMu.Unlock()
+	return !a.primaryCool.IsZero() && a.nowFunc().Before(a.primaryCool)
+}
+
+func (a *AgentProvider) markPrimaryFailure() {
+	a.coolMu.Lock()
+	a.primaryCool = a.nowFunc().Add(a.failoverCool)
+	a.coolMu.Unlock()
+}
+
+func (a *AgentProvider) clearPrimaryCooldown() {
+	a.coolMu.Lock()
+	a.primaryCool = time.Time{}
+	a.coolMu.Unlock()
+}
+
+// StreamChat runs the fast-path reminder check, then drives the streaming ReAct loop in a background goroutine.
+func (a *AgentProvider) StreamChat(ctx context.Context, req provider.ChatRequest) (provider.LLMStream, error) {
+	if a.enableReminder && a.store != nil {
+		if userText := lastUserText(req.Messages); userText != "" {
+			if reply, ok := TryHandleFastPathReminder(ctx, a.store, req.SpeakerID, userText, a.nowFunc()); ok {
+				return &staticAgentStream{ctx: ctx, content: reply}, nil
+			}
+		}
+	}
+
+	sctx, cancel := context.WithCancel(ctx)
+	ch := make(chan provider.ChatChunk, 32)
+	errCh := make(chan error, 1)
+
+	go func() {
+		defer close(ch)
+		defer close(errCh)
+		if err := a.runLoop(sctx, req, ch); err != nil && !errors.Is(err, context.Canceled) {
+			errCh <- err
+		}
+	}()
+
+	return &agentStream{
+		ctx:    sctx,
+		cancel: cancel,
+		ch:     ch,
+		errCh:  errCh,
+	}, nil
+}
+
+func (a *AgentProvider) runLoop(ctx context.Context, req provider.ChatRequest, out chan<- provider.ChatChunk) error {
+	messages := appendVoiceAnchors(req.Messages)
+	tools := a.registry.Definitions()
+	tc := ToolContext{
+		SpeakerID:  memory.NormalizeSpeakerID(req.SpeakerID),
+		SessionKey: req.SessionKey,
+	}
+
+	emit := func(text string) error {
+		if text == "" {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case out <- provider.ChatChunk{Content: text}:
+			return nil
+		}
+	}
+
+	emittedAnyText := false
+	fillerSent := false
+
+	for step := 0; step < a.maxSteps; step++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		usePrimary := !a.isPrimaryCooling() || a.fallback == nil
+		var llm provider.LLMProvider
+		var stepTools []provider.ToolDefinition
+		if usePrimary {
+			llm = a.primary
+			stepTools = tools
+		} else {
+			llm = a.fallback
+		}
+
+		stream, err := llm.StreamChat(ctx, provider.ChatRequest{
+			Model:       req.Model,
+			Messages:    messages,
+			Tools:       stepTools,
+			Temperature: req.Temperature,
+			MaxTokens:   req.MaxTokens,
+			SessionKey:  req.SessionKey,
+			SpeakerID:   req.SpeakerID,
+		})
+		if err != nil {
+			if usePrimary && a.fallback != nil && !emittedAnyText && ctx.Err() == nil {
+				log.Printf("⚠️ [agent] primary LLM failed (%v), failing over to %s", err, a.fallback.Name())
+				a.markPrimaryFailure()
+				return a.streamFallbackOnly(ctx, req, messages, emit)
+			}
+			return err
+		}
+		if usePrimary {
+			a.clearPrimaryCooldown()
+		}
+
+		var sanitizer StreamSanitizer
+		var assistantText strings.Builder
+		var toolCalls []provider.ToolCall
+		var recvErr error
+
+		for {
+			chunk, rerr := stream.Recv()
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			if rerr != nil {
+				recvErr = rerr
+				break
+			}
+			if len(chunk.ToolCalls) > 0 {
+				toolCalls = append(toolCalls, chunk.ToolCalls...)
+			}
+			if chunk.Content != "" {
+				clean := sanitizer.Feed(chunk.Content)
+				if clean != "" {
+					emittedAnyText = true
+					assistantText.WriteString(clean)
+					if err := emit(clean); err != nil {
+						_ = stream.Close()
+						return err
+					}
+				}
+			}
+		}
+		_ = stream.Close()
+
+		if recvErr != nil {
+			if usePrimary && a.fallback != nil && !emittedAnyText && ctx.Err() == nil {
+				log.Printf("⚠️ [agent] primary stream failed (%v), failing over to %s", recvErr, a.fallback.Name())
+				a.markPrimaryFailure()
+				return a.streamFallbackOnly(ctx, req, messages, emit)
+			}
+			return recvErr
+		}
+
+		if tail := sanitizer.Flush(); tail != "" {
+			emittedAnyText = true
+			assistantText.WriteString(tail)
+			if err := emit(tail); err != nil {
+				return err
+			}
+		}
+
+		if len(toolCalls) == 0 {
+			return nil
+		}
+
+		// 0ms spoken filler when slow web/encyclopedia tools trigger before any visible text.
+		if !emittedAnyText && !fillerSent && a.fillerText != "" && a.registry.HasSlow(toolCalls) {
+			fillerSent = true
+			if err := emit(a.fillerText); err != nil {
+				return err
+			}
+		}
+
+		messages = append(messages, provider.ChatMessage{
+			Role:      provider.RoleAssistant,
+			Content:   assistantText.String(),
+			ToolCalls: toolCalls,
+		})
+		toolMsgs := a.registry.ExecuteAll(ctx, tc, toolCalls)
+		messages = append(messages, toolMsgs...)
+	}
+
+	return nil
+}
+
+func (a *AgentProvider) streamFallbackOnly(ctx context.Context, req provider.ChatRequest, messages []provider.ChatMessage, emit func(string) error) error {
+	st, err := a.fallback.StreamChat(ctx, provider.ChatRequest{
+		Model:       req.Model,
+		Messages:    messages,
+		Temperature: req.Temperature,
+		MaxTokens:   req.MaxTokens,
+		SessionKey:  req.SessionKey,
+		SpeakerID:   req.SpeakerID,
+	})
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	var sanitizer StreamSanitizer
+	for {
+		ch, rerr := st.Recv()
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return rerr
+		}
+		if ch.Content != "" {
+			if clean := sanitizer.Feed(ch.Content); clean != "" {
+				if err := emit(clean); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if tail := sanitizer.Flush(); tail != "" {
+		return emit(tail)
+	}
+	return nil
+}
+
+func appendVoiceAnchors(in []provider.ChatMessage) []provider.ChatMessage {
+	if len(in) == 0 {
+		return []provider.ChatMessage{{Role: provider.RoleSystem, Content: voiceSystemTailAnchor}}
+	}
+	out := make([]provider.ChatMessage, len(in))
+	copy(out, in)
+	if out[0].Role == provider.RoleSystem {
+		if !strings.Contains(out[0].Content, "【语音播报规则】") {
+			out[0].Content = strings.TrimSpace(out[0].Content) + "\n\n" + voiceSystemTailAnchor
+		}
+		return out
+	}
+	return append([]provider.ChatMessage{{Role: provider.RoleSystem, Content: voiceSystemTailAnchor}}, out...)
+}
+
+func lastUserText(msgs []provider.ChatMessage) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == provider.RoleUser && strings.TrimSpace(msgs[i].Content) != "" {
+			return msgs[i].Content
+		}
+	}
+	return ""
+}
+
+type agentStream struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	ch     <-chan provider.ChatChunk
+	errCh  <-chan error
+}
+
+func (s *agentStream) Recv() (provider.ChatChunk, error) {
+	select {
+	case <-s.ctx.Done():
+		return provider.ChatChunk{}, s.ctx.Err()
+	case ch, ok := <-s.ch:
+		if !ok {
+			if err, has := <-s.errCh; has && err != nil {
+				return provider.ChatChunk{}, err
+			}
+			return provider.ChatChunk{}, io.EOF
+		}
+		return ch, nil
+	}
+}
+
+func (s *agentStream) Close() error {
+	s.cancel()
+	return nil
+}
+
+type staticAgentStream struct {
+	ctx     context.Context
+	content string
+	sent    bool
+}
+
+func (s *staticAgentStream) Recv() (provider.ChatChunk, error) {
+	if err := s.ctx.Err(); err != nil {
+		return provider.ChatChunk{}, err
+	}
+	if s.sent || s.content == "" {
+		return provider.ChatChunk{}, io.EOF
+	}
+	s.sent = true
+	return provider.ChatChunk{Content: s.content, FinishReason: "stop"}, nil
+}
+
+func (s *staticAgentStream) Close() error { return nil }

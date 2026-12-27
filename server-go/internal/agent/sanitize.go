@@ -1,0 +1,116 @@
+package agent
+
+import (
+	"regexp"
+	"strings"
+)
+
+var (
+	thinkOpenTags  = []string{"<think>", "<thinking>", "<tool_call>", "<minimax:tool_call>"}
+	thinkCloseTags = []string{"</think>", "</thinking>", "</tool_call>", "</minimax:tool_call>"}
+	inlineTagRe    = regexp.MustCompile(`(?s)\[Tool Call:.*?\]|\[当前时间：[^\]]*\]|\[说话人 [^\]]* 的长期记忆\]`)
+)
+
+// StreamSanitizer strips <think>...</think>, <thinking>...</thinking>, <tool_call>...</tool_call>,
+// <minimax:tool_call>...</minimax:tool_call>, and echoed bracketed meta tags incrementally across SSE chunks.
+type StreamSanitizer struct {
+	buf      string
+	inHidden bool
+	closeTag string
+}
+
+// Feed processes an incremental token delta and returns the safe visible text ready to emit.
+func (s *StreamSanitizer) Feed(delta string) string {
+	if delta == "" {
+		return ""
+	}
+	s.buf += delta
+	var out strings.Builder
+
+	for len(s.buf) > 0 {
+		if s.inHidden {
+			idx := strings.Index(s.buf, s.closeTag)
+			if idx < 0 {
+				// Keep enough tail to match a split closing tag across chunks.
+				keep := len(s.closeTag) - 1
+				if len(s.buf) > keep {
+					s.buf = s.buf[len(s.buf)-keep:]
+				}
+				break
+			}
+			s.buf = s.buf[idx+len(s.closeTag):]
+			s.inHidden = false
+			s.closeTag = ""
+			continue
+		}
+
+		// Find earliest opening tag.
+		bestIdx := -1
+		bestTag := -1
+		for i, tag := range thinkOpenTags {
+			if idx := strings.Index(s.buf, tag); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
+				bestIdx = idx
+				bestTag = i
+			}
+		}
+		if bestIdx >= 0 {
+			out.WriteString(s.buf[:bestIdx])
+			s.buf = s.buf[bestIdx+len(thinkOpenTags[bestTag]):]
+			s.inHidden = true
+			s.closeTag = thinkCloseTags[bestTag]
+			continue
+		}
+
+		// Hold back a potential partial opening tag at the end of the buffer.
+		if lt := strings.LastIndexByte(s.buf, '<'); lt >= 0 && couldBeOpenTagPrefix(s.buf[lt:]) {
+			out.WriteString(s.buf[:lt])
+			s.buf = s.buf[lt:]
+			break
+		}
+
+		// Hold back an incomplete bracketed system/tool echo.
+		if lb := strings.LastIndexByte(s.buf, '['); lb >= 0 && strings.IndexByte(s.buf[lb:], ']') < 0 && len(s.buf[lb:]) < 64 {
+			if strings.HasPrefix("[Tool Call:", s.buf[lb:]) || strings.HasPrefix(s.buf[lb:], "[Tool Call:") ||
+				strings.HasPrefix("[当前时间：", s.buf[lb:]) || strings.HasPrefix(s.buf[lb:], "[当前时间：") ||
+				strings.HasPrefix("[说话人 ", s.buf[lb:]) || strings.HasPrefix(s.buf[lb:], "[说话人 ") {
+				out.WriteString(s.buf[:lb])
+				s.buf = s.buf[lb:]
+				break
+			}
+		}
+
+		out.WriteString(s.buf)
+		s.buf = ""
+	}
+
+	return cleanBracketNoise(out.String())
+}
+
+// Flush emits any remaining non-hidden text at end of stream.
+func (s *StreamSanitizer) Flush() string {
+	if s.inHidden {
+		s.buf = ""
+		s.inHidden = false
+		s.closeTag = ""
+		return ""
+	}
+	rem := s.buf
+	s.buf = ""
+	return cleanBracketNoise(rem)
+}
+
+func couldBeOpenTagPrefix(tail string) bool {
+	for _, tag := range thinkOpenTags {
+		if strings.HasPrefix(tag, tail) {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanBracketNoise(s string) string {
+	if !strings.ContainsRune(s, '[') {
+		return s
+	}
+	return inlineTagRe.ReplaceAllString(s, "")
+}

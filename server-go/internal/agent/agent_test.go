@@ -1,0 +1,303 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"yinxiang/server-go/internal/device"
+	"yinxiang/server-go/internal/memory"
+	"yinxiang/server-go/internal/provider"
+)
+
+func TestStreamSanitizerStripsThinkAndToolFragments(t *testing.T) {
+	var s StreamSanitizer
+	chunks := []string{
+		"前文<thi",
+		"nk>内部推理</thi",
+		"nk>正文",
+		"<tool_call>{\"name\":\"x\"}</tool_call>",
+		"结尾[当前时间：2026-12-27]",
+		"！",
+	}
+	var b strings.Builder
+	for _, c := range chunks {
+		b.WriteString(s.Feed(c))
+	}
+	b.WriteString(s.Flush())
+	if got := b.String(); got != "前文正文结尾！" {
+		t.Fatalf("unexpected sanitized output: %q", got)
+	}
+}
+
+type mockTool struct {
+	name string
+	slow bool
+	fn   func(context.Context, ToolContext, json.RawMessage) (string, error)
+}
+
+func (m *mockTool) Slow() bool { return m.slow }
+func (m *mockTool) Definition() provider.ToolDefinition {
+	return provider.ToolDefinition{
+		Type: "function",
+		Function: provider.ToolFunctionDef{
+			Name:       m.name,
+			Parameters: map[string]any{"type": "object"},
+		},
+	}
+}
+func (m *mockTool) Execute(ctx context.Context, tc ToolContext, raw json.RawMessage) (string, error) {
+	return m.fn(ctx, tc, raw)
+}
+
+func TestRegistryExecutesConcurrentlyInOrder(t *testing.T) {
+	reg := NewRegistry()
+	reg.Register(&mockTool{
+		name: "t1",
+		fn: func(_ context.Context, _ ToolContext, _ json.RawMessage) (string, error) {
+			time.Sleep(40 * time.Millisecond)
+			return "first", nil
+		},
+	})
+	reg.Register(&mockTool{
+		name: "t2",
+		fn: func(_ context.Context, _ ToolContext, _ json.RawMessage) (string, error) {
+			time.Sleep(10 * time.Millisecond)
+			return "second", nil
+		},
+	})
+
+	calls := []provider.ToolCall{
+		{ID: "c1", Type: "function", Function: provider.ToolCallFunction{Name: "t1", Arguments: "{}"}},
+		{ID: "c2", Type: "function", Function: provider.ToolCallFunction{Name: "t2", Arguments: "{}"}},
+	}
+	msgs := reg.ExecuteAll(context.Background(), ToolContext{SpeakerID: "mom"}, calls)
+	if len(msgs) != 2 || msgs[0].ToolCallID != "c1" || msgs[0].Content != "first" || msgs[1].ToolCallID != "c2" || msgs[1].Content != "second" {
+		t.Fatalf("expected order-preserved results, got %+v", msgs)
+	}
+}
+
+type scriptedStream struct {
+	chunks []provider.ChatChunk
+	idx    int
+	err    error
+}
+
+func (s *scriptedStream) Recv() (provider.ChatChunk, error) {
+	if s.err != nil {
+		return provider.ChatChunk{}, s.err
+	}
+	if s.idx >= len(s.chunks) {
+		return provider.ChatChunk{}, io.EOF
+	}
+	ch := s.chunks[s.idx]
+	s.idx++
+	return ch, nil
+}
+func (s *scriptedStream) Close() error { return nil }
+
+type scriptedLLM struct {
+	mu    sync.Mutex
+	name  string
+	steps []func(provider.ChatRequest) (provider.LLMStream, error)
+	reqs  []provider.ChatRequest
+	idx   int
+}
+
+func (l *scriptedLLM) Name() string { return l.name }
+func (l *scriptedLLM) StreamChat(_ context.Context, req provider.ChatRequest) (provider.LLMStream, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.reqs = append(l.reqs, req)
+	if l.idx >= len(l.steps) {
+		return &scriptedStream{}, nil
+	}
+	fn := l.steps[l.idx]
+	l.idx++
+	return fn(req)
+}
+
+func readAllStream(t *testing.T, st provider.LLMStream) string {
+	t.Helper()
+	defer st.Close()
+	var b strings.Builder
+	for {
+		ch, err := st.Recv()
+		if errors.Is(err, io.EOF) {
+			return b.String()
+		}
+		if err != nil {
+			t.Fatalf("Recv error: %v", err)
+		}
+		b.WriteString(ch.Content)
+	}
+}
+
+func TestAgentProviderToolLoopFillerAndFailover(t *testing.T) {
+	reg := NewRegistry()
+	reg.Register(&mockTool{
+		name: "lookup_encyclopedia",
+		slow: true,
+		fn: func(_ context.Context, _ ToolContext, _ json.RawMessage) (string, error) {
+			return "量子纠缠是一种量子力学现象。", nil
+		},
+	})
+
+	primary := &scriptedLLM{
+		name: "cloud",
+		steps: []func(provider.ChatRequest) (provider.LLMStream, error){
+			func(provider.ChatRequest) (provider.LLMStream, error) {
+				return &scriptedStream{chunks: []provider.ChatChunk{{
+					FinishReason: "tool_calls",
+					ToolCalls: []provider.ToolCall{{
+						ID:   "call_w",
+						Type: "function",
+						Function: provider.ToolCallFunction{
+							Name:      "lookup_encyclopedia",
+							Arguments: `{"query":"量子纠缠"}`,
+						},
+					}},
+				}}}, nil
+			},
+			func(req provider.ChatRequest) (provider.LLMStream, error) {
+				// Verify tool result reached round 2.
+				found := false
+				for _, m := range req.Messages {
+					if m.Role == provider.RoleTool && strings.Contains(m.Content, "量子力学") {
+						found = true
+					}
+				}
+				if !found {
+					return nil, errors.New("missing tool output in round 2")
+				}
+				return &scriptedStream{chunks: []provider.ChatChunk{
+					{Content: "<think>整理口语</think>"},
+					{Content: "简单说，就是两个粒子互相感应。"},
+				}}, nil
+			},
+			func(provider.ChatRequest) (provider.LLMStream, error) {
+				return nil, errors.New("cloud timeout")
+			},
+		},
+	}
+	fallback := &scriptedLLM{
+		name: "npu",
+		steps: []func(provider.ChatRequest) (provider.LLMStream, error){
+			func(provider.ChatRequest) (provider.LLMStream, error) {
+				return &scriptedStream{chunks: []provider.ChatChunk{{Content: "本地兜底回答。"}}}, nil
+			},
+		},
+	}
+
+	ap, err := NewAgentProvider(Config{
+		Primary:        primary,
+		Fallback:       fallback,
+		Registry:       reg,
+		ToolFillerText: "稍等，我查一下。",
+		MaxSteps:       4,
+	})
+	if err != nil {
+		t.Fatalf("NewAgentProvider: %v", err)
+	}
+
+	// 1. Slow tool triggers 0ms filler + strips <think> + returns final answer.
+	st, err := ap.StreamChat(context.Background(), provider.ChatRequest{
+		SpeakerID: "mom",
+		Messages:  []provider.ChatMessage{{Role: provider.RoleUser, Content: "量子纠缠是什么"}},
+	})
+	if err != nil {
+		t.Fatalf("StreamChat 1: %v", err)
+	}
+	got1 := readAllStream(t, st)
+	if got1 != "稍等，我查一下。简单说，就是两个粒子互相感应。" {
+		t.Fatalf("unexpected agent reply: %q", got1)
+	}
+
+	// 2. Cloud failure fails over cleanly to FallbackLLM.
+	st2, err := ap.StreamChat(context.Background(), provider.ChatRequest{
+		SpeakerID: "mom",
+		Messages:  []provider.ChatMessage{{Role: provider.RoleUser, Content: "今天怎么样"}},
+	})
+	if err != nil {
+		t.Fatalf("StreamChat 2: %v", err)
+	}
+	got2 := readAllStream(t, st2)
+	if got2 != "本地兜底回答。" {
+		t.Fatalf("expected fallback reply, got %q", got2)
+	}
+}
+
+func TestReminderServiceAndFastPath(t *testing.T) {
+	store, err := memory.Open(":memory:")
+	if err != nil {
+		t.Fatalf("memory.Open: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	reply, handled := TryHandleFastPathReminder(context.Background(), store, "dad", "十秒后提醒我喝水", now)
+	if !handled || !strings.Contains(reply, "提醒你喝水") {
+		t.Fatalf("unexpected fast-path set: handled=%v reply=%q", handled, reply)
+	}
+	listReply, handled := TryHandleFastPathReminder(context.Background(), store, "dad", "查看我的提醒", now)
+	if !handled || !strings.Contains(listReply, "喝水") {
+		t.Fatalf("unexpected fast-path list: handled=%v reply=%q", handled, listReply)
+	}
+
+	var mu sync.Mutex
+	var spoken []string
+	sess := device.NewSession(nil)
+	svc := NewReminderService(store, sess, func(_ context.Context, _ *device.Session, text string) error {
+		mu.Lock()
+		spoken = append(spoken, text)
+		mu.Unlock()
+		return nil
+	})
+	svc.nowFunc = func() time.Time { return now.Add(11 * time.Second) }
+
+	// Deferred while AI is speaking.
+	sess.SetAISpeaking(true)
+	svc.Tick(context.Background())
+	mu.Lock()
+	if len(spoken) != 0 {
+		mu.Unlock()
+		t.Fatalf("reminder must defer while AISpeaking, got %v", spoken)
+	}
+	mu.Unlock()
+
+	// Fires once AI stops speaking.
+	sess.SetAISpeaking(false)
+	svc.Tick(context.Background())
+	mu.Lock()
+	defer mu.Unlock()
+	if len(spoken) != 1 || spoken[0] != "提醒时间到啦：喝水" {
+		t.Fatalf("unexpected fired reminder speech: %v", spoken)
+	}
+}
+
+func TestValidatePublicURLBlocksSSRF(t *testing.T) {
+	blocked := []string{
+		"http://127.0.0.1:8080/secret",
+		"http://192.168.5.13/api/status",
+		"http://10.0.0.1/admin",
+		"http://172.16.0.5/",
+		"http://169.254.169.254/latest/meta-data",
+		"http://[::1]:42617/",
+		"file:///etc/passwd",
+	}
+	for _, raw := range blocked {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		if err := validatePublicURL(context.Background(), u); err == nil {
+			t.Errorf("expected SSRF guard to block %q", raw)
+		}
+	}
+}
