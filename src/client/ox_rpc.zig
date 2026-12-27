@@ -47,6 +47,8 @@ pub const Bridge = struct {
     /// stop_tts 单调计数（评审 P1-6：bool 只能触发一次本地打断，服务端
     /// 连发两次 stop_tts 时第二次会被吞；上层比对计数差触发）。
     stop_tts_count: u64 = 0,
+    /// finish_dialog 单调计数（服务端退出对话/唤醒超时时下发，主循环熄灭灯环回待命）。
+    finish_dialog_count: u64 = 0,
     /// 系统停播脚本（mphelper pause）已提交、待 ox 线程立即触发
     /// 异步 mute_stat 探测上报 Paused（评审 P1-7 / Echo P2-2）。
     system_pause_pending: bool = false,
@@ -254,8 +256,9 @@ pub const Bridge = struct {
             return;
         }
         if (std.mem.eql(u8, cmd, "continue_dialog") or std.mem.eql(u8, cmd, "finish_dialog")) {
-            // noop 后端：仅 usock 模式有意义（audit §2.5 行 138-139）
-            self.last_action = if (std.mem.eql(u8, cmd, "continue_dialog")) .continue_dialog else .finish_dialog;
+            const is_finish = std.mem.eql(u8, cmd, "finish_dialog");
+            self.last_action = if (is_finish) .finish_dialog else .continue_dialog;
+            if (is_finish) self.finish_dialog_count += 1;
             try conn.sendText(try ox.encodeResponseOk(id, &resp_buf));
             return;
         }
@@ -340,6 +343,23 @@ test "isMediaCommand 全表" {
     try std.testing.expect(isMediaCommand("finish_dialog"));
     try std.testing.expect(!isMediaCommand("get_version"));
     try std.testing.expect(!isMediaCommand("run_shell"));
+}
+
+test "finish_dialog 递增单调计数并更新 last_action" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var bridge = Bridge.init(io, gpa);
+    defer bridge.deinit();
+    var conn = ox_conn.Conn.init(io, gpa, 0xF14);
+    defer conn.deinit();
+    bridge.attach(&conn);
+
+    bridge.onRequest(&conn, "{\"Request\":{\"command\":\"finish_dialog\",\"id\":\"fd-1\"}}");
+    try std.testing.expectEqual(@as(u64, 1), bridge.finish_dialog_count);
+    try std.testing.expectEqual(ox.RpcAction.finish_dialog, bridge.last_action.?);
+
+    bridge.onRequest(&conn, "{\"Request\":{\"command\":\"finish_dialog\",\"id\":\"fd-2\"}}");
+    try std.testing.expectEqual(@as(u64, 2), bridge.finish_dialog_count);
 }
 
 test "start_play payload 结构化解析进 last_action（P1-9）" {

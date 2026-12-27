@@ -105,6 +105,16 @@ pub const LedController = struct {
         return had_overlay;
     }
 
+    /// 强制关闭本客户端控制的 L1/L2/L3 灯层并归位 .off（即使重启后软件态已是 .off 也能熄灭残留蓝环，不碰麦克风静音红灯）。
+    pub fn forceOff(self: *LedController, io: std.Io) void {
+        self.spawnAsync(io, &.{
+            "/bin/sh",
+            "-c",
+            "/bin/ubus -t 1 call led shut '{\"L\":1}' >/dev/null 2>&1; /bin/ubus -t 1 call led shut '{\"L\":2}' >/dev/null 2>&1; /bin/ubus -t 1 call led shut '{\"L\":3}' >/dev/null 2>&1",
+        });
+        self.current = .off;
+    }
+
     fn layerJson(l: u8) []const u8 {
         return switch (l) {
             1 => "{\"L\":1}",

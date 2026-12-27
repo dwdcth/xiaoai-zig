@@ -131,6 +131,8 @@ pub const OxRuntime = struct {
     play_active: std.atomic.Value(bool) = .init(false),
     /// stop_tts / stop_play 到达：主循环据此对 AplayPlayer 执行一次 interrupt
     media_stop_request: std.atomic.Value(bool) = .init(false),
+    /// finish_dialog 到达：主循环关闭灯环并回到待命
+    dialog_finish_request: std.atomic.Value(bool) = .init(false),
     /// 主循环上报的本地播放状态（aplay.playing；playing 边沿事件源）
     playing_local: std.atomic.Value(bool) = .init(false),
 
@@ -354,8 +356,9 @@ pub const OxRuntime = struct {
         var auto_reconnect = false;
         var recording_prev = false;
         var playing_prev = false;
-        // 已处理的 stop_tts 单调计数（评审 P1-6：bool 只能触发一次）
+        // 已处理的 stop_tts / finish_dialog 单调计数（评审 P1-6：bool 只能触发一次）
         var stop_tts_handled: u64 = 0;
+        var finish_dialog_handled: u64 = 0;
         var last_watcher_ms: u64 = 0;
         var last_mute_poll_ms: u64 = 0;
         var mute_poll_backoff_ms: u64 = self.watcher_poll_ms;
@@ -502,6 +505,11 @@ pub const OxRuntime = struct {
                 stop_tts_handled = bridge.stop_tts_count;
                 self.media_stop_request.store(true, .release);
                 log.print("[ox] stop_tts：打断本地播放\n", .{});
+            }
+            if (bridge.finish_dialog_count > finish_dialog_handled) {
+                finish_dialog_handled = bridge.finish_dialog_count;
+                self.dialog_finish_request.store(true, .release);
+                log.print("[ox] finish_dialog：关闭灯环回待命\n", .{});
             }
 
             // ---- H) record 上行消费（recording 时；1280 样本分块）----

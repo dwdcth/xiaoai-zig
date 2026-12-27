@@ -797,6 +797,11 @@ fn runMain(init: std.process.Init) !void {
             _ = aplay.interrupt();
             play_gen = null;
         }
+        if (ox_rt.dialog_finish_request.swap(false, .acq_rel)) {
+            led.forceOff(io);
+            router.current = .idle;
+            log.print("[ox] finish_dialog -> 关闭灯环并回到待命\n", .{});
+        }
         // 采样率变化重启 aplay（评审 P1-7：连续 start_play 换采样率而无
         // stop_play 边沿时，playing 不翻转、rate 已变——须主动重启对齐）
         const want_rate = ox_rt.play_rate.load(.acquire);
