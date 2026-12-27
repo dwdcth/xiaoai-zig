@@ -188,7 +188,18 @@ func (h *MessageHandlers) DispatchText(data []byte, sendFn func(data []byte) err
 }
 
 // DispatchBinary parses and dispatches a binary WebSocket Stream message.
+// Supports the raw PCM fast lane (first byte 0x01="record", 0x02="play") alongside legacy JSON frames.
 func (h *MessageHandlers) DispatchBinary(data []byte) error {
+	if len(data) >= 1 && (data[0] == 0x01 || data[0] == 0x02) {
+		if len(data) == 1 {
+			return nil
+		}
+		tag := "record"
+		if data[0] == 0x02 {
+			tag = "play"
+		}
+		return h.OnStream(Stream{Tag: tag, Bytes: data[1:]})
+	}
 	s, err := ParseStreamMessage(data)
 	if err != nil {
 		return err

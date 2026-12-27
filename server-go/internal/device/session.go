@@ -7,6 +7,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"yinxiang/server-go/internal/gateway"
 )
@@ -51,8 +52,8 @@ func DefaultPlayConfig() AudioConfig {
 		Channels:      1,
 		BitsPerSample: 16,
 		SampleRate:    24000,
-		PeriodSize:    320,
-		BufferSize:    1280,
+		PeriodSize:    960,  // 40ms @ 24kHz (aligned with provider/tts.go 1920B chunks)
+		BufferSize:    3840, // 160ms @ 24kHz to prevent ALSA XRUN across Wi-Fi jitter
 	}
 }
 
@@ -102,6 +103,7 @@ type Session struct {
 
 	mu              sync.RWMutex
 	status          string // "idle", "playing", "paused"
+	aiSpeakingDepth atomic.Int32
 	eventListeners  []EventListener
 	streamListeners []StreamListener
 }
@@ -184,6 +186,34 @@ func (s *Session) Status() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.status
+}
+
+// SetAISpeaking updates a ref-counted flag indicating AI TTS playback is active.
+func (s *Session) SetAISpeaking(speaking bool) {
+	if s == nil {
+		return
+	}
+	if speaking {
+		s.aiSpeakingDepth.Add(1)
+		return
+	}
+	for {
+		cur := s.aiSpeakingDepth.Load()
+		if cur <= 0 {
+			return
+		}
+		if s.aiSpeakingDepth.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
+}
+
+// AISpeaking reports whether AI TTS playback is currently active.
+func (s *Session) AISpeaking() bool {
+	if s == nil {
+		return false
+	}
+	return s.aiSpeakingDepth.Load() > 0
 }
 
 // UpdateStatus updates playback state from a raw playing event payload.

@@ -411,6 +411,42 @@ func TestServerRoundtripEnvelopeRPCAndStream(t *testing.T) {
 	}
 }
 
+func TestServerRawStreamNegotiationDownlinkPlay(t *testing.T) {
+	cfgMgr := NewConfigManager("", DefaultConfig())
+	srv := NewServer(cfgMgr, ServerCallbacks{})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/?raw_stream=1"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	defer conn.CloseNow()
+
+	deadline := time.Now().Add(time.Second)
+	for !srv.Manager().HasConnection() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !srv.Manager().RawStream() {
+		t.Fatal("expected raw_stream=1 negotiated on server")
+	}
+
+	pcm := []byte{0x12, 0x34, 0x56, 0x78}
+	if err := srv.Manager().SendStream("play", pcm, nil); err != nil {
+		t.Fatalf("SendStream play raw: %v", err)
+	}
+	typ, data, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("conn.Read: %v", err)
+	}
+	if typ != websocket.MessageBinary || len(data) != 1+len(pcm) || data[0] != 0x02 || !bytes.Equal(data[1:], pcm) {
+		t.Fatalf("expected raw [0x02][pcm] frame, got typ=%v data=%x", typ, data)
+	}
+}
+
 func TestValidateAuthAndSyncFileStatAndGracefulShutdown(t *testing.T) {
 	auth := AuthConfig{
 		Users: []AuthUser{

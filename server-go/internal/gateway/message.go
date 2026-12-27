@@ -5,18 +5,20 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 
 	"github.com/coder/websocket"
 )
 
 // MessageManager owns the single active device WebSocket connection and pumps frames into MessageHandlers.
 type MessageManager struct {
-	mu       sync.Mutex
-	conn     *websocket.Conn
-	ctx      context.Context
-	done     chan struct{}
-	rpc      *RPC
-	handlers *MessageHandlers
+	mu        sync.Mutex
+	conn      *websocket.Conn
+	ctx       context.Context
+	done      chan struct{}
+	rpc       *RPC
+	handlers  *MessageHandlers
+	rawStream atomic.Bool
 }
 
 // NewMessageManager creates a MessageManager bound to rpc and handlers.
@@ -52,6 +54,7 @@ func (m *MessageManager) Init(conn *websocket.Conn) (replaced bool) {
 	m.conn = conn
 	m.ctx = context.Background()
 	m.done = make(chan struct{})
+	m.rawStream.Store(false)
 
 	m.rpc.Init(func(req Request) error {
 		data, err := MarshalRequest(req)
@@ -138,8 +141,29 @@ func (m *MessageManager) SendEvent(event string, data any) error {
 	return m.SendText(msg)
 }
 
-// SendStream encodes and sends a Stream as a binary JSON/base64 frame.
+// SetRawStream toggles the binary raw PCM fast lane ([0x01]=record, [0x02]=play) for SendStream.
+func (m *MessageManager) SetRawStream(enabled bool) {
+	m.rawStream.Store(enabled)
+}
+
+// RawStream reports whether the raw PCM binary fast lane is enabled for the active connection.
+func (m *MessageManager) RawStream() bool {
+	return m.rawStream.Load()
+}
+
+// SendStream encodes and sends a Stream as either a raw binary fast-lane frame ([0x01/0x02][PCM])
+// when raw_stream=1 was negotiated and data is nil, or a legacy JSON/base64 binary frame.
 func (m *MessageManager) SendStream(tag string, payload []byte, data any) error {
+	if m.rawStream.Load() && data == nil && (tag == "play" || tag == "record") {
+		pkt := make([]byte, 1+len(payload))
+		if tag == "play" {
+			pkt[0] = 0x02
+		} else {
+			pkt[0] = 0x01
+		}
+		copy(pkt[1:], payload)
+		return m.SendBinary(pkt)
+	}
 	streamData, err := EncodeStream(tag, payload, data)
 	if err != nil {
 		return err

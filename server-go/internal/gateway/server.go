@@ -204,6 +204,10 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) bool {
 func (s *Server) handleConnection(conn *websocket.Conn, r *http.Request) {
 	log.Printf("✅ device connected: %s", r.RemoteAddr)
 	replaced := s.mgr.Init(conn)
+	if r.URL.Query().Get("raw_stream") == "1" {
+		s.mgr.SetRawStream(true)
+		log.Printf("⚡ raw_stream=1 fast lane enabled for %s", r.RemoteAddr)
+	}
 	if replaced {
 		log.Printf("🔁 new connection %s replaced previous device connection", r.RemoteAddr)
 	}

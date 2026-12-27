@@ -118,6 +118,30 @@ type AdminConfig struct {
 	Enabled bool `yaml:"enabled"`
 }
 
+// ASRConfig configures the optional record-stream ASR plugin (OpenAI-compatible /v1/audio/transcriptions,
+// e.g. self-hosted audio.cpp SenseVoice-Small on fold6-debian, SiliconFlow, or Groq).
+type ASRConfig struct {
+	Enabled         bool    `yaml:"enabled" json:"enabled"`
+	BaseURL         string  `yaml:"base_url" json:"base_url"`
+	APIKey          string  `yaml:"api_key,omitempty" json:"api_key,omitempty"`
+	Model           string  `yaml:"model" json:"model"`
+	Language        string  `yaml:"language" json:"language"`
+	TimeoutSec      int     `yaml:"timeout_sec" json:"timeout_sec"`
+	AutoStartRecord bool    `yaml:"auto_start_record" json:"auto_start_record"`
+	RMSThreshold    float64 `yaml:"rms_threshold" json:"rms_threshold"`
+	SilenceMs       int     `yaml:"silence_ms" json:"silence_ms"`
+	MinSpeechMs     int     `yaml:"min_speech_ms" json:"min_speech_ms"`
+	MaxUtteranceMs  int     `yaml:"max_utterance_ms" json:"max_utterance_ms"`
+	PreRollMs           int     `yaml:"pre_roll_ms" json:"pre_roll_ms"`
+	SampleRate          int     `yaml:"sample_rate" json:"sample_rate"`
+	SpeakerID           string  `yaml:"speaker_id,omitempty" json:"speaker_id,omitempty"`
+	WakeWindowSec       int     `yaml:"wake_window_sec" json:"wake_window_sec"`
+	KwsSuppressMs       int     `yaml:"kws_suppress_ms" json:"kws_suppress_ms"`
+	BargeInEnabled      bool    `yaml:"barge_in_enabled" json:"barge_in_enabled"`
+	BargeInRMSThreshold float64 `yaml:"barge_in_rms_threshold" json:"barge_in_rms_threshold"`
+	BargeInMinSpeechMs  int     `yaml:"barge_in_min_speech_ms" json:"barge_in_min_speech_ms"`
+}
+
 // WeatherConfig configures the demo Weather plugin skill.
 type WeatherConfig struct {
 	Enabled     bool   `yaml:"enabled" json:"enabled"`
@@ -134,15 +158,54 @@ const (
 	InstructionDecisionCallAI
 )
 
+// TTSConfig configures an OpenAI-compatible streaming 24kHz mono PCM TTS endpoint (e.g. Fold6 GPU Kokoro).
+type TTSConfig struct {
+	Enabled    bool   `yaml:"enabled" json:"enabled"`
+	Endpoint   string `yaml:"endpoint" json:"endpoint"`
+	Model      string `yaml:"model" json:"model"`
+	Voice      string `yaml:"voice" json:"voice"`
+	Language   string `yaml:"language" json:"language"`
+	APIKey     string `yaml:"api_key,omitempty" json:"api_key,omitempty"`
+	TimeoutSec int    `yaml:"timeout_sec" json:"timeout_sec"`
+}
+
+// EdgeLLMConfig configures an optional local fast-thinking OpenAI-compatible LLM (e.g. Hexagon V75 NPU).
+type EdgeLLMConfig struct {
+	Enabled  bool   `yaml:"enabled" json:"enabled"`
+	Provider string `yaml:"provider,omitempty" json:"provider,omitempty"`
+	BaseURL  string `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+	APIKey   string `yaml:"api_key,omitempty" json:"api_key,omitempty"`
+	Model    string `yaml:"model,omitempty" json:"model,omitempty"`
+	MaxRunes int    `yaml:"max_runes,omitempty" json:"max_runes,omitempty"`
+}
+
+// AgentConfig configures the in-process Go Agent (replacing the external ZeroClaw service).
+type AgentConfig struct {
+	Enabled            bool   `yaml:"enabled" json:"enabled"`
+	MaxSteps           int    `yaml:"max_steps" json:"max_steps"`
+	ToolFillerText     string `yaml:"tool_filler_text" json:"tool_filler_text"`
+	SearchProvider     string `yaml:"search_provider" json:"search_provider"`
+	SearchAPIKey       string `yaml:"search_api_key,omitempty" json:"search_api_key,omitempty"`
+	SearxngURL         string `yaml:"searxng_url,omitempty" json:"searxng_url,omitempty"`
+	EnableMusicTool    bool   `yaml:"enable_music_tool" json:"enable_music_tool"`
+	EnableMemoryTool   bool   `yaml:"enable_memory_tool" json:"enable_memory_tool"`
+	EnableReminderTool bool   `yaml:"enable_reminder_tool" json:"enable_reminder_tool"`
+	EnableWebTool      bool   `yaml:"enable_web_tool" json:"enable_web_tool"`
+}
+
 // Config is the root server YAML configuration, adapted from .refs/open-xiaoai/apps/chat/config.go.
 type Config struct {
 	Server         ServerConfig      `yaml:"server"`
 	Auth           AuthConfig        `yaml:"auth"`
 	Proxy          string            `yaml:"proxy,omitempty"`
 	LLM            LLMConfig         `yaml:"llm"`
+	EdgeLLM        EdgeLLMConfig     `yaml:"edge_llm"`
+	Agent          AgentConfig       `yaml:"agent"`
 	ZeroClaw       ZeroClawConfig    `yaml:"zeroclaw"`
 	Memory         MemoryConfig      `yaml:"memory"`
 	Admin          AdminConfig       `yaml:"admin"`
+	ASR            ASRConfig         `yaml:"asr"`
+	TTS            TTSConfig         `yaml:"tts"`
 	Weather        WeatherConfig     `yaml:"weather"`
 	Music          music.MusicConfig `yaml:"music"`
 	Prompt         PromptConfig      `yaml:"prompt"`
@@ -167,6 +230,24 @@ func DefaultConfig() *Config {
 		LLM: LLMConfig{
 			Provider: "deepseek",
 		},
+		EdgeLLM: EdgeLLMConfig{
+			Enabled:  false,
+			Provider: "openai",
+			BaseURL:  "http://127.0.0.1:18093/v1",
+			APIKey:   "local",
+			Model:    "qwen2.5-1.5b-instruct",
+			MaxRunes: 36,
+		},
+		Agent: AgentConfig{
+			Enabled:            false,
+			MaxSteps:           4,
+			ToolFillerText:     "稍等，我查一下。",
+			SearchProvider:     "auto",
+			EnableMusicTool:    true,
+			EnableMemoryTool:   true,
+			EnableReminderTool: true,
+			EnableWebTool:      true,
+		},
 		ZeroClaw: ZeroClawConfig{
 			Enabled:     false,
 			BaseURL:     "http://127.0.0.1:42617",
@@ -181,6 +262,34 @@ func DefaultConfig() *Config {
 		},
 		Admin: AdminConfig{
 			Enabled: true,
+		},
+		ASR: ASRConfig{
+			Enabled:             false,
+			BaseURL:             "http://192.168.5.48:18090",
+			Model:               "sensevoice",
+			Language:            "zh",
+			TimeoutSec:          15,
+			AutoStartRecord:     true,
+			RMSThreshold:        0.015,
+			SilenceMs:           750,
+			MinSpeechMs:         250,
+			MaxUtteranceMs:      15000,
+			PreRollMs:           280,
+			SampleRate:          16000,
+			SpeakerID:           "default",
+			WakeWindowSec:       0,
+			KwsSuppressMs:       600,
+			BargeInEnabled:      false,
+			BargeInRMSThreshold: 0.06,
+			BargeInMinSpeechMs:  240,
+		},
+		TTS: TTSConfig{
+			Enabled:    false,
+			Endpoint:   "http://127.0.0.1:18091/v1/audio/speech",
+			Model:      "kokoro",
+			Voice:      "zf_xiaobei",
+			Language:   "zh",
+			TimeoutSec: 15,
 		},
 		Weather: WeatherConfig{
 			Enabled:     true,
@@ -248,6 +357,66 @@ func LoadConfigFromBytes(data []byte) (*Config, error) {
 	if cfg.Memory.FactsMaxInPrompt <= 0 {
 		cfg.Memory.FactsMaxInPrompt = 20
 	}
+	if cfg.ASR.Model == "" {
+		cfg.ASR.Model = "sensevoice"
+	}
+	if cfg.ASR.Language == "" {
+		cfg.ASR.Language = "zh"
+	}
+	if cfg.ASR.TimeoutSec <= 0 {
+		cfg.ASR.TimeoutSec = 15
+	}
+	if cfg.ASR.RMSThreshold <= 0 {
+		cfg.ASR.RMSThreshold = 0.015
+	}
+	if cfg.ASR.SilenceMs <= 0 {
+		cfg.ASR.SilenceMs = 750
+	}
+	if cfg.ASR.MinSpeechMs <= 0 {
+		cfg.ASR.MinSpeechMs = 250
+	}
+	if cfg.ASR.MaxUtteranceMs <= 0 {
+		cfg.ASR.MaxUtteranceMs = 15000
+	}
+	if cfg.ASR.PreRollMs < 0 {
+		cfg.ASR.PreRollMs = 280
+	}
+	if cfg.TTS.Model == "" {
+		cfg.TTS.Model = "kokoro"
+	}
+	if cfg.TTS.Voice == "" {
+		cfg.TTS.Voice = "zf_xiaobei"
+	}
+	if cfg.TTS.Language == "" {
+		cfg.TTS.Language = "zh"
+	}
+	if cfg.TTS.TimeoutSec <= 0 {
+		cfg.TTS.TimeoutSec = 15
+	}
+	if cfg.Agent.MaxSteps <= 0 {
+		cfg.Agent.MaxSteps = 4
+	}
+	if cfg.Agent.SearchProvider == "" {
+		cfg.Agent.SearchProvider = "auto"
+	}
+	if cfg.EdgeLLM.MaxRunes <= 0 {
+		cfg.EdgeLLM.MaxRunes = 36
+	}
+	if cfg.ASR.SampleRate <= 0 {
+		cfg.ASR.SampleRate = 16000
+	}
+	if cfg.ASR.SpeakerID == "" {
+		cfg.ASR.SpeakerID = "default"
+	}
+	if cfg.ASR.KwsSuppressMs < 0 {
+		cfg.ASR.KwsSuppressMs = 600
+	}
+	if cfg.ASR.BargeInRMSThreshold <= 0 {
+		cfg.ASR.BargeInRMSThreshold = 0.06
+	}
+	if cfg.ASR.BargeInMinSpeechMs <= 0 {
+		cfg.ASR.BargeInMinSpeechMs = 240
+	}
 	if cfg.Weather.DefaultCity == "" {
 		cfg.Weather.DefaultCity = "北京"
 	}
@@ -277,17 +446,24 @@ func (c *Config) CallAIKeyword(text string) string {
 }
 
 // DecideInstruction evaluates custom replies, call_ai_keywords, and interrupt keywords in order.
+// When call_ai_keywords is empty, interrupt keywords take precedence over the wildcard AI match.
 func (c *Config) DecideInstruction(text string) (InstructionDecision, string) {
 	if c.HasCustomReply(text) {
 		return InstructionDecisionCallAI, "custom_reply"
 	}
-	if kw := c.CallAIKeyword(text); kw != "" {
-		return InstructionDecisionCallAI, kw
+	if len(c.CallAIKeywords) > 0 {
+		if kw := c.CallAIKeyword(text); kw != "" {
+			return InstructionDecisionCallAI, kw
+		}
+		if kw := c.InterruptKeyword(text); kw != "" {
+			return InstructionDecisionInterruptOnly, kw
+		}
+		return InstructionDecisionIgnore, ""
 	}
 	if kw := c.InterruptKeyword(text); kw != "" {
 		return InstructionDecisionInterruptOnly, kw
 	}
-	return InstructionDecisionIgnore, ""
+	return InstructionDecisionCallAI, "*"
 }
 
 // HasCustomReply reports whether text exactly matches a configured CustomReply.
