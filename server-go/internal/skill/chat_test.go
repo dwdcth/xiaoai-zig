@@ -3,11 +3,16 @@ package skill
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"yinxiang/server-go/internal/device"
 	"yinxiang/server-go/internal/gateway"
@@ -259,6 +264,7 @@ func TestRouterSuppressesChatOnWeatherAndStopAndFiltersStreams(t *testing.T) {
 	weather := NewWeatherSkill(gateway.WeatherConfig{Enabled: true, DefaultCity: "北京", TimeoutSec: 5}, "", fetcher)
 
 	musicDir := t.TempDir()
+	writeSkillWAV(t, musicDir+"/晴天.wav", 16000, 16000*2)
 	noWatch := 0.0
 	mCfg := cfg.Music
 	mCfg.Enabled = true
@@ -328,13 +334,46 @@ func TestRouterSuppressesChatOnWeatherAndStopAndFiltersStreams(t *testing.T) {
 		}
 	}
 
-	// 2. "停止" matches both music StopKeywords AND chat interrupt keywords; chat must be suppressed.
+	// 2a. With NO active music session, "停止" falls through to chat so TTS is interrupted silently.
 	mu.Lock()
 	*cmds = nil
 	*spoken = nil
 	mu.Unlock()
 	if err := router.DispatchEvent(ctx, sess, makeInstr("停止")); err != nil {
-		t.Fatalf("DispatchEvent stop: %v", err)
+		t.Fatalf("DispatchEvent stop (no music): %v", err)
+	}
+	mu.Lock()
+	noMusicCmds := append([]string(nil), *cmds...)
+	noMusicSpoken := append([]string(nil), *spoken...)
+	mu.Unlock()
+	if len(noMusicCmds) != 1 || noMusicCmds[0] != "stop_tts" {
+		t.Fatalf("expected chat stop_tts when no music session is active, cmds=%v", noMusicCmds)
+	}
+	if len(noMusicSpoken) != 0 {
+		t.Fatalf("expected no music TTS reply when no music session is active, spoken=%v", noMusicSpoken)
+	}
+
+	// 2b. With an active music session, "停止" is consumed by music and chat stop_tts must be suppressed.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && musicSk.Status().IndexedCount < 1 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err := router.DispatchEvent(ctx, sess, makeInstr("播放晴天")); err != nil {
+		t.Fatalf("DispatchEvent play: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !musicSk.Status().Playing {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !musicSk.Status().Playing {
+		t.Fatal("expected music session playing before stop suppression test")
+	}
+	mu.Lock()
+	*cmds = nil
+	*spoken = nil
+	mu.Unlock()
+	if err := router.DispatchEvent(ctx, sess, makeInstr("停止")); err != nil {
+		t.Fatalf("DispatchEvent stop (active music): %v", err)
 	}
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -352,7 +391,7 @@ func TestRouterSuppressesChatOnWeatherAndStopAndFiltersStreams(t *testing.T) {
 	mu.Unlock()
 	for _, c := range stopCmds {
 		if c == "stop_tts" {
-			t.Fatalf("expected chat stop_tts suppressed when music handled 停止, cmds=%v", stopCmds)
+			t.Fatalf("expected chat stop_tts suppressed when music session handled 停止, cmds=%v", stopCmds)
 		}
 	}
 
@@ -451,5 +490,259 @@ func TestChatSkillSpeakerMemoryIsolationAndFacts(t *testing.T) {
 	llm.mu.Unlock()
 	if !strings.Contains(momReq.Messages[0].Content, "爵士乐") {
 		t.Fatalf("expected mom's fact injected in system prompt, got %+v", momReq.Messages)
+	}
+}
+
+type fakePCMTTS struct {
+	mu        sync.Mutex
+	sentences []string
+	pcm       []byte
+}
+
+func (f *fakePCMTTS) Synthesize24k(_ context.Context, text string, onPCM func([]byte) error) error {
+	f.mu.Lock()
+	f.sentences = append(f.sentences, text)
+	f.mu.Unlock()
+	return onPCM(f.pcm)
+}
+
+func TestChatSkillPCMTTSStreaming(t *testing.T) {
+	var mu sync.Mutex
+	var starts, stops, shells, binFrames int
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Errorf("websocket.Accept: %v", err)
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			typ, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if typ == websocket.MessageBinary {
+				mu.Lock()
+				binFrames++
+				mu.Unlock()
+				continue
+			}
+			msg, err := gateway.ParseTextMessage(data)
+			if err != nil || msg.Request == nil {
+				continue
+			}
+			mu.Lock()
+			switch msg.Request.Command {
+			case "start_play":
+				starts++
+			case "stop_play":
+				stops++
+			case "run_shell":
+				shells++
+			}
+			mu.Unlock()
+			resp := gateway.SuccessResponse()
+			resp.ID = msg.Request.ID
+			raw, _ := gateway.MarshalResponse(resp)
+			_ = conn.Write(r.Context(), websocket.MessageText, raw)
+		}
+	}))
+	defer wsSrv.Close()
+
+	clientConn, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(wsSrv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	defer clientConn.CloseNow()
+
+	rpc := gateway.NewRPC()
+	handlers := gateway.NewMessageHandlers(rpc)
+	defer handlers.Close()
+	mgr := gateway.NewMessageManager(rpc, handlers)
+	mgr.Init(clientConn)
+	go func() { _ = mgr.ProcessMessages() }()
+	sess := device.NewSession(mgr)
+	sess.Attach()
+
+	cfg := gateway.DefaultConfig()
+	cfg.CallAIKeywords = []string{}
+	cfg.ReplyPrefix = ""
+	cfg.Prompt.InjectTime = false
+
+	llm := &fakeLLM{chunks: []string{"今天天气很好，", "适合出门散步。"}}
+	chat := NewChatSkill(cfg, llm, "m")
+	tts := &fakePCMTTS{pcm: make([]byte, 1920)}
+	chat.SetPCMTTS(tts)
+
+	if err := chat.HandleText(context.Background(), sess, "天气怎样"); err != nil {
+		t.Fatalf("HandleText pcm tts: %v", err)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		done := binFrames >= 2 && stops >= 1
+		mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	mu.Lock()
+	gotStarts, gotStops, gotShells, gotBins := starts, stops, shells, binFrames
+	mu.Unlock()
+
+	if gotStarts != 1 || gotStops != 1 || gotShells != 0 || gotBins != 2 {
+		t.Fatalf("expected 1 start_play, 1 stop_play, 0 run_shell, 2 binary frames; got starts=%d stops=%d shells=%d bins=%d",
+			gotStarts, gotStops, gotShells, gotBins)
+	}
+	tts.mu.Lock()
+	defer tts.mu.Unlock()
+	if len(tts.sentences) != 2 || tts.sentences[0] != "今天天气很好，" || tts.sentences[1] != "适合出门散步。" {
+		t.Fatalf("unexpected PCM TTS sentences (expected 6-rune first clause split): %#v", tts.sentences)
+	}
+}
+
+type errPCMTTS struct {
+	err error
+}
+
+func (e *errPCMTTS) Synthesize24k(_ context.Context, _ string, _ func([]byte) error) error {
+	return e.err
+}
+
+func TestChatSkillStreamAndPlayErrorDoesNotDeadlock(t *testing.T) {
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			typ, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if typ != websocket.MessageText {
+				continue
+			}
+			msg, err := gateway.ParseTextMessage(data)
+			if err != nil || msg.Request == nil {
+				continue
+			}
+			resp := gateway.SuccessResponse()
+			resp.ID = msg.Request.ID
+			raw, _ := gateway.MarshalResponse(resp)
+			_ = conn.Write(r.Context(), websocket.MessageText, raw)
+		}
+	}))
+	defer wsSrv.Close()
+
+	clientConn, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(wsSrv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	defer clientConn.CloseNow()
+
+	rpc := gateway.NewRPC()
+	handlers := gateway.NewMessageHandlers(rpc)
+	defer handlers.Close()
+	mgr := gateway.NewMessageManager(rpc, handlers)
+	mgr.Init(clientConn)
+	go func() { _ = mgr.ProcessMessages() }()
+	sess := device.NewSession(mgr)
+	sess.Attach()
+
+	cfg := gateway.DefaultConfig()
+	cfg.CallAIKeywords = []string{}
+	cfg.ReplyPrefix = "好"
+	cfg.Prompt.InjectTime = false
+
+	// Prefix + multiple sentences ensures enqueue() consumes the single error from errCh
+	// before close(sentenceCh) and the final read from errCh (Y-1 regression test).
+	llm := &fakeLLM{chunks: []string{"第一句话。", "第二句话。", "第三句话。"}}
+	chat := NewChatSkill(cfg, llm, "m")
+	wantErr := errors.New("tts synth failed")
+	chat.SetPCMTTS(&errPCMTTS{err: wantErr})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- chat.HandleText(context.Background(), sess, "你好")
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error from failing PCM TTS, got nil")
+		}
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("expected error wrapping %v, got %v", wantErr, err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("ChatSkill.HandleText deadlocked on errCh after PCM TTS error")
+	}
+}
+
+func TestSanitizeForTTS(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"🦀 好嘞，来一个短的：", "好嘞，来一个短的："},
+		{"**《三 MB 的灯》**", "《三 MB 的灯》"},
+		{"听起来你有点无奈 😮\u200d💨 能说说吗？", "听起来你有点无奈 能说说吗？"},
+		{"收到 ✅ 有事儿随时说。", "收到 有事儿随时说。"},
+		{"请查看[这里](https://example.com/a)吧", "请查看这里吧"},
+		{"- 第一条\n> 引用 `代码` ~~删除~~", "第一条 引用 代码 删除"},
+		{"🙂", ""},
+		{"--- ***", ""},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := sanitizeForTTS(tc.in); got != tc.want {
+			t.Errorf("sanitizeForTTS(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestPCMPacerPacingDrainAndCancel(t *testing.T) {
+	// 1. Pre-buffer chunks send immediately, then excess bytes are paced at bytesPerS.
+	p := pcmPacer{bytesPerS: 48000, prebufB: 4800} // 100ms prebuffer
+	t0 := time.Now()
+	var sent int
+	sendFn := func(b []byte) error { sent += len(b); return nil }
+	if err := p.send(context.Background(), make([]byte, 4800), sendFn); err != nil {
+		t.Fatalf("first send: %v", err)
+	}
+	if err := p.send(context.Background(), make([]byte, 4800), sendFn); err != nil {
+		t.Fatalf("second send: %v", err)
+	}
+	if err := p.send(context.Background(), make([]byte, 2400), sendFn); err != nil {
+		t.Fatalf("third send: %v", err)
+	}
+	if sent != 12000 {
+		t.Fatalf("expected 12000 bytes sent, got %d", sent)
+	}
+	// Total 250ms audio with 100ms prebuffer => should have waited ~100ms on 3rd send.
+	if dt := time.Since(t0); dt < 60*time.Millisecond {
+		t.Fatalf("expected pacing delay >=60ms, got %v", dt)
+	}
+
+	// 2. Cancelled context skips drain immediately.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	t1 := time.Now()
+	p.drain(ctx, 750*time.Millisecond)
+	if dt := time.Since(t1); dt > 30*time.Millisecond {
+		t.Fatalf("expected cancelled drain to return immediately, took %v", dt)
+	}
+
+	// 3. Active drain waits up to maxDrain.
+	t2 := time.Now()
+	p.drain(context.Background(), 60*time.Millisecond)
+	if dt := time.Since(t2); dt < 45*time.Millisecond || dt > 250*time.Millisecond {
+		t.Fatalf("unexpected bounded drain duration: %v", dt)
 	}
 }

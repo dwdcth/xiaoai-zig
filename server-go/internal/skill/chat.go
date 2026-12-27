@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"yinxiang/server-go/internal/device"
 	"yinxiang/server-go/internal/gateway"
@@ -19,12 +21,14 @@ import (
 // ChatSkill is the default conversational skill:
 // instruction/kws event routing -> speaker-scoped memory -> streaming LLM -> sentence-by-sentence device TTS.
 type ChatSkill struct {
-	mu      sync.RWMutex
-	cfg     *gateway.Config
-	llm     provider.LLMProvider
-	model   string
-	memory  *memory.Store
-	nowFunc func() time.Time
+	mu              sync.RWMutex
+	cfg             *gateway.Config
+	llm             provider.LLMProvider
+	model           string
+	memory          *memory.Store
+	pcmTTS          provider.PCMStreamTTS
+	nowFunc         func() time.Time
+	onReplyFinished func()
 
 	turnMu     sync.Mutex
 	cancelFunc context.CancelFunc
@@ -53,6 +57,27 @@ func (c *ChatSkill) SetMemory(store *memory.Store) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.memory = store
+}
+
+// SetPCMTTS attaches (or clears) a streaming 24kHz mono S16_LE PCM TTS backend.
+// When nil, ChatSkill falls back to device run_shell /usr/sbin/tts_play.sh.
+func (c *ChatSkill) SetPCMTTS(tts provider.PCMStreamTTS) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pcmTTS = tts
+}
+
+func (c *ChatSkill) pcmTTSSnapshot() provider.PCMStreamTTS {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.pcmTTS
+}
+
+// SetOnReplyFinished registers a callback invoked after an AI reply finishes playing.
+func (c *ChatSkill) SetOnReplyFinished(fn func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onReplyFinished = fn
 }
 
 // Name returns "chat".
@@ -191,6 +216,26 @@ func (c *ChatSkill) Interrupt(sess *device.Session) {
 	}
 }
 
+// InterruptAsync cancels the active AI reply synchronously and sends stop_tts asynchronously.
+// Use from the WebSocket read loop (e.g. ASRSkill barge-in) so CallRemote never self-deadlocks.
+func (c *ChatSkill) InterruptAsync(sess *device.Session) {
+	c.turnMu.Lock()
+	cancel := c.cancelFunc
+	c.cancelFunc = nil
+	c.turnMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if sess != nil {
+		go func(target *device.Session) {
+			if err := target.StopTTS(); err != nil {
+				log.Printf("⚠️ [chat] async stop_tts failed: %v", err)
+			}
+		}(sess)
+	}
+}
+
 // OnMessage cancels any previous turn, sends stop_tts, and starts HandleText asynchronously for the default speaker.
 func (c *ChatSkill) OnMessage(sess *device.Session, text string) {
 	c.OnMessageForSpeaker(sess, memory.DefaultSpeakerID, text)
@@ -292,23 +337,8 @@ func (c *ChatSkill) HandleTextForSpeaker(ctx context.Context, sess *device.Sessi
 
 	if reply != "" {
 		if mem != nil && cfg.Memory.Enabled {
-			if _, err := mem.AppendMessage(ctx, memory.Message{
-				SpeakerID:  speaker,
-				SessionKey: sessionKey,
-				Role:       provider.RoleUser,
-				Content:    text,
-				Provider:   llm.Name(),
-			}); err != nil {
-				log.Printf("⚠️ [chat/memory] append user message failed: %v", err)
-			}
-			if _, err := mem.AppendMessage(ctx, memory.Message{
-				SpeakerID:  speaker,
-				SessionKey: sessionKey,
-				Role:       provider.RoleAssistant,
-				Content:    reply,
-				Provider:   llm.Name(),
-			}); err != nil {
-				log.Printf("⚠️ [chat/memory] append assistant message failed: %v", err)
+			if err := mem.AppendTurn(ctx, speaker, sessionKey, llm.Name(), text, reply); err != nil {
+				log.Printf("⚠️ [chat/memory] append turn failed: %v", err)
 			}
 		} else if cfg.Context.HistoryMaxLength > 0 {
 			c.appendHistory(speaker, provider.RoleUser, text, cfg.Context.HistoryMaxLength)
@@ -329,6 +359,7 @@ func (c *ChatSkill) streamAndPlay(
 	sessionKey string,
 	userText string,
 ) (string, error) {
+	tStart := time.Now()
 	messages := c.buildMessages(ctx, cfg, mem, speakerID, userText)
 	stream, err := llm.StreamChat(ctx, provider.ChatRequest{
 		Model:      model,
@@ -341,48 +372,195 @@ func (c *ChatSkill) streamAndPlay(
 	}
 	defer stream.Close()
 
+	if sess != nil {
+		sess.SetAISpeaking(true)
+		defer sess.SetAISpeaking(false)
+	}
+
+	playCtx, cancelPlay := context.WithCancel(ctx)
+	defer cancelPlay()
+
+	sentenceCh := make(chan string, 12)
+	errCh := make(chan error, 1)
+
+	if pcmTTS := c.pcmTTSSnapshot(); pcmTTS != nil {
+		go func() {
+			defer close(errCh)
+			synthDone := make(chan struct{})
+			pcmChunkCh := make(chan []byte, 96) // ~3.8s GPU prefetch cushion
+			synthErrCh := make(chan error, 1)
+			synthCtx, cancelSynth := context.WithCancel(playCtx)
+			defer cancelSynth()
+
+			go func() {
+				defer close(synthDone)
+				defer close(pcmChunkCh)
+				firstLogged := false
+				for sentence := range sentenceCh {
+					if err := synthCtx.Err(); err != nil {
+						synthErrCh <- err
+						return
+					}
+					if !firstLogged {
+						firstLogged = true
+						log.Printf("🤖 [chat] ai(pcm, ttft=%dms): %s", time.Since(tStart).Milliseconds(), sentence)
+					} else {
+						log.Printf("🤖 [chat] ai(pcm): %s", sentence)
+					}
+					if err := pcmTTS.Synthesize24k(synthCtx, sentence, func(chunk []byte) error {
+						select {
+						case <-synthCtx.Done():
+							return synthCtx.Err()
+						case pcmChunkCh <- chunk:
+							return nil
+						}
+					}); err != nil {
+						synthErrCh <- err
+						return
+					}
+				}
+			}()
+
+			startedPCM := false
+			pacer := pcmPacer{bytesPerS: pcmBytesPerSec, prebufB: pcmPrebufferBytes}
+			defer func() {
+				cancelSynth()
+				<-synthDone
+				if startedPCM && sess != nil {
+					_ = sess.StopPlay()
+				}
+			}()
+
+			var sendErr error
+			for chunk := range pcmChunkCh {
+				if playCtx.Err() != nil {
+					sendErr = playCtx.Err()
+					cancelSynth()
+					break
+				}
+				if !startedPCM && sess != nil {
+					if err := sess.StartPlay(device.DefaultPlayConfig()); err != nil {
+						sendErr = err
+						cancelSynth()
+						break
+					}
+					startedPCM = true
+				}
+				if sess == nil {
+					sendErr = fmt.Errorf("device session is nil")
+					cancelSynth()
+					break
+				}
+				if err := pacer.send(playCtx, chunk, sess.SendPlayStream); err != nil {
+					sendErr = err
+					cancelSynth()
+					break
+				}
+			}
+
+			if sendErr != nil {
+				errCh <- sendErr
+				return
+			}
+			select {
+			case serr := <-synthErrCh:
+				if serr != nil {
+					errCh <- serr
+					return
+				}
+			default:
+			}
+			pacer.drain(playCtx, 750*time.Millisecond)
+			errCh <- nil
+		}()
+	} else {
+		go func() {
+			defer close(errCh)
+			firstLogged := false
+			for sentence := range sentenceCh {
+				if err := playCtx.Err(); err != nil {
+					errCh <- err
+					return
+				}
+				if !firstLogged {
+					firstLogged = true
+					log.Printf("🤖 [chat] ai (ttft=%dms): %s", time.Since(tStart).Milliseconds(), sentence)
+				} else {
+					log.Printf("🤖 [chat] ai: %s", sentence)
+				}
+				if err := playSentence(playCtx, sess, sentence); err != nil {
+					errCh <- err
+					return
+				}
+			}
+			errCh <- nil
+		}()
+	}
+
 	var fullReply strings.Builder
 	var sentenceBuf strings.Builder
 	prefixPlayed := false
+	firstClausePending := true
 
-	flushSentence := func(sentence string) error {
-		sentence = strings.TrimSpace(sentence)
+	enqueue := func(sentence string) error {
+		sentence = sanitizeForTTS(sentence)
 		if sentence == "" {
 			return nil
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+		firstClausePending = false
 		if !prefixPlayed {
 			prefixPlayed = true
 			if prefix := strings.TrimSpace(cfg.ReplyPrefix); prefix != "" {
 				log.Printf("🤖 [chat] prefix: %s", prefix)
-				if err := playSentence(ctx, sess, prefix); err != nil {
-					return err
+				select {
+				case <-playCtx.Done():
+					return playCtx.Err()
+				case perr, ok := <-errCh:
+					if !ok {
+						return fmt.Errorf("playback worker exited")
+					}
+					return perr
+				case sentenceCh <- prefix:
 				}
 			}
 		}
-		log.Printf("🤖 [chat] ai: %s", sentence)
-		return playSentence(ctx, sess, sentence)
+		select {
+		case <-playCtx.Done():
+			return playCtx.Err()
+		case perr, ok := <-errCh:
+			if !ok {
+				return fmt.Errorf("playback worker exited")
+			}
+			return perr
+		case sentenceCh <- sentence:
+			return nil
+		}
 	}
 
+	var recvErr error
 	for {
 		if err := ctx.Err(); err != nil {
-			return fullReply.String(), err
+			recvErr = err
+			cancelPlay()
+			break
 		}
 
 		chunk, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
-			if err := flushSentence(sentenceBuf.String()); err != nil {
-				return fullReply.String(), err
+			recvErr = enqueue(sentenceBuf.String())
+			if recvErr != nil {
+				cancelPlay()
 			}
 			break
 		}
 		if err != nil {
+			cancelPlay()
 			if ctx.Err() != nil {
-				return fullReply.String(), ctx.Err()
+				recvErr = ctx.Err()
+			} else {
+				recvErr = fmt.Errorf("stream recv: %w", err)
 			}
-			return fullReply.String(), fmt.Errorf("stream recv: %w", err)
+			break
 		}
 		if chunk.Content == "" {
 			continue
@@ -392,19 +570,160 @@ func (c *ChatSkill) streamAndPlay(
 		sentenceBuf.WriteString(chunk.Content)
 
 		for {
-			sentence, rest, ok := popSentence(sentenceBuf.String())
+			var sentence, rest string
+			var ok bool
+			if firstClausePending {
+				sentence, rest, ok = popFirstClause(sentenceBuf.String(), 6)
+			}
+			if !ok {
+				sentence, rest, ok = popSentence(sentenceBuf.String())
+			}
 			if !ok {
 				break
 			}
 			sentenceBuf.Reset()
 			sentenceBuf.WriteString(rest)
-			if err := flushSentence(sentence); err != nil {
-				return fullReply.String(), err
+			if recvErr = enqueue(sentence); recvErr != nil {
+				break
 			}
 		}
+		if recvErr != nil {
+			cancelPlay()
+			break
+		}
+	}
+	close(sentenceCh)
+
+	playErr := <-errCh
+	if recvErr != nil {
+		return fullReply.String(), recvErr
+	}
+	if playErr != nil {
+		return fullReply.String(), playErr
+	}
+
+	c.mu.RLock()
+	onDone := c.onReplyFinished
+	c.mu.RUnlock()
+	if onDone != nil {
+		onDone()
 	}
 
 	return fullReply.String(), nil
+}
+
+func popFirstClause(s string, minRunes int) (sentence, rest string, ok bool) {
+	runes := 0
+	for i, r := range s {
+		runes++
+		if runes >= minRunes && (r == '，' || r == '、' || r == '：' || r == ',') {
+			end := i + len(string(r))
+			return s[:end], s[end:], true
+		}
+		if isSentenceEnd(r) {
+			end := i + len(string(r))
+			return s[:end], s[end:], true
+		}
+	}
+	return "", s, false
+}
+
+const (
+	pcmBytesPerSec    = 48000 // 24kHz mono S16_LE
+	pcmPrebufferBytes = 28800 // 600ms (< half of LX06 64 KiB play_ring)
+)
+
+type pcmPacer struct {
+	start     time.Time
+	sentBytes int
+	bytesPerS int
+	prebufB   int
+}
+
+func (p *pcmPacer) send(ctx context.Context, chunk []byte, sendFn func([]byte) error) error {
+	if len(chunk) == 0 {
+		return nil
+	}
+	if p.bytesPerS <= 0 {
+		p.bytesPerS = pcmBytesPerSec
+	}
+	if p.start.IsZero() {
+		p.start = time.Now()
+	}
+	elapsed := time.Since(p.start).Seconds()
+	leadBytes := p.sentBytes - int(elapsed*float64(p.bytesPerS))
+	if leadBytes > p.prebufB {
+		waitDur := time.Duration(float64(leadBytes-p.prebufB) / float64(p.bytesPerS) * float64(time.Second))
+		if waitDur > 0 {
+			timer := time.NewTimer(waitDur)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	if err := sendFn(chunk); err != nil {
+		return err
+	}
+	p.sentBytes += len(chunk)
+	return nil
+}
+
+func (p *pcmPacer) drain(ctx context.Context, maxDrain time.Duration) {
+	if p.start.IsZero() || p.sentBytes <= 0 || ctx.Err() != nil {
+		return
+	}
+	bps := p.bytesPerS
+	if bps <= 0 {
+		bps = pcmBytesPerSec
+	}
+	remBytes := p.sentBytes - int(time.Since(p.start).Seconds()*float64(bps))
+	if remBytes <= 0 {
+		return
+	}
+	waitDur := time.Duration(float64(remBytes)/float64(bps)*float64(time.Second)) + 120*time.Millisecond
+	if waitDur > maxDrain {
+		waitDur = maxDrain
+	}
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
+// SpeakProactive speaks a proactive notification (e.g. scheduled reminder) through PCM TTS when enabled,
+// falling back to native device TTS.
+func (c *ChatSkill) SpeakProactive(ctx context.Context, sess *device.Session, text string) error {
+	text = sanitizeForTTS(text)
+	if text == "" {
+		return nil
+	}
+	if sess == nil {
+		return fmt.Errorf("device session is nil")
+	}
+	sess.SetAISpeaking(true)
+	defer sess.SetAISpeaking(false)
+
+	pcmTTS := c.pcmTTSSnapshot()
+	if pcmTTS == nil {
+		return playSentence(ctx, sess, text)
+	}
+	if err := sess.StartPlay(device.DefaultPlayConfig()); err != nil {
+		return err
+	}
+	defer func() { _ = sess.StopPlay() }()
+	pacer := pcmPacer{bytesPerS: pcmBytesPerSec, prebufB: pcmPrebufferBytes}
+	if err := pcmTTS.Synthesize24k(ctx, text, func(chunk []byte) error {
+		return pacer.send(ctx, chunk, sess.SendPlayStream)
+	}); err != nil {
+		return err
+	}
+	pacer.drain(ctx, 750*time.Millisecond)
+	return nil
 }
 
 func playSentence(ctx context.Context, sess *device.Session, text string) error {
@@ -434,6 +753,63 @@ func isSentenceEnd(r rune) bool {
 	default:
 		return false
 	}
+}
+
+var (
+	mdLinkRe        = regexp.MustCompile(`\[([^\]]+)\]\([^)]*\)`)
+	mdListPrefixRe  = regexp.MustCompile(`(?m)^\s*(?:[-*+>|]|\d+[.)、])\s+`)
+)
+
+func isEmojiOrSymbol(r rune) bool {
+	switch {
+	case r >= 0x1F000 && r <= 0x1FAFF:
+		return true
+	case r >= 0x2600 && r <= 0x27BF:
+		return true
+	case r >= 0x2300 && r <= 0x23FF:
+		return true
+	case r >= 0x2B00 && r <= 0x2BFF:
+		return true
+	case r >= 0xFE00 && r <= 0xFE0F:
+		return true
+	case r == 0x200D || r == 0x20E3:
+		return true
+	case r >= 0xE0020 && r <= 0xE007F:
+		return true
+	default:
+		return false
+	}
+}
+
+// sanitizeForTTS strips Markdown formatting, emoji/pictographs, and returns "" for symbol-only chunks.
+func sanitizeForTTS(s string) string {
+	s = mdLinkRe.ReplaceAllString(s, "$1")
+	s = mdListPrefixRe.ReplaceAllString(s, "")
+	var b strings.Builder
+	b.Grow(len(s))
+	hasContent := false
+	lastSpace := false
+	for _, r := range s {
+		if isEmojiOrSymbol(r) || r == '*' || r == '_' || r == '`' || r == '#' || r == '~' {
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if b.Len() > 0 && !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			hasContent = true
+		}
+		b.WriteRune(r)
+		lastSpace = false
+	}
+	if !hasContent {
+		return ""
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func (c *ChatSkill) buildMessages(ctx context.Context, cfg *gateway.Config, mem *memory.Store, speakerID, userText string) []provider.ChatMessage {

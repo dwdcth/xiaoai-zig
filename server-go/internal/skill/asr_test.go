@@ -1,0 +1,901 @@
+package skill
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"yinxiang/server-go/internal/device"
+	"yinxiang/server-go/internal/gateway"
+)
+
+func makePCMFrame(samples int, amp int16) []byte {
+	buf := make([]byte, samples*2)
+	for i := 0; i < samples; i++ {
+		v := amp
+		if i%2 == 1 {
+			v = -amp
+		}
+		binary.LittleEndian.PutUint16(buf[i*2:], uint16(v))
+	}
+	return buf
+}
+
+func TestASRSkillVADTranscribeAndDispatch(t *testing.T) {
+	var mu sync.Mutex
+	var gotModel, gotLang, gotAuth string
+	var gotWAVBytes []byte
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/transcriptions" || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		if err := r.ParseMultipartForm(8 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		f, _, err := r.FormFile("file")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		defer f.Close()
+		data, _ := io.ReadAll(f)
+
+		mu.Lock()
+		gotModel = r.FormValue("model")
+		gotLang = r.FormValue("language")
+		gotAuth = r.Header.Get("Authorization")
+		gotWAVBytes = data
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"text": "<|zh|><|NEUTRAL|><|Speech|>播放晴天。",
+		})
+	}))
+	defer srv.Close()
+
+	cfg := gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		APIKey:         "test-key",
+		Model:          "sensevoice",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.02,
+		SilenceMs:      240,
+		MinSpeechMs:    160,
+		MaxUtteranceMs: 5000,
+		PreRollMs:      160,
+		SampleRate:     16000,
+		SpeakerID:      "kid",
+	}
+
+	asr := NewASRSkill(cfg, "", srv.Client())
+	if asr.Name() != "asr" || asr.Priority() != 5 {
+		t.Fatalf("unexpected name/priority: %s/%d", asr.Name(), asr.Priority())
+	}
+	if strings.Join(asr.StreamTags(), ",") != "record" {
+		t.Fatalf("unexpected stream tags: %v", asr.StreamTags())
+	}
+
+	var gotEvents []gateway.Event
+	var evMu sync.Mutex
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		evMu.Lock()
+		gotEvents = append(gotEvents, ev)
+		evMu.Unlock()
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	// 80ms frames (1280 samples @ 16kHz): 2 silent pre-roll + 3 active + 3 silent trailing
+	silent := makePCMFrame(1280, 0)
+	loud := makePCMFrame(1280, 4000) // RMS ~0.12 >> 0.02
+	for _, f := range [][]byte{silent, silent, loud, loud, loud, silent, silent, silent} {
+		if err := asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil)); err != nil {
+			t.Fatalf("OnStream: %v", err)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		evMu.Lock()
+		n := len(gotEvents)
+		evMu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	evMu.Lock()
+	defer evMu.Unlock()
+	if len(gotEvents) != 1 {
+		t.Fatalf("expected 1 dispatched event, got %d", len(gotEvents))
+	}
+	parsed := device.ParseInstructionEvent(*gotEvents[0].Data)
+	if parsed.Text != "播放晴天。" || parsed.SpeakerID != "kid" {
+		t.Fatalf("unexpected parsed instruction: %+v", parsed)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotModel != "sensevoice" || gotLang != "zh" || gotAuth != "Bearer test-key" {
+		t.Fatalf("unexpected form/auth: model=%q lang=%q auth=%q", gotModel, gotLang, gotAuth)
+	}
+	if len(gotWAVBytes) <= 44 || string(gotWAVBytes[0:4]) != "RIFF" {
+		t.Fatalf("expected valid WAV upload, got %d bytes", len(gotWAVBytes))
+	}
+	// Expect 2 pre-roll + 3 active + 3 trailing = 8 * 2560 = 20480 PCM bytes + 44 header
+	wantLen := 44 + 8*2560
+	if len(gotWAVBytes) != wantLen {
+		t.Fatalf("unexpected WAV byte length: got %d, want %d", len(gotWAVBytes), wantLen)
+	}
+}
+
+func TestCleanTranscriptFiltersTagsAndPunctuation(t *testing.T) {
+	if got := cleanTranscript("<|zh|><|nospeech|><|BGM|> 。。。 "); got != "" {
+		t.Fatalf("expected empty for tag+punct only, got %q", got)
+	}
+	if got := cleanTranscript("<|zh|><|HAPPY|>你好世界！"); got != "你好世界！" {
+		t.Fatalf("unexpected cleaned text: %q", got)
+	}
+}
+
+func TestASRSkillBargeInInterruptsAISpeakingAndTranscribes(t *testing.T) {
+	var mu sync.Mutex
+	var gotText string
+	var bargeInCalls int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"text": "换个故事。",
+		})
+	}))
+	defer srv.Close()
+
+	cfg := gateway.ASRConfig{
+		Enabled:             true,
+		BaseURL:             srv.URL,
+		Model:               "sensevoice",
+		Language:            "zh",
+		TimeoutSec:          5,
+		RMSThreshold:        0.02,
+		SilenceMs:           240,
+		MinSpeechMs:         160,
+		MaxUtteranceMs:      5000,
+		PreRollMs:           160,
+		SampleRate:          16000,
+		SpeakerID:           "default",
+		WakeWindowSec:       25,
+		KwsSuppressMs:       0,
+		BargeInEnabled:      true,
+		BargeInRMSThreshold: 0.06,
+		BargeInMinSpeechMs:  160,
+	}
+
+	asr := NewASRSkill(cfg, "", srv.Client())
+	sess := device.NewSession(nil)
+	sess.SetAISpeaking(true)
+
+	asr.SetBargeInHandler(func(s *device.Session) {
+		mu.Lock()
+		bargeInCalls++
+		mu.Unlock()
+		s.SetAISpeaking(false)
+	})
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		parsed := device.ParseInstructionEvent(*ev.Data)
+		mu.Lock()
+		gotText = parsed.Text
+		mu.Unlock()
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	// 80ms frames: soft echo (amp=1000, RMS ~0.03) must NOT barge in; loud user speech (amp=4000, RMS ~0.12) must.
+	soft := makePCMFrame(1280, 1000)
+	loud := makePCMFrame(1280, 4000)
+	silent := makePCMFrame(1280, 0)
+
+	for _, f := range [][]byte{soft, soft, loud} {
+		if err := asr.OnStream(ctx, sess, gateway.NewStream("record", f, nil)); err != nil {
+			t.Fatalf("OnStream: %v", err)
+		}
+	}
+	mu.Lock()
+	if bargeInCalls != 0 {
+		mu.Unlock()
+		t.Fatalf("expected no barge-in yet, got %d", bargeInCalls)
+	}
+	mu.Unlock()
+
+	// Second loud frame reaches 160ms barge-in threshold -> triggers callback & clears AISpeaking.
+	for _, f := range [][]byte{loud, loud, silent, silent, silent} {
+		if err := asr.OnStream(ctx, sess, gateway.NewStream("record", f, nil)); err != nil {
+			t.Fatalf("OnStream: %v", err)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		txt := gotText
+		mu.Unlock()
+		if txt != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if bargeInCalls != 1 {
+		t.Fatalf("expected 1 barge-in call, got %d", bargeInCalls)
+	}
+	if gotText != "换个故事。" {
+		t.Fatalf("expected barge-in utterance transcribed, got %q", gotText)
+	}
+}
+
+func TestASRSkillWakeWindowGatesIdleChatter(t *testing.T) {
+	var mu sync.Mutex
+	var calls int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"text": "你好。",
+		})
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+
+	cfg := gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		Model:          "sensevoice",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.02,
+		SilenceMs:      240,
+		MinSpeechMs:    160,
+		MaxUtteranceMs: 5000,
+		PreRollMs:      160,
+		SampleRate:     16000,
+		WakeWindowSec:  25,
+		KwsSuppressMs:  0,
+	}
+
+	asr := NewASRSkill(cfg, "", srv.Client())
+	asr.nowFunc = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	var gotEvents int
+	var evMu sync.Mutex
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, _ gateway.Event) error {
+		evMu.Lock()
+		gotEvents++
+		evMu.Unlock()
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	loud := makePCMFrame(1280, 4000)
+	silent := makePCMFrame(1280, 0)
+
+	// Before kws, wake window is closed -> chatter must be ignored.
+	for _, f := range [][]byte{loud, loud, loud, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+	}
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	if calls != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 ASR calls before wake window, got %d", calls)
+	}
+	mu.Unlock()
+
+	// Open wake window via kws -> utterance is transcribed.
+	if _, err := asr.OnEvent(ctx, nil, gateway.NewEvent("kws", nil)); err != nil {
+		t.Fatalf("OnEvent kws: %v", err)
+	}
+	for _, f := range [][]byte{loud, loud, loud, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		evMu.Lock()
+		n := gotEvents
+		evMu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	evMu.Lock()
+	if gotEvents != 1 {
+		evMu.Unlock()
+		t.Fatalf("expected 1 dispatched event inside wake window, got %d", gotEvents)
+	}
+	evMu.Unlock()
+
+	// Advance clock past 25s -> wake window closes again.
+	nowMu.Lock()
+	now = now.Add(26 * time.Second)
+	nowMu.Unlock()
+	for _, f := range [][]byte{loud, loud, loud, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+	}
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("expected chatter ignored after wake window expiry, got %d calls", calls)
+	}
+}
+
+func TestASRSkillBargeInDoesNotDeadlockReadLoop(t *testing.T) {
+	rpc := gateway.NewRPC()
+	handlers := gateway.NewMessageHandlers(rpc)
+	defer handlers.Close()
+	mgr := gateway.NewMessageManager(rpc, handlers)
+	sess := device.NewSession(mgr)
+	sess.Attach()
+
+	stopSent := make(chan string, 1)
+	rpc.Init(func(req gateway.Request) error {
+		if req.Command == "stop_tts" {
+			// Deliberately DO NOT reply inline: mimics the real WS read loop where
+			// Response can only arrive after DispatchBinary returns.
+			stopSent <- req.ID
+		}
+		return nil
+	})
+
+	chat := NewChatSkill(gateway.DefaultConfig(), &fakeLLM{chunks: []string{"你好"}}, "m")
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:             true,
+		BaseURL:             "http://127.0.0.1:1",
+		RMSThreshold:        0.02,
+		SilenceMs:           240,
+		MinSpeechMs:         160,
+		MaxUtteranceMs:      5000,
+		PreRollMs:           160,
+		SampleRate:          16000,
+		KwsSuppressMs:       0,
+		BargeInEnabled:      true,
+		BargeInRMSThreshold: 0.06,
+		BargeInMinSpeechMs:  160,
+	}, "", http.DefaultClient)
+	asr.SetBargeInHandler(chat.InterruptAsync)
+	sess.SetAISpeaking(true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	// Attach ASRSkill through handlers just like production MessageManager.ProcessMessages().
+	handlers.SetStreamHandler(func(st gateway.Stream) error {
+		return asr.OnStream(ctx, sess, st)
+	})
+
+	loud := makePCMFrame(1280, 4000) // 80ms frame; 2 frames = 160ms barge-in threshold
+	raw := append([]byte{0x01}, loud...)
+	start := time.Now()
+	if err := handlers.DispatchBinary(raw); err != nil {
+		t.Fatalf("DispatchBinary 1: %v", err)
+	}
+	if err := handlers.DispatchBinary(raw); err != nil {
+		t.Fatalf("DispatchBinary 2: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed >= 50*time.Millisecond {
+		t.Fatalf("DispatchBinary blocked for %v (read-loop deadlock regression)", elapsed)
+	}
+
+	select {
+	case reqID := <-stopSent:
+		resp := gateway.SuccessResponse()
+		resp.ID = reqID
+		rpc.OnResponse(resp)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for async stop_tts RPC")
+	}
+}
+
+func TestASRSkillKwsSpeakerPropagationAndDynamicTail(t *testing.T) {
+	var mu sync.Mutex
+	var gotWAV []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseMultipartForm(8 << 20)
+		f, _, _ := r.FormFile("file")
+		defer f.Close()
+		data, _ := io.ReadAll(f)
+		mu.Lock()
+		gotWAV = data
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": "帮我关灯。"})
+	}))
+	defer srv.Close()
+
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		Model:          "sensevoice",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.02,
+		SilenceMs:      750, // Dynamic tail should cut to 450ms after >=400ms clean speech.
+		MinSpeechMs:    160,
+		MaxUtteranceMs: 5000,
+		PreRollMs:      160,
+		SampleRate:     16000,
+		SpeakerID:      "default",
+		KwsSuppressMs:  0,
+	}, "", srv.Client())
+
+	gotSpeaker := make(chan string, 1)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		parsed := device.ParseInstructionEvent(*ev.Data)
+		gotSpeaker <- parsed.SpeakerID
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	kwsData := json.RawMessage(`{"Type":"Keyword","Keyword":"小智小智","speaker_id":"mom","speaker_group":"adult_female"}`)
+	if _, err := asr.OnEvent(ctx, nil, gateway.NewEvent("kws", &kwsData)); err != nil {
+		t.Fatalf("OnEvent kws: %v", err)
+	}
+
+	// 6 x 80ms loud (480ms, RMS ~0.12 >> 0.05) + 6 x 80ms quiet (480ms >= 450ms fast tail, < 750ms base).
+	loud := makePCMFrame(1280, 4000)
+	silent := makePCMFrame(1280, 0)
+	for _, f := range [][]byte{loud, loud, loud, loud, loud, loud, silent, silent, silent, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+	}
+
+	select {
+	case spk := <-gotSpeaker:
+		if spk != "mom" {
+			t.Fatalf("expected speaker_id mom from kws event, got %q", spk)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected dynamic tail silence (450ms) to emit utterance before 750ms")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotWAV) <= 44 || string(gotWAV[:4]) != "RIFF" {
+		t.Fatalf("expected valid WAV from pooled multipart writer, got %d bytes", len(gotWAV))
+	}
+}
+
+func TestPCMRingAndNPUBucket(t *testing.T) {
+	var r pcmRing
+	r.ensureCap(6)
+	r.write([]byte{1, 2, 3, 4})
+	r.write([]byte{5, 6, 7, 8}) // wraps around -> [3,4,5,6,7,8]
+	got := r.dumpTo(nil)
+	want := []byte{3, 4, 5, 6, 7, 8}
+	if len(got) != len(want) {
+		t.Fatalf("ring len=%d want=%d (%v)", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ring[%d]=%d want=%d (%v)", i, got[i], want[i], got)
+		}
+	}
+
+	p5, b5 := padPCMForNPUBucket(make([]byte, 32000), 16000)
+	if b5 != "5s" || len(p5) != 5*32000 {
+		t.Fatalf("expected 5s bucket (160000B), got %s (%dB)", b5, len(p5))
+	}
+	p10, b10 := padPCMForNPUBucket(make([]byte, 6*32000), 16000)
+	if b10 != "10s" || len(p10) != 10*32000 {
+		t.Fatalf("expected 10s bucket (320000B), got %s (%dB)", b10, len(p10))
+	}
+	pCPU, bCPU := padPCMForNPUBucket(make([]byte, 12*32000), 16000)
+	if bCPU != "cpu" || len(pCPU) != 12*32000 {
+		t.Fatalf("expected cpu fallback untouched, got %s (%dB)", bCPU, len(pCPU))
+	}
+}
+
+func TestASRSkillBargeInSurvivesLaggingPlayingAndEmitsWhileAISpeaking(t *testing.T) {
+	var mu sync.Mutex
+	var gotText string
+	var bargeInCalls int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": "停。"})
+	}))
+	defer srv.Close()
+
+	cfg := gateway.ASRConfig{
+		Enabled:             true,
+		BaseURL:             srv.URL,
+		Model:               "sensevoice",
+		Language:            "zh",
+		TimeoutSec:          5,
+		RMSThreshold:        0.02,
+		SilenceMs:           240,
+		MinSpeechMs:         250, // Deliberately > BargeInMinSpeechMs (240) to test short barge-in word emission.
+		MaxUtteranceMs:      5000,
+		PreRollMs:           160,
+		SampleRate:          16000,
+		SpeakerID:           "default",
+		WakeWindowSec:       25,
+		KwsSuppressMs:       0,
+		BargeInEnabled:      true,
+		BargeInRMSThreshold: 0.06,
+		BargeInMinSpeechMs:  240,
+	}
+
+	asr := NewASRSkill(cfg, "", srv.Client())
+	sess := device.NewSession(nil)
+	sess.SetAISpeaking(true)
+	// Simulate speaker still reporting "playing" after InterruptAsync clears AISpeaking.
+	sess.UpdateStatus(`"Playing"`)
+
+	asr.SetBargeInHandler(func(_ *device.Session) {
+		mu.Lock()
+		bargeInCalls++
+		mu.Unlock()
+		// Intentionally keep AISpeaking(true) to prove tail silence emission still works while stopping.
+	})
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		parsed := device.ParseInstructionEvent(*ev.Data)
+		mu.Lock()
+		gotText = parsed.Text
+		mu.Unlock()
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	loud := makePCMFrame(1280, 4000) // 80ms frame
+	silent := makePCMFrame(1280, 0)
+
+	// 3 loud frames = 240ms -> triggers barge-in.
+	for _, f := range [][]byte{loud, loud, loud} {
+		if err := asr.OnStream(ctx, sess, gateway.NewStream("record", f, nil)); err != nil {
+			t.Fatalf("OnStream loud: %v", err)
+		}
+	}
+
+	// Lagging "Playing" status event must NOT wipe the in-flight barge-in utterance.
+	playingData := json.RawMessage(`"Playing"`)
+	if _, err := asr.OnEvent(ctx, sess, gateway.NewEvent("playing", &playingData)); err != nil {
+		t.Fatalf("OnEvent playing: %v", err)
+	}
+
+	// Also verify switching AISpeaking(false) while sess.Status() is still "playing" preserves barge-in buffer.
+	_ = asr.OnStream(ctx, sess, gateway.NewStream("record", silent, nil))
+	sess.SetAISpeaking(false)
+	_ = asr.OnStream(ctx, sess, gateway.NewStream("record", silent, nil))
+	// Flip back or keep silence to hit 240ms silenceMs while AISpeaking=true -> test direct emission path first:
+	sess.SetAISpeaking(true)
+	_ = asr.OnStream(ctx, sess, gateway.NewStream("record", silent, nil))
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		txt := gotText
+		mu.Unlock()
+		if txt != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if bargeInCalls != 1 {
+		t.Fatalf("expected 1 barge-in call, got %d", bargeInCalls)
+	}
+	if gotText != "停。" {
+		t.Fatalf("expected short barge-in utterance emitted, got %q", gotText)
+	}
+}
+
+func TestASRSkillKwsSuppressUsesWallClock(t *testing.T) {
+	var mu sync.Mutex
+	var gotText string
+	var gotBytes int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseMultipartForm(8 << 20)
+		f, _, _ := r.FormFile("file")
+		defer f.Close()
+		data, _ := io.ReadAll(f)
+		mu.Lock()
+		gotBytes = len(data)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": "给我讲个笑话。"})
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	cfg := gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		Model:          "sensevoice",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.02,
+		SilenceMs:      240,
+		MinSpeechMs:    160,
+		MaxUtteranceMs: 5000,
+		PreRollMs:      0,
+		SampleRate:     16000,
+		SpeakerID:      "default",
+		WakeWindowSec:  25,
+		KwsSuppressMs:  600,
+	}
+
+	asr := NewASRSkill(cfg, "", srv.Client())
+	asr.nowFunc = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		parsed := device.ParseInstructionEvent(*ev.Data)
+		mu.Lock()
+		gotText = parsed.Text
+		mu.Unlock()
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	if _, err := asr.OnEvent(ctx, nil, gateway.NewEvent("kws", nil)); err != nil {
+		t.Fatalf("OnEvent kws: %v", err)
+	}
+
+	// Simulate LX06 suppressing uplink frames during local "我在" playback (~650ms with zero frames).
+	advance(650 * time.Millisecond)
+
+	// First spoken frame must NOT be swallowed by KwsSuppressMs.
+	loud := makePCMFrame(1280, 4000) // 80ms = 2560B
+	silent := makePCMFrame(1280, 0)
+	for _, f := range [][]byte{loud, loud, loud, silent, silent, silent} {
+		if err := asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil)); err != nil {
+			t.Fatalf("OnStream: %v", err)
+		}
+		advance(80 * time.Millisecond)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		txt := gotText
+		mu.Unlock()
+		if txt != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotText != "给我讲个笑话。" {
+		t.Fatalf("expected full utterance after wall-clock suppress elapsed, got %q", gotText)
+	}
+	wantLen := 44 + 6*2560
+	if gotBytes != wantLen {
+		t.Fatalf("expected all 6 frames (%dB WAV) preserved, got %dB", wantLen, gotBytes)
+	}
+}
+
+func TestASRSkillHysteresisHoldsWeakMidSyllables(t *testing.T) {
+	var mu sync.Mutex
+	var gotBytes int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseMultipartForm(8 << 20)
+		f, _, _ := r.FormFile("file")
+		defer f.Close()
+		data, _ := io.ReadAll(f)
+		mu.Lock()
+		gotBytes = len(data)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": "给我讲个笑话。"})
+	}))
+	defer srv.Close()
+
+	cfg := gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		Model:          "sensevoice",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.04, // onset >= 0.04, hold >= 0.022
+		SilenceMs:      240,
+		MinSpeechMs:    160,
+		MaxUtteranceMs: 5000,
+		PreRollMs:      0,
+		SampleRate:     16000,
+		SpeakerID:      "default",
+		KwsSuppressMs:  0,
+	}
+
+	asr := NewASRSkill(cfg, "", srv.Client())
+	gotCh := make(chan string, 1)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		gotCh <- device.ParseInstructionEvent(*ev.Data).Text
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	// RMS ~0.028 (amp=920, 0.70x threshold): must NOT start speech on its own.
+	mid := makePCMFrame(1280, 920)
+	// RMS ~0.060 (amp=1966, 1.50x threshold): starts speech.
+	loud := makePCMFrame(1280, 1966)
+	silent := makePCMFrame(1280, 0)
+
+	for _, f := range [][]byte{mid, mid, mid, mid} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+	}
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case txt := <-gotCh:
+		t.Fatalf("mid-level frame below onset threshold must not trigger speech, got %q", txt)
+	default:
+	}
+
+	// Onset (1 loud) + 3 mid-syllable frames (would have ended speech without hysteresis) + 1 loud + 3 silent = 8 frames.
+	for _, f := range [][]byte{loud, mid, mid, mid, loud, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+	}
+	select {
+	case txt := <-gotCh:
+		if txt != "给我讲个笑话。" {
+			t.Fatalf("unexpected transcript: %q", txt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for single unbroken utterance")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantLen := 44 + 8*2560
+	if gotBytes != wantLen {
+		t.Fatalf("expected single 8-frame utterance (%dB WAV) held across weak mid-syllables, got %dB", wantLen, gotBytes)
+	}
+}
+
+func TestASRSkillTrimsExcessTrailingSilence(t *testing.T) {
+	var mu sync.Mutex
+	var gotBytes int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseMultipartForm(8 << 20)
+		f, _, _ := r.FormFile("file")
+		defer f.Close()
+		data, _ := io.ReadAll(f)
+		mu.Lock()
+		gotBytes = len(data)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": "测试裁剪。"})
+	}))
+	defer srv.Close()
+
+	cfg := gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		Model:          "sensevoice",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.02,
+		SilenceMs:      480, // >=320 => excess trailing silence past 160ms is trimmed
+		MinSpeechMs:    160,
+		MaxUtteranceMs: 5000,
+		PreRollMs:      0,
+		SampleRate:     16000,
+		SpeakerID:      "default",
+		KwsSuppressMs:  0,
+	}
+
+	asr := NewASRSkill(cfg, "", srv.Client())
+	done := make(chan string, 1)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		done <- device.ParseInstructionEvent(*ev.Data).Text
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	loud := makePCMFrame(1280, 4000) // 80ms = 2560B
+	silent := makePCMFrame(1280, 0)
+	// 3 loud (240ms) + 6 silent (480ms) => trim 320ms => keep 240ms + 160ms = 400ms (5 frames = 12800B)
+	for _, f := range [][]byte{loud, loud, loud, silent, silent, silent, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for trimmed ASR utterance")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantLen := 44 + 5*2560
+	if gotBytes != wantLen {
+		t.Fatalf("expected trimmed 5-frame WAV (%dB), got %dB", wantLen, gotBytes)
+	}
+}

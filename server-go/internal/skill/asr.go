@@ -1,0 +1,904 @@
+package skill
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"mime/multipart"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"yinxiang/server-go/internal/device"
+	"yinxiang/server-go/internal/gateway"
+	"yinxiang/server-go/internal/httpx"
+)
+
+const (
+	maxASRResponseBytes  = 1 << 20 // 1 MiB
+	maxASRPoolBufBytes   = 2 << 20 // 2 MiB cap before returning pooled multipart buffers
+	asrQueueDepth        = 4
+)
+
+var asrMultipartPool = sync.Pool{
+	New: func() any { return bytes.NewBuffer(make([]byte, 0, 256<<10)) },
+}
+
+type pcmRing struct {
+	buf  []byte
+	pos  int
+	full bool
+}
+
+func (r *pcmRing) ensureCap(n int) {
+	if n <= 0 {
+		r.buf = nil
+		r.pos = 0
+		r.full = false
+		return
+	}
+	if len(r.buf) != n {
+		r.buf = make([]byte, n)
+		r.pos = 0
+		r.full = false
+	}
+}
+
+func (r *pcmRing) write(p []byte) {
+	capN := len(r.buf)
+	if capN == 0 || len(p) == 0 {
+		return
+	}
+	if len(p) >= capN {
+		copy(r.buf, p[len(p)-capN:])
+		r.pos = 0
+		r.full = true
+		return
+	}
+	first := copy(r.buf[r.pos:], p)
+	if first < len(p) {
+		r.pos = copy(r.buf, p[first:])
+		r.full = true
+	} else {
+		r.pos += first
+		if r.pos == capN {
+			r.pos = 0
+			r.full = true
+		}
+	}
+}
+
+func (r *pcmRing) dumpTo(dst []byte) []byte {
+	if len(r.buf) == 0 {
+		return dst
+	}
+	if !r.full {
+		return append(dst, r.buf[:r.pos]...)
+	}
+	dst = append(dst, r.buf[r.pos:]...)
+	return append(dst, r.buf[:r.pos]...)
+}
+
+func (r *pcmRing) reset() {
+	r.pos = 0
+	r.full = false
+}
+
+// EventDispatcher forwards synthesized instruction events back into the skill Router.
+type EventDispatcher func(ctx context.Context, sess *device.Session, event gateway.Event) error
+
+// BargeInHandler interrupts an active AI reply when the user starts speaking over it.
+type BargeInHandler func(sess *device.Session)
+
+type asrJob struct {
+	sess      *device.Session
+	pcm       []byte
+	cfg       gateway.ASRConfig
+	speakerID string
+	peakRMS   float64
+}
+
+type finishResult struct {
+	emit            []byte
+	speakerID       string
+	peakRMS         float64
+	droppedSpeechMs int
+	droppedTotalMs  int
+}
+
+// ASRSkill consumes binary "record" PCM streams from the speaker, segments utterances
+// with a lightweight energy VAD (plus pre-roll buffer), calls an OpenAI-compatible
+// POST /v1/audio/transcriptions endpoint (e.g. audio.cpp SenseVoice-Small on fold6-debian),
+// and dispatches final SpeechRecognizer instruction events back into the Router.
+type ASRSkill struct {
+	mu         sync.RWMutex
+	cfg        gateway.ASRConfig
+	proxy      string
+	httpClient *http.Client
+	ownClient  bool
+	dispatch   EventDispatcher
+	onBargeIn  BargeInHandler
+	nowFunc    func() time.Time
+
+	vadMu           sync.Mutex
+	inSpeech        bool
+	preRoll         pcmRing
+	uttBuf          []byte
+	speechMs        int
+	silenceMs       int
+	totalMs         int
+	bargeInMs       int
+	bargeInActive   bool
+	lastBargeIn     time.Time
+	peakRMS         float64
+	activeSpeakerID string
+	wakeUntil       time.Time
+	lastSess        *device.Session
+	suppressUntil   time.Time // wall-clock guard after wake prompt / KWS transition
+
+	jobs   chan asrJob
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// NewASRSkill creates an ASRSkill. Pass a nil client to construct one with proxy and ResponseHeaderTimeout.
+func NewASRSkill(cfg gateway.ASRConfig, proxy string, client *http.Client) *ASRSkill {
+	s := &ASRSkill{
+		cfg:        normalizeASRConfig(cfg),
+		proxy:      proxy,
+		httpClient: client,
+		ownClient:  client == nil,
+		nowFunc:    time.Now,
+		jobs:       make(chan asrJob, asrQueueDepth),
+	}
+	if client == nil {
+		if c, err := buildASRClient(s.cfg, proxy); err == nil {
+			s.httpClient = c
+		} else {
+			log.Printf("⚠️ [asr] init http client failed: %v", err)
+		}
+	}
+	return s
+}
+
+func normalizeASRConfig(cfg gateway.ASRConfig) gateway.ASRConfig {
+	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+	if cfg.Model == "" {
+		cfg.Model = "sensevoice"
+	}
+	if cfg.Language == "" {
+		cfg.Language = "zh"
+	}
+	if cfg.TimeoutSec <= 0 {
+		cfg.TimeoutSec = 15
+	}
+	if cfg.RMSThreshold <= 0 {
+		cfg.RMSThreshold = 0.015
+	}
+	if cfg.SilenceMs <= 0 {
+		cfg.SilenceMs = 750
+	}
+	if cfg.MinSpeechMs <= 0 {
+		cfg.MinSpeechMs = 250
+	}
+	if cfg.MaxUtteranceMs <= 0 {
+		cfg.MaxUtteranceMs = 15000
+	}
+	if cfg.PreRollMs < 0 {
+		cfg.PreRollMs = 280
+	}
+	if cfg.SampleRate <= 0 {
+		cfg.SampleRate = 16000
+	}
+	if cfg.SpeakerID == "" {
+		cfg.SpeakerID = "default"
+	}
+	if cfg.KwsSuppressMs < 0 {
+		cfg.KwsSuppressMs = 600
+	}
+	if cfg.BargeInRMSThreshold <= 0 {
+		cfg.BargeInRMSThreshold = 0.06
+	}
+	if cfg.BargeInMinSpeechMs <= 0 {
+		cfg.BargeInMinSpeechMs = 240
+	}
+	return cfg
+}
+
+func buildASRClient(cfg gateway.ASRConfig, proxy string) (*http.Client, error) {
+	return httpx.NewClient(httpx.ClientOptions{
+		Proxy:                 proxy,
+		ResponseHeaderTimeout: time.Duration(cfg.TimeoutSec) * time.Second,
+	})
+}
+
+// Name returns "asr".
+func (s *ASRSkill) Name() string { return "asr" }
+
+// Priority returns 5 so ASR observes playing/kws before domain skills without consuming them.
+func (s *ASRSkill) Priority() int { return 5 }
+
+// StreamTags restricts OnStream delivery strictly to "record" frames.
+func (s *ASRSkill) StreamTags() []string { return []string{"record"} }
+
+// SetDispatcher wires the callback used to inject transcribed instruction events into the Router.
+func (s *ASRSkill) SetDispatcher(fn EventDispatcher) {
+	s.mu.Lock()
+	s.dispatch = fn
+	s.mu.Unlock()
+}
+
+// SetBargeInHandler wires the callback fired when user speech exceeds barge-in thresholds during AI TTS playback.
+func (s *ASRSkill) SetBargeInHandler(fn BargeInHandler) {
+	s.mu.Lock()
+	s.onBargeIn = fn
+	s.mu.Unlock()
+}
+
+// ExtendWakeWindow extends the active conversation wake window after an AI reply finishes.
+func (s *ASRSkill) ExtendWakeWindow() {
+	s.mu.RLock()
+	winSec := s.cfg.WakeWindowSec
+	nowFn := s.nowFunc
+	s.mu.RUnlock()
+	if winSec <= 0 {
+		return
+	}
+	now := time.Now()
+	if nowFn != nil {
+		now = nowFn()
+	}
+	s.vadMu.Lock()
+	s.wakeUntil = now.Add(time.Duration(winSec) * time.Second)
+	s.vadMu.Unlock()
+}
+
+func (s *ASRSkill) now() time.Time {
+	s.mu.RLock()
+	fn := s.nowFunc
+	s.mu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+// Start launches the single serialized transcription worker goroutine.
+func (s *ASRSkill) Start(ctx context.Context) error {
+	s.mu.Lock()
+	if s.cancel != nil {
+		s.mu.Unlock()
+		return nil
+	}
+	wctx, cancel := context.WithCancel(ctx)
+	s.ctx = wctx
+	s.cancel = cancel
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	go func() {
+		defer s.wg.Done()
+		for {
+			select {
+			case <-wctx.Done():
+				return
+			case job := <-s.jobs:
+				s.processJob(wctx, job)
+			}
+		}
+	}()
+	return nil
+}
+
+// Shutdown stops the transcription worker and waits for any in-flight HTTP call to exit.
+func (s *ASRSkill) Shutdown() error {
+	s.mu.Lock()
+	cancel := s.cancel
+	s.cancel = nil
+	client := s.httpClient
+	own := s.ownClient
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	s.wg.Wait()
+	if own && client != nil {
+		client.CloseIdleConnections()
+	}
+	s.clearSuppress()
+	s.resetVAD()
+	return nil
+}
+
+// ReloadConfig hot-reloads ASR settings and rebuilds the HTTP client when timeout/proxy change.
+func (s *ASRSkill) ReloadConfig(cfg *gateway.Config) error {
+	if cfg == nil {
+		return nil
+	}
+	next := normalizeASRConfig(cfg.ASR)
+	s.mu.Lock()
+	old := s.cfg
+	oldProxy := s.proxy
+	own := s.ownClient
+	s.cfg = next
+	s.proxy = cfg.Proxy
+	needClient := own && (s.httpClient == nil || old.TimeoutSec != next.TimeoutSec || oldProxy != cfg.Proxy)
+	s.mu.Unlock()
+
+	if needClient {
+		client, err := buildASRClient(next, cfg.Proxy)
+		if err != nil {
+			return err
+		}
+		s.mu.Lock()
+		prev := s.httpClient
+		s.httpClient = client
+		s.mu.Unlock()
+		if prev != nil {
+			prev.CloseIdleConnections()
+		}
+	}
+	if !next.Enabled {
+		s.clearSuppress()
+		s.resetVAD()
+	}
+	return nil
+}
+
+// OnEvent never short-circuits other skills; it resets VAD state and manages the wake window on kws.
+func (s *ASRSkill) OnEvent(_ context.Context, _ *device.Session, event gateway.Event) (bool, error) {
+	switch event.Event {
+	case "kws":
+		s.mu.RLock()
+		cfg := s.cfg
+		s.mu.RUnlock()
+		var kwsPayload struct {
+			SpeakerID    string `json:"speaker_id"`
+			SpeakerGroup string `json:"speaker_group"`
+		}
+		if event.Data != nil {
+			_ = json.Unmarshal(*event.Data, &kwsPayload)
+		}
+		now := s.now()
+		s.vadMu.Lock()
+		if spk := strings.TrimSpace(kwsPayload.SpeakerID); spk != "" {
+			s.activeSpeakerID = spk
+		} else {
+			s.activeSpeakerID = cfg.SpeakerID
+		}
+		s.inSpeech = false
+		s.preRoll.reset()
+		s.uttBuf = s.uttBuf[:0]
+		s.speechMs = 0
+		s.silenceMs = 0
+		s.totalMs = 0
+		s.bargeInMs = 0
+		s.bargeInActive = false
+		s.lastBargeIn = time.Time{}
+		s.peakRMS = 0
+		if cfg.KwsSuppressMs > 0 {
+			s.suppressUntil = now.Add(time.Duration(cfg.KwsSuppressMs) * time.Millisecond)
+		} else {
+			s.suppressUntil = time.Time{}
+		}
+		if cfg.WakeWindowSec > 0 {
+			s.wakeUntil = now.Add(time.Duration(cfg.WakeWindowSec) * time.Second)
+		}
+		s.vadMu.Unlock()
+		if cfg.WakeWindowSec > 0 {
+			log.Printf("👂 [asr] wake window opened (%ds, suppress=%dms, speaker=%s)", cfg.WakeWindowSec, cfg.KwsSuppressMs, firstNonEmptyStr(kwsPayload.SpeakerID, cfg.SpeakerID))
+		}
+	case "playing":
+		if event.Data != nil && strings.Contains(string(*event.Data), "Playing") {
+			now := s.now()
+			s.vadMu.Lock()
+			recentlyBargedIn := s.bargeInActive || (!s.lastBargeIn.IsZero() && now.Sub(s.lastBargeIn) < 800*time.Millisecond)
+			s.vadMu.Unlock()
+			if !recentlyBargedIn {
+				s.resetVAD()
+			}
+		}
+	}
+	return false, nil
+}
+
+// Stop resets buffered audio when the speaker disconnects.
+func (s *ASRSkill) Stop() {
+	s.clearSuppress()
+	s.resetVAD()
+}
+
+func (s *ASRSkill) clearSuppress() {
+	s.vadMu.Lock()
+	s.suppressUntil = time.Time{}
+	s.vadMu.Unlock()
+}
+
+func (s *ASRSkill) resetVAD() {
+	s.vadMu.Lock()
+	s.inSpeech = false
+	s.preRoll.reset()
+	s.uttBuf = s.uttBuf[:0]
+	s.speechMs = 0
+	s.silenceMs = 0
+	s.totalMs = 0
+	s.bargeInMs = 0
+	s.bargeInActive = false
+	s.peakRMS = 0
+	s.vadMu.Unlock()
+}
+
+func (s *ASRSkill) maybeFinishUtteranceLocked(cfg gateway.ASRConfig, rms float64, now time.Time) finishResult {
+	// Two-stage dynamic tail silence: cut cleanly after speech drops below 12% of peak RMS.
+	effectiveSilenceMs := cfg.SilenceMs
+	if s.speechMs >= 400 && s.peakRMS >= cfg.RMSThreshold*2.5 && rms < math.Max(0.006, s.peakRMS*0.12) {
+		fast := (cfg.SilenceMs * 3) / 5
+		if fast < 320 {
+			fast = 320
+		}
+		if fast < effectiveSilenceMs {
+			effectiveSilenceMs = fast
+		}
+	}
+	if s.silenceMs < effectiveSilenceMs && s.totalMs < cfg.MaxUtteranceMs {
+		return finishResult{}
+	}
+	minSpeech := cfg.MinSpeechMs
+	if s.bargeInActive && cfg.BargeInMinSpeechMs > 0 && cfg.BargeInMinSpeechMs < minSpeech {
+		minSpeech = cfg.BargeInMinSpeechMs
+	}
+	var res finishResult
+	res.peakRMS = s.peakRMS
+	if s.speechMs >= minSpeech {
+		payload := s.uttBuf
+		// R3-3: trim excess trailing silence beyond 160ms when SilenceMs >= 320 to save ~35% SenseVoice frames.
+		if cfg.SilenceMs >= 320 && s.silenceMs > 160 {
+			trimMs := s.silenceMs - 160
+			trimBytes := ((cfg.SampleRate * 2 * trimMs) / 1000) &^ 1
+			minKeepBytes := ((cfg.SampleRate * 2 * 200) / 1000) &^ 1
+			if len(payload)-trimBytes >= minKeepBytes {
+				payload = payload[:len(payload)-trimBytes]
+			}
+		}
+		res.emit = make([]byte, len(payload))
+		copy(res.emit, payload)
+		res.speakerID = firstNonEmptyStr(s.activeSpeakerID, cfg.SpeakerID)
+		if cfg.WakeWindowSec > 0 {
+			s.wakeUntil = now.Add(time.Duration(cfg.WakeWindowSec) * time.Second)
+		}
+	} else if s.speechMs > 0 {
+		res.droppedSpeechMs = s.speechMs
+		res.droppedTotalMs = s.totalMs
+	}
+	s.inSpeech = false
+	s.preRoll.reset()
+	s.uttBuf = s.uttBuf[:0]
+	s.speechMs = 0
+	s.silenceMs = 0
+	s.totalMs = 0
+	s.bargeInActive = false
+	s.peakRMS = 0
+	return res
+}
+
+func (s *ASRSkill) enqueueJob(job asrJob) {
+	select {
+	case s.jobs <- job:
+	default:
+		log.Printf("⚠️ [asr] queue full, dropping %dB utterance", len(job.pcm))
+	}
+}
+
+// OnStream feeds an incoming 16kHz mono S16LE "record" PCM chunk through the energy VAD.
+func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gateway.Stream) error {
+	s.mu.RLock()
+	cfg := s.cfg
+	onBargeIn := s.onBargeIn
+	s.mu.RUnlock()
+
+	if !cfg.Enabled || cfg.BaseURL == "" || len(stream.Bytes) < 2 {
+		return nil
+	}
+
+	pcm := stream.Bytes
+	if len(pcm)%2 != 0 {
+		pcm = pcm[:len(pcm)-1]
+	}
+	frameMs := int(int64(len(pcm)/2) * 1000 / int64(cfg.SampleRate))
+	if frameMs <= 0 {
+		frameMs = 1
+	}
+	rms := pcmRMS(pcm)
+	onsetActive := rms >= cfg.RMSThreshold
+	holdActive := rms >= cfg.RMSThreshold*0.60
+	preRollBytes := (cfg.SampleRate * 2 * cfg.PreRollMs) / 1000
+	now := s.now()
+
+	aiSpeaking := sess != nil && sess.AISpeaking()
+	if aiSpeaking {
+		if !cfg.BargeInEnabled {
+			s.resetVAD()
+			return nil
+		}
+		var triggerBargeIn bool
+		var res finishResult
+		s.vadMu.Lock()
+		s.lastSess = sess
+		if !s.suppressUntil.IsZero() && now.Before(s.suppressUntil) {
+			s.vadMu.Unlock()
+			return nil
+		}
+		if s.inSpeech {
+			s.uttBuf = append(s.uttBuf, pcm...)
+			s.totalMs += frameMs
+			if holdActive {
+				s.speechMs += frameMs
+				s.silenceMs = 0
+				if rms > s.peakRMS {
+					s.peakRMS = rms
+				}
+			} else {
+				s.silenceMs += frameMs
+			}
+			res = s.maybeFinishUtteranceLocked(cfg, rms, now)
+		} else {
+			s.preRoll.ensureCap(preRollBytes)
+			if rms >= cfg.BargeInRMSThreshold {
+				s.bargeInMs += frameMs
+				if s.bargeInMs >= cfg.BargeInMinSpeechMs {
+					triggerBargeIn = true
+					accSpeechMs := s.bargeInMs
+					if frameMs > accSpeechMs {
+						accSpeechMs = frameMs
+					}
+					s.bargeInMs = 0
+					s.bargeInActive = true
+					s.lastBargeIn = now
+					s.inSpeech = true
+					s.uttBuf = s.preRoll.dumpTo(s.uttBuf[:0])
+					s.uttBuf = append(s.uttBuf, pcm...)
+					s.preRoll.reset()
+					s.speechMs = accSpeechMs
+					s.silenceMs = 0
+					s.peakRMS = rms
+					s.totalMs = (len(s.uttBuf) / 2) * 1000 / cfg.SampleRate
+					if cfg.WakeWindowSec > 0 {
+						s.wakeUntil = now.Add(time.Duration(cfg.WakeWindowSec) * time.Second)
+					}
+				} else if preRollBytes > 0 {
+					s.preRoll.write(pcm)
+				}
+			} else {
+				s.bargeInMs = 0
+				if preRollBytes > 0 {
+					s.preRoll.write(pcm)
+				}
+			}
+		}
+		s.vadMu.Unlock()
+		if triggerBargeIn {
+			log.Printf("⚡ [asr] barge-in triggered (rms=%.3f)", rms)
+			if onBargeIn != nil {
+				go onBargeIn(sess)
+			}
+		}
+		if len(res.emit) > 0 {
+			s.enqueueJob(asrJob{sess: sess, pcm: res.emit, cfg: cfg, speakerID: res.speakerID, peakRMS: res.peakRMS})
+		} else if res.droppedSpeechMs > 0 {
+			log.Printf("🔇 [asr] dropped short speech (speech=%dms < %dms, total=%dms, peak_rms=%.3f)", res.droppedSpeechMs, cfg.MinSpeechMs, res.droppedTotalMs, res.peakRMS)
+		}
+		return nil
+	}
+
+	// Suppress self-echo while music playback is active (non-AI TTS), except while completing a barge-in utterance.
+	if sess != nil && sess.Status() == "playing" {
+		s.vadMu.Lock()
+		keepBargeIn := s.bargeInActive || (!s.lastBargeIn.IsZero() && now.Sub(s.lastBargeIn) < 800*time.Millisecond)
+		s.vadMu.Unlock()
+		if !keepBargeIn {
+			s.resetVAD()
+			return nil
+		}
+	}
+
+	var res finishResult
+
+	s.vadMu.Lock()
+	s.lastSess = sess
+	s.bargeInMs = 0
+	s.preRoll.ensureCap(preRollBytes)
+	if !s.suppressUntil.IsZero() && now.Before(s.suppressUntil) {
+		s.vadMu.Unlock()
+		return nil
+	}
+	if !s.inSpeech {
+		if cfg.WakeWindowSec > 0 && now.After(s.wakeUntil) {
+			if preRollBytes > 0 {
+				s.preRoll.write(pcm)
+			}
+			s.vadMu.Unlock()
+			return nil
+		}
+		if onsetActive {
+			s.inSpeech = true
+			s.uttBuf = s.preRoll.dumpTo(s.uttBuf[:0])
+			s.uttBuf = append(s.uttBuf, pcm...)
+			s.preRoll.reset()
+			s.speechMs = frameMs
+			s.silenceMs = 0
+			s.peakRMS = rms
+			s.totalMs = (len(s.uttBuf) / 2) * 1000 / cfg.SampleRate
+		} else if preRollBytes > 0 {
+			s.preRoll.write(pcm)
+		}
+	} else {
+		s.uttBuf = append(s.uttBuf, pcm...)
+		s.totalMs += frameMs
+		if holdActive {
+			s.speechMs += frameMs
+			s.silenceMs = 0
+			if rms > s.peakRMS {
+				s.peakRMS = rms
+			}
+		} else {
+			s.silenceMs += frameMs
+		}
+		res = s.maybeFinishUtteranceLocked(cfg, rms, now)
+	}
+	s.vadMu.Unlock()
+
+	if len(res.emit) > 0 {
+		s.enqueueJob(asrJob{sess: sess, pcm: res.emit, cfg: cfg, speakerID: res.speakerID, peakRMS: res.peakRMS})
+	} else if res.droppedSpeechMs > 0 {
+		log.Printf("🔇 [asr] dropped short speech (speech=%dms < %dms, total=%dms, peak_rms=%.3f)", res.droppedSpeechMs, cfg.MinSpeechMs, res.droppedTotalMs, res.peakRMS)
+	}
+	return nil
+}
+
+func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
+	if dumpPath := strings.TrimSpace(os.Getenv("ASR_DUMP_WAV")); dumpPath != "" {
+		dumpWAVAtomic(dumpPath, job.pcm, job.cfg.SampleRate)
+	}
+	t0 := time.Now()
+	rawText, err := s.transcribe(ctx, job.cfg, job.pcm)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("⚠️ [asr] transcribe failed: %v", err)
+		}
+		return
+	}
+	durMs := (len(job.pcm) / 2) * 1000 / job.cfg.SampleRate
+	elapsedMs := time.Since(t0).Milliseconds()
+	text := cleanTranscript(rawText)
+	if text == "" {
+		log.Printf("🔇 [asr] empty transcript (%dms audio -> %dms, rms=%.3f, raw=%q)", durMs, elapsedMs, job.peakRMS, rawText)
+		return
+	}
+	log.Printf("🎙️ [asr] (%dms audio -> %dms, rms=%.3f) %q", durMs, elapsedMs, job.peakRMS, text)
+
+	s.mu.RLock()
+	dispatch := s.dispatch
+	s.mu.RUnlock()
+	if dispatch == nil {
+		return
+	}
+	speakerID := firstNonEmptyStr(job.speakerID, job.cfg.SpeakerID)
+	ev := buildASRInstructionEvent(text, speakerID)
+	if err := dispatch(ctx, job.sess, ev); err != nil && ctx.Err() == nil {
+		log.Printf("⚠️ [asr] dispatch instruction failed: %v", err)
+	}
+}
+
+func (s *ASRSkill) transcribe(ctx context.Context, cfg gateway.ASRConfig, pcm []byte) (string, error) {
+	s.mu.RLock()
+	client := s.httpClient
+	s.mu.RUnlock()
+	if client == nil {
+		return "", fmt.Errorf("asr http client is nil")
+	}
+
+	body := asrMultipartPool.Get().(*bytes.Buffer)
+	body.Reset()
+	defer func() {
+		if body.Cap() <= maxASRPoolBufBytes {
+			asrMultipartPool.Put(body)
+		}
+	}()
+
+	mw := multipart.NewWriter(body)
+	if err := mw.WriteField("model", cfg.Model); err != nil {
+		return "", err
+	}
+	if cfg.Language != "" {
+		if err := mw.WriteField("language", cfg.Language); err != nil {
+			return "", err
+		}
+	}
+	fw, err := mw.CreateFormFile("file", "utterance.wav")
+	if err != nil {
+		return "", err
+	}
+	if err := writeWAVHeader(fw, len(pcm), cfg.SampleRate); err != nil {
+		return "", err
+	}
+	if _, err := fw.Write(pcm); err != nil {
+		return "", err
+	}
+	if err := mw.Close(); err != nil {
+		return "", err
+	}
+
+	endpoint := cfg.BaseURL + "/v1/audio/transcriptions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
+	if err != nil {
+		return "", fmt.Errorf("build asr request: %w", err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("asr request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxASRResponseBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read asr response: %w", err)
+	}
+	if len(raw) > maxASRResponseBytes {
+		return "", fmt.Errorf("asr response exceeds %d bytes", maxASRResponseBytes)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("asr server error (status=%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+
+	var out struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", fmt.Errorf("decode asr response: %w", err)
+	}
+	return out.Text, nil
+}
+
+func buildASRInstructionEvent(text, speakerID string) gateway.Event {
+	if strings.TrimSpace(speakerID) == "" {
+		speakerID = "default"
+	}
+	lineObj := map[string]any{
+		"header": map[string]string{
+			"namespace": "SpeechRecognizer",
+			"name":      "RecognizeResult",
+		},
+		"payload": map[string]any{
+			"is_final":   true,
+			"speaker_id": speakerID,
+			"source":     "asr",
+			"results": []map[string]string{
+				{"text": text},
+			},
+		},
+	}
+	lineBytes, _ := json.Marshal(lineObj)
+	wrapBytes, _ := json.Marshal(map[string]string{"NewLine": string(lineBytes)})
+	raw := json.RawMessage(wrapBytes)
+	return gateway.NewEvent("instruction", &raw)
+}
+
+func pcmRMS(pcm []byte) float64 {
+	n := len(pcm) / 2
+	if n == 0 {
+		return 0
+	}
+	var sumSq float64
+	for i := 0; i < n; i++ {
+		s := float64(int16(binary.LittleEndian.Uint16(pcm[i*2:]))) / 32768.0
+		sumSq += s * s
+	}
+	return math.Sqrt(sumSq / float64(n))
+}
+
+func writeWAVHeader(w io.Writer, pcmLen, sampleRate int) error {
+	var hdr [44]byte
+	dataLen := uint32(pcmLen)
+	copy(hdr[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(hdr[4:8], 36+dataLen)
+	copy(hdr[8:16], "WAVEfmt ")
+	binary.LittleEndian.PutUint32(hdr[16:20], 16)
+	binary.LittleEndian.PutUint16(hdr[20:22], 1) // PCM
+	binary.LittleEndian.PutUint16(hdr[22:24], 1) // mono
+	binary.LittleEndian.PutUint32(hdr[24:28], uint32(sampleRate))
+	binary.LittleEndian.PutUint32(hdr[28:32], uint32(sampleRate*2))
+	binary.LittleEndian.PutUint16(hdr[32:34], 2)
+	binary.LittleEndian.PutUint16(hdr[34:36], 16)
+	copy(hdr[36:40], "data")
+	binary.LittleEndian.PutUint32(hdr[40:44], dataLen)
+	_, err := w.Write(hdr[:])
+	return err
+}
+
+// padPCMForNPUBucket aligns PCM to static 5s/10s Hexagon HTP NPU graph buckets (trailing silence).
+// Utterances longer than 10s are returned unmodified with bucket="cpu" for CPU fallback.
+func padPCMForNPUBucket(pcm []byte, sampleRate int) (padded []byte, bucket string) {
+	bytesPerSec := sampleRate * 2
+	b5s := 5 * bytesPerSec
+	b10s := 10 * bytesPerSec
+	switch {
+	case len(pcm) <= b5s:
+		out := make([]byte, b5s)
+		copy(out, pcm)
+		return out, "5s"
+	case len(pcm) <= b10s:
+		out := make([]byte, b10s)
+		copy(out, pcm)
+		return out, "10s"
+	default:
+		return pcm, "cpu"
+	}
+}
+
+func dumpWAVAtomic(path string, pcm []byte, sampleRate int) {
+	var buf bytes.Buffer
+	buf.Grow(44 + len(pcm))
+	if err := writeWAVHeader(&buf, len(pcm), sampleRate); err != nil {
+		return
+	}
+	_, _ = buf.Write(pcm)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, buf.Bytes(), 0644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// cleanTranscript strips inline SenseVoice meta tags (<|zh|>, <|NEUTRAL|>, etc.)
+// and discards punctuation-only results so noise bursts do not trigger skills.
+func cleanTranscript(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if strings.HasPrefix(s[i:], "<|") {
+			if end := strings.Index(s[i:], "|>"); end != -1 {
+				i += end + 2
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	cleaned := strings.TrimSpace(b.String())
+	hasContent := false
+	for _, r := range cleaned {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			hasContent = true
+			break
+		}
+	}
+	if !hasContent {
+		return ""
+	}
+	return cleaned
+}
