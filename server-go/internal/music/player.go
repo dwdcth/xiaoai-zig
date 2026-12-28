@@ -1316,6 +1316,13 @@ func (p *Player) SetAISpeakingChecker(fn func() bool) {
 	p.mu.Unlock()
 }
 
+func (p *Player) aiSpeakingNow() bool {
+	p.mu.Lock()
+	fn := p.isAISpeaking
+	p.mu.Unlock()
+	return fn != nil && fn()
+}
+
 func (p *Player) aiSpeakingSuppressedLocked(now time.Time) bool {
 	if p.isAISpeaking != nil && p.isAISpeaking() {
 		p.aiSpeakingTailUntil = now.Add(speakSuppressTail)

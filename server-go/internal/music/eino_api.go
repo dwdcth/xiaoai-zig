@@ -7,9 +7,13 @@ import (
 	"time"
 )
 
-// EinoPlaySong searches local library first then online LX for a song without emitting
-// redundant TTS announcements; returns started=true when playback began.
+// EinoPlaySong searches local library first (no cue for instant Fold6 playback) then online LX
+// (playing the cached wait cue concurrently and waiting for it to finish before pushing the stream URL).
 func (m *Module) EinoPlaySong(query, artist string) (started bool, msg string) {
+	return m.einoPlaySongOpts(query, artist, false)
+}
+
+func (m *Module) einoPlaySongOpts(query, artist string, skipWaitCue bool) (started bool, msg string) {
 	query = strings.TrimSpace(query)
 	artist = strings.TrimSpace(artist)
 	if query == "" && artist == "" {
@@ -40,10 +44,20 @@ func (m *Module) EinoPlaySong(query, artist string) (started bool, msg string) {
 		return false, fmt.Sprintf("没有找到歌曲%s", query)
 	}
 	ctx := m.context()
+	var cueDone <-chan struct{}
+	if !skipWaitCue {
+		cueDone = m.startWaitCueAsync()
+	}
 	abortDone := m.abortXiaoAIAsync()
+	waitReady := func() {
+		if cueDone != nil {
+			<-cueDone
+		}
+		<-abortDone
+	}
 	track, cands, chosenIdx, err := m.resolveSongWithCandidates(ctx, kw)
-	<-abortDone
 	if err != nil || track == nil || track.URL == "" {
+		waitReady()
 		if err != nil {
 			log.Printf("⚠️ [music/eino] PlaySong(%q) failed: %v", kw, err)
 			return false, LXUserErrorHint(query, err)
@@ -53,6 +67,7 @@ func (m *Module) EinoPlaySong(query, artist string) (started bool, msg string) {
 	name := firstNonEmptyMusicStr(track.Name, query)
 	if m.config.LX.Download {
 		dlCh := m.startBackgroundDownload(ctx, track, name)
+		waitReady()
 		timer := time.NewTimer(lxStreamFirstDownloadWait)
 		defer timer.Stop()
 		select {
@@ -80,6 +95,8 @@ func (m *Module) EinoPlaySong(query, artist string) (started bool, msg string) {
 		case <-timer.C:
 			log.Printf("⚡ [music/eino] 下载超过 %v，直链抢先开播: %s", lxStreamFirstDownloadWait, name)
 		}
+	} else {
+		waitReady()
 	}
 	item := SongItem{
 		Path:       fmt.Sprintf("lx:%s-%s", track.Singer, name),
@@ -127,9 +144,13 @@ func (m *Module) EinoPlayArtist(artist string) (started bool, msg string) {
 			}
 		}
 	}
+	waitedCue := false
 	if searcher, ok := m.lx.(lxArtistSearcher); ok && m.lx != nil {
+		waitedCue = true
+		cueDone := m.startWaitCueAsync()
 		abortDone := m.abortXiaoAIAsync()
 		cands, err := searcher.SearchArtistSongs(m.context(), artist, m.config.Search.MaxResults)
+		<-cueDone
 		<-abortDone
 		if err != nil {
 			log.Printf("⚠️ [music/eino] PlayArtist(%q) failed: %v", artist, err)
@@ -167,7 +188,7 @@ func (m *Module) EinoPlayArtist(artist string) (started bool, msg string) {
 			}
 		}
 	}
-	return m.EinoPlaySong(artist, "")
+	return m.einoPlaySongOpts(artist, "", waitedCue)
 }
 
 // EinoPlayStory plays a story/audiobook series episode or resumes the last story.
@@ -255,6 +276,11 @@ func (m *Module) EinoControl(action string, volume *int) (silentOK bool, msg str
 		_ = p.Stop()
 		return false, "已停止"
 	case "next":
+		if isNextItemRemote(p) {
+			cueDone := m.startWaitCueAsync()
+			m.maybeAbortXiaoAI()
+			<-cueDone
+		}
 		if p.Next() {
 			return true, ""
 		}

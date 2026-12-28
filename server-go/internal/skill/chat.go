@@ -626,7 +626,7 @@ func (c *ChatSkill) streamAndPlay(
 	if sess != nil {
 		cueTimer = time.AfterFunc(cueDelay, func() {
 			cueMu.Lock()
-			if cueCanceled || playCtx.Err() != nil {
+			if cueCanceled || playCtx.Err() != nil || sess.AISpeaking() {
 				cueMu.Unlock()
 				return
 			}

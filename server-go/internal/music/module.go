@@ -1277,11 +1277,25 @@ const lxStreamFirstDownloadWait = 1000 * time.Millisecond
 
 func (m *Module) startWaitCueAsync() <-chan struct{} {
 	done := make(chan struct{})
+	if p := m.getPlayer(); p != nil && p.aiSpeakingNow() {
+		close(done)
+		return done
+	}
 	go func() {
 		defer close(done)
-		_ = m.player.SpeakWaitCue("music", "正在为您查找，请稍候")
+		if p := m.getPlayer(); p != nil {
+			_ = p.SpeakWaitCue("music", "正在为您查找，请稍候")
+		}
 	}()
 	return done
+}
+
+func isNextItemRemote(p *Player) bool {
+	if p == nil {
+		return false
+	}
+	snap, ok := p.Snapshot()
+	return ok && len(snap.Remaining) > 0 && snap.Remaining[0].URL == "" && snap.Remaining[0].Resolve != nil
 }
 
 func (m *Module) abortXiaoAIAsync() <-chan struct{} {
@@ -1647,7 +1661,13 @@ func sanitizeMusicFilename(name string) string {
 func (m *Module) handleNext() bool {
 	// 云端也会识别"下一首"并对它自己的 PlayList 做 next，会和我们抢
 	// mediaplayer。先 abort 再切歌。
-	m.maybeAbortXiaoAI()
+	if isNextItemRemote(m.player) {
+		cueDone := m.startWaitCueAsync()
+		m.maybeAbortXiaoAI()
+		<-cueDone
+	} else {
+		m.maybeAbortXiaoAI()
+	}
 	if m.player.Next() {
 		return true
 	}

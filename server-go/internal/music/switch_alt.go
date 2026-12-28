@@ -187,7 +187,15 @@ func (m *Module) predictedLXDownloadPath(track *LXTrack, fallbackName string) st
 	return filepath.Join(dir, filename)
 }
 
-func (m *Module) buildSwitchSongItem(ctx context.Context, track *LXTrack, fallbackName string, triedPaths map[string]struct{}) SongItem {
+func (m *Module) buildSwitchSongItem(ctx context.Context, track *LXTrack, fallbackName string, triedPaths map[string]struct{}, cueDone, abortDone <-chan struct{}) SongItem {
+	waitReady := func() {
+		if cueDone != nil {
+			<-cueDone
+		}
+		if abortDone != nil {
+			<-abortDone
+		}
+	}
 	name := firstNonEmptyMusicStr(track.Name, fallbackName)
 	item := SongItem{
 		Path:       fmt.Sprintf("lx:%s-%s-%s", track.Source, track.Singer, name),
@@ -197,6 +205,7 @@ func (m *Module) buildSwitchSongItem(ctx context.Context, track *LXTrack, fallba
 		DurationMs: track.DurationMs,
 	}
 	if !m.config.LX.Download {
+		waitReady()
 		return item
 	}
 	// If another version with the exact same "name - singer.ext" filename was already played,
@@ -204,10 +213,12 @@ func (m *Module) buildSwitchSongItem(ctx context.Context, track *LXTrack, fallba
 	if pred := m.predictedLXDownloadPath(track, name); pred != "" {
 		if _, dup := triedPaths[pred]; dup {
 			log.Printf("⚡ [music/switch] 同名文件已试播过，直链切播避免复用旧文件: %s", pred)
+			waitReady()
 			return item
 		}
 	}
 	dlCh := m.startBackgroundDownload(ctx, track, name)
+	waitReady()
 	waitTimer := time.NewTimer(lxStreamFirstDownloadWait)
 	defer waitTimer.Stop()
 	select {
@@ -233,8 +244,8 @@ func (m *Module) buildSwitchSongItem(ctx context.Context, track *LXTrack, fallba
 }
 
 // EinoSwitchAlternative switches to the next distinct search result for the current song query
-// ("换一首" / "换一个" / "换个版本" / "不是这首"). For artist playlists or story episode queues,
-// it advances to the next track/episode in the active queue.
+// ("换一首" / "换一个" / "换个版本" / "不是这首"). Local Fold6 hits switch immediately without a cue;
+// network lookups start the cached wait cue immediately and finish it before pushing the stream URL.
 func (m *Module) EinoSwitchAlternative() (silentOK bool, msg string) {
 	p := m.getPlayer()
 	if p == nil {
@@ -247,6 +258,11 @@ func (m *Module) EinoSwitchAlternative() (silentOK bool, msg string) {
 	st := m.searchState
 	if st.kind == "artist" || st.kind == "story" {
 		m.searchMu.Unlock()
+		if isNextItemRemote(p) {
+			cueDone := m.startWaitCueAsync()
+			m.maybeAbortXiaoAI()
+			<-cueDone
+		}
 		if p.Next() {
 			return true, ""
 		}
@@ -258,6 +274,11 @@ func (m *Module) EinoSwitchAlternative() (silentOK bool, msg string) {
 	}
 	if st.kind == "song" && !st.onlineFetched && hasSnap && len(snap.Remaining) > 0 {
 		m.searchMu.Unlock()
+		if isNextItemRemote(p) {
+			cueDone := m.startWaitCueAsync()
+			m.maybeAbortXiaoAI()
+			<-cueDone
+		}
 		if p.Next() {
 			if nextSong, ok := p.CurrentSong(); ok {
 				m.searchMu.Lock()
@@ -301,9 +322,19 @@ func (m *Module) EinoSwitchAlternative() (silentOK bool, msg string) {
 	}
 	ctx := m.context()
 
+	// Network path: start cached wait cue + abortXiaoAI concurrently with search/resolve,
+	// and always wait until the cue finishes before pushing PlayURL or speaking an error.
+	cueDone := m.startWaitCueAsync()
+	abortDone := m.abortXiaoAIAsync()
+	waitReady := func() {
+		<-cueDone
+		<-abortDone
+	}
+
 	if !st.onlineFetched {
 		cands, err := searcher.SearchCandidates(ctx, keyword, maxSwitchCandidates)
 		if err != nil {
+			waitReady()
 			log.Printf("⚠️ [music/switch] 在线候选搜索失败: keyword=%q err=%v", keyword, err)
 			return false, LXUserErrorHint(keyword, err)
 		}
@@ -341,6 +372,7 @@ func (m *Module) EinoSwitchAlternative() (silentOK bool, msg string) {
 		m.searchMu.Unlock()
 
 		if foundIdx < 0 {
+			waitReady()
 			return false, fmt.Sprintf("没有找到其他版本的%s了", keyword)
 		}
 		if attempts >= lxSwitchMaxResolveAttempts {
@@ -353,6 +385,7 @@ func (m *Module) EinoSwitchAlternative() (silentOK bool, msg string) {
 				m.searchState.tried = m.searchState.tried[:n-1]
 			}
 			m.searchMu.Unlock()
+			waitReady()
 			return false, "后面几首暂时无法播放，请再说一次换一首"
 		}
 		attempts++
@@ -363,11 +396,10 @@ func (m *Module) EinoSwitchAlternative() (silentOK bool, msg string) {
 			log.Printf("⚠️ [music/switch] 候选#%d 取直链失败，继续下一个: %v", foundIdx+1, err)
 			continue
 		}
-		item := m.buildSwitchSongItem(ctx, track, cand.Name, triedPathsCopy)
+		item := m.buildSwitchSongItem(ctx, track, cand.Name, triedPathsCopy, cueDone, abortDone)
 		m.searchMu.Lock()
 		m.recordTriedSongLocked(item)
 		m.searchMu.Unlock()
-		m.maybeAbortXiaoAI()
 		p.SetExhaustedHandler(nil)
 		if p.SetQueue([]SongItem{item}) {
 			log.Printf("✅ [music/switch] 已切换至 #%d/%d: [%s] %s - %s",

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type stubCandidateLX struct {
@@ -238,8 +239,129 @@ func TestSwitchAlternativeDuplicateFilenameStreamsDirectly(t *testing.T) {
 		Singer: "蒋大为",
 		Source: "wy",
 		URL:    "http://ex/live.mp3",
-	}, "西游记", map[string]struct{}{existing: {}})
+	}, "西游记", map[string]struct{}{existing: {}}, nil, nil)
 	if item.URL != "http://ex/live.mp3" {
 		t.Fatalf("expected duplicate filename collision to stream direct URL, got %+v", item)
+	}
+}
+
+func TestWaitCueOrderingForNetworkVsLocalPlayback(t *testing.T) {
+	dir := t.TempDir()
+	localPath := filepath.Join(dir, "本地歌 - 周杰伦.wav")
+	if err := os.WriteFile(localPath, make([]byte, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lx := &stubCandidateLX{
+		cands: []LXCandidate{
+			{Name: "千年等一回", Singer: "高胜美", Source: "kw", DurationMs: 210000},
+			{Name: "千年等一回", Singer: "赵雅芝", Source: "wy", DurationMs: 222000},
+		},
+		urls: map[string]string{
+			"kw:千年等一回:高胜美": "http://ex/1.mp3",
+			"wy:千年等一回:赵雅芝": "http://ex/2.mp3",
+		},
+	}
+	m, _ := newSwitchTestModule(t, dir, lx)
+	m.indexer.songs = []IndexedSong{
+		{Path: localPath, NameLower: "本地歌 - 周杰伦", TitleLower: "本地歌", ArtistLower: "周杰伦", DurationMs: 180000},
+	}
+	m.fileSrv.AllowFile(localPath)
+
+	var mu sync.Mutex
+	var events []string
+	cueCount := 0
+	record := func(ev string) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+	m.player.waitCueFn = func(kind, _ string) error {
+		mu.Lock()
+		cueCount++
+		mu.Unlock()
+		record("cue_start:" + kind)
+		time.Sleep(40 * time.Millisecond)
+		record("cue_end:" + kind)
+		return nil
+	}
+	m.player.playURL = func(u string) error {
+		record("play:" + u)
+		return nil
+	}
+
+	// 1) Local Fold6 hit MUST NOT play a wait cue.
+	if ok, msg := m.EinoPlaySong("本地歌", ""); !ok {
+		t.Fatalf("local EinoPlaySong failed: %s", msg)
+	}
+	mu.Lock()
+	if cueCount != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 wait cues for local Fold6 song, got %d (%v)", cueCount, events)
+	}
+	events = nil
+	mu.Unlock()
+
+	// 2) Online EinoPlaySong MUST finish wait cue BEFORE pushing network PlayURL.
+	if ok, msg := m.EinoPlaySong("千年等一回", ""); !ok {
+		t.Fatalf("online EinoPlaySong failed: %s", msg)
+	}
+	mu.Lock()
+	gotOnline := strings.Join(events, ",")
+	if gotOnline != "cue_start:music,cue_end:music,play:http://ex/1.mp3" {
+		mu.Unlock()
+		t.Fatalf("expected cue finished before PlayURL on online EinoPlaySong, got %s", gotOnline)
+	}
+	events = nil
+	mu.Unlock()
+
+	// 3) Online EinoSwitchAlternative MUST finish wait cue BEFORE pushing switched PlayURL.
+	if ok, msg := m.EinoSwitchAlternative(); !ok {
+		t.Fatalf("EinoSwitchAlternative failed: %s", msg)
+	}
+	mu.Lock()
+	gotSwitch := strings.Join(events, ",")
+	if gotSwitch != "cue_start:music,cue_end:music,play:http://ex/2.mp3" {
+		mu.Unlock()
+		t.Fatalf("expected cue finished before PlayURL on EinoSwitchAlternative, got %s", gotSwitch)
+	}
+	events = nil
+	mu.Unlock()
+
+	// 4) When AI is already speaking (e.g. ChatSkill wait_query.mp3 active), do NOT emit duplicate wait cue.
+	m.player.SetAISpeakingChecker(func() bool { return true })
+	<-m.startWaitCueAsync()
+	mu.Lock()
+	dupLen := len(events)
+	mu.Unlock()
+	if dupLen != 0 {
+		t.Fatalf("expected duplicate wait cue suppressed while aiSpeaking=true, got %v", events)
+	}
+	m.player.SetAISpeakingChecker(nil)
+
+	// 5) Unresolved remote item on EinoControl("next") plays wait cue before PlayURL; local next does not.
+	m.player.mu.Lock()
+	m.player.queue = []SongItem{
+		{Path: localPath, URL: "http://127.0.0.1:18080/local.wav"},
+		{Path: "lx:remote-2", Resolve: func() (string, error) { return "http://ex/remote2.mp3", nil }},
+	}
+	m.player.mu.Unlock()
+	if ok, msg := m.EinoControl("next", nil); !ok {
+		t.Fatalf("local next failed: %s", msg)
+	}
+	mu.Lock()
+	gotLocalNext := strings.Join(events, ",")
+	events = nil
+	mu.Unlock()
+	if gotLocalNext != "play:http://127.0.0.1:18080/local.wav" {
+		t.Fatalf("expected 0 wait cues for local next, got %s", gotLocalNext)
+	}
+	if ok, msg := m.EinoControl("next", nil); !ok {
+		t.Fatalf("remote next failed: %s", msg)
+	}
+	mu.Lock()
+	gotRemoteNext := strings.Join(events, ",")
+	mu.Unlock()
+	if gotRemoteNext != "cue_start:music,cue_end:music,play:http://ex/remote2.mp3" {
+		t.Fatalf("expected cue finished before PlayURL on remote next, got %s", gotRemoteNext)
 	}
 }
