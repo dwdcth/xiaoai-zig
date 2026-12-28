@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeDevice struct {
@@ -250,6 +251,34 @@ func TestFuzzyHanOverlapNoPrefixEpisodeAndAISpeakingSuppress(t *testing.T) {
 	p.OnPlayingStatus("Idle")
 	if !p.IsPaused() {
 		t.Fatalf("expected paused state preserved during AI speaking, got %v", p.CurrentState())
+	}
+
+	// 4) device_poll <70% progress with status=0 (even for Episode>0 stories) pauses instead of skipping to ep2.
+	p.SetAISpeakingChecker(nil)
+	ep2 := filepath.Join(dir, "神奇校车_第02集.wav")
+	writeTinyWAV(t, ep2, 16000, 3200)
+	p2 := NewPlayer(nil, idx, WithDevice(&fakeDevice{}), WithWatchdog(false))
+	p2.SetQueue([]SongItem{
+		{Path: ep1, URL: "http://127.0.0.1/1.wav", Episode: 1, DurationMs: 24 * 60 * 1000},
+		{Path: ep2, URL: "http://127.0.0.1/2.wav", Episode: 2, DurationMs: 24 * 60 * 1000},
+	})
+	p2.lastPlayURLAt = time.Now().Add(-15 * time.Second)
+	p2.queryStatus = func() (deviceStatus, error) {
+		return deviceStatus{Status: 0, PositionMs: 13000, DurationMs: 24 * 60 * 1000}, nil
+	}
+	p2.pollDeviceOnce()
+	p2.pollDeviceOnce()
+	curSong, ok := p2.CurrentSong()
+	if !p2.IsPaused() || !ok || curSong.Episode != 1 {
+		t.Fatalf("expected early idle on ep1 to pause and stay on ep1, state=%v ok=%v song=%+v", p2.CurrentState(), ok, curSong)
+	}
+
+	// 5) Bare "播放" resumes paused playback instead of falling through to chat.
+	m2 := New(cfg)
+	m2.indexer = idx
+	m2.player = p2
+	if m2.classifyInstruction("播放", NormalizedForMatch("播放")) == nil {
+		t.Fatal("expected bare '播放' with paused song to classify as resume")
 	}
 }
 

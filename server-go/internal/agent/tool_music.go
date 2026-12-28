@@ -30,7 +30,7 @@ func (t *musicTool) Definition() provider.ToolDefinition {
 		Type: "function",
 		Function: provider.ToolFunctionDef{
 			Name:        "music_control",
-			Description: "控制小爱音箱本地和在线音乐播放（搜索播放歌曲/歌手、暂停、继续、上一首、下一首、收藏）。当用户用自然语言点歌或控歌时调用。",
+			Description: "控制小爱音箱本地和在线音乐/故事播放（搜索播放歌曲/歌手/剧集、暂停、继续、上一首、下一首、收藏）。调用本工具时直接发送 tool_call，不要输出前置口头客套话。",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -84,6 +84,29 @@ func (t *musicTool) Execute(_ context.Context, _ ToolContext, rawArgs json.RawMe
 	default:
 		return "", fmt.Errorf("不支持的音乐动作: %s", args.Action)
 	}
-	_, summary := t.ctrl.ExecuteText(cmdText)
+	handled, summary := t.ctrl.ExecuteText(cmdText)
+	if !handled {
+		return summary, fmt.Errorf("%s", summary)
+	}
 	return summary, nil
+}
+
+// IsTerminal ends the agent loop immediately after a successful playback action
+// so the LLM does not emit post-hoc chatter that interrupts the just-started music.
+func (t *musicTool) IsTerminal(rawArgs json.RawMessage, err error) bool {
+	if err != nil {
+		return false
+	}
+	var args struct {
+		Action string `json:"action"`
+	}
+	if jerr := json.Unmarshal(rawArgs, &args); jerr != nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(args.Action)) {
+	case "play_query", "pause", "resume", "next", "prev":
+		return true
+	default:
+		return false
+	}
 }

@@ -724,6 +724,21 @@ func (m *Module) classifyInstruction(text, normalized string) func() {
 			}
 		}
 	}
+	// 孤立「播放」/「继续」：若当前有暂停曲目或历史断点，直接恢复播放，不送闲聊 LLM。
+	if normalized == "播放" || normalized == "继续" {
+		hasPaused := false
+		if p := m.getPlayer(); p != nil && p.IsPaused() {
+			hasPaused = true
+		}
+		hasMusicHist := m.musicHistory != nil && m.musicHistory.Get().Path != ""
+		hasStoryHist := m.history != nil && m.history.Get().SeriesName != ""
+		if hasPaused || hasMusicHist || hasStoryHist {
+			return func() {
+				log.Printf("🎯 [music] 命中孤立 %q -> 恢复播放", normalized)
+				m.handleResume()
+			}
+		}
+	}
 	return nil
 }
 

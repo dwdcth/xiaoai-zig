@@ -79,30 +79,51 @@ func (r *Registry) HasSlow(calls []provider.ToolCall) bool {
 	return false
 }
 
+// TerminalTool is optionally implemented by tools whose successful invocation completes
+// the turn immediately without triggering a follow-up LLM step (e.g. music playback control).
+type TerminalTool interface {
+	IsTerminal(rawArgs json.RawMessage, err error) bool
+}
+
 // ExecuteAll executes calls (serially for 1 call, concurrently with order preservation for 2+).
 func (r *Registry) ExecuteAll(ctx context.Context, tc ToolContext, calls []provider.ToolCall) []provider.ChatMessage {
+	msgs, _ := r.ExecuteAllWithMeta(ctx, tc, calls)
+	return msgs
+}
+
+// ExecuteAllWithMeta executes calls and reports whether all calls were terminal (no follow-up LLM step needed).
+func (r *Registry) ExecuteAllWithMeta(ctx context.Context, tc ToolContext, calls []provider.ToolCall) ([]provider.ChatMessage, bool) {
 	results := make([]provider.ChatMessage, len(calls))
+	terms := make([]bool, len(calls))
 	if len(calls) == 1 {
-		results[0] = r.execOne(ctx, tc, calls[0])
-		return results
+		results[0], terms[0] = r.execOneWithMeta(ctx, tc, calls[0])
+		return results, terms[0]
 	}
 	var wg sync.WaitGroup
 	for i, c := range calls {
 		wg.Add(1)
 		go func(idx int, call provider.ToolCall) {
 			defer wg.Done()
-			results[idx] = r.execOne(ctx, tc, call)
+			results[idx], terms[idx] = r.execOneWithMeta(ctx, tc, call)
 		}(i, c)
 	}
 	wg.Wait()
-	return results
+	allTerm := len(terms) > 0
+	for _, ok := range terms {
+		if !ok {
+			allTerm = false
+			break
+		}
+	}
+	return results, allTerm
 }
 
-func (r *Registry) execOne(ctx context.Context, tc ToolContext, call provider.ToolCall) provider.ChatMessage {
+func (r *Registry) execOneWithMeta(ctx context.Context, tc ToolContext, call provider.ToolCall) (provider.ChatMessage, bool) {
 	r.mu.RLock()
 	tool, ok := r.tools[call.Function.Name]
 	r.mu.RUnlock()
 	var content string
+	var terminal bool
 	if !ok {
 		content = fmt.Sprintf("错误：未知工具 %q", call.Function.Name)
 	} else {
@@ -116,12 +137,15 @@ func (r *Registry) execOne(ctx context.Context, tc ToolContext, call provider.To
 		} else {
 			content = softTrimRunes(out, maxToolOutputRunes)
 		}
+		if tt, hasTerm := tool.(TerminalTool); hasTerm {
+			terminal = tt.IsTerminal(rawArgs, err)
+		}
 	}
 	return provider.ChatMessage{
 		Role:       provider.RoleTool,
 		ToolCallID: call.ID,
 		Content:    content,
-	}
+	}, terminal
 }
 
 func softTrimRunes(s string, max int) string {

@@ -326,3 +326,84 @@ func TestValidatePublicURLBlocksSSRF(t *testing.T) {
 		}
 	}
 }
+
+type fakeMusicCtrl struct {
+	calls []string
+}
+
+func (f *fakeMusicCtrl) ExecuteText(text string) (bool, string) {
+	f.calls = append(f.calls, text)
+	return true, "已提交音乐指令：" + text
+}
+
+func TestStreamSanitizerOrphanCloseTagsAndTerminalMusicTool(t *testing.T) {
+	// 1) Orphan </think> after headless reasoning wipes reasoning prefix.
+	var s1 StreamSanitizer
+	got1 := s1.Feed("用户要听故事我先调用工具</think>\n好的，正在为你播放。") + s1.Flush()
+	if got1 != "\n好的，正在为你播放。" {
+		t.Fatalf("headless reasoning before </think> not stripped: %q", got1)
+	}
+
+	// 2) Split </th + ink> after visible text strips only the orphan close tag.
+	var s2 StreamSanitizer
+	got2 := s2.Feed("你好</th") + s2.Feed("ink>世界</tool_call>！") + s2.Flush()
+	if got2 != "你好世界！" {
+		t.Fatalf("split orphan close tags not stripped: %q", got2)
+	}
+
+	// 3) Bare leading </think> in chunk 1 stripped completely.
+	var s3 StreamSanitizer
+	got3 := s3.Feed("</think>\n") + s3.Feed("正在播放。") + s3.Flush()
+	if got3 != "\n正在播放。" {
+		t.Fatalf("bare leading </think> leaked: %q", got3)
+	}
+
+	// 4) Successful music_control play_query terminates runLoop immediately (no step-2 LLM call).
+	llmCalls := 0
+	primary := &scriptedLLM{
+		name: "cloud",
+		steps: []func(provider.ChatRequest) (provider.LLMStream, error){
+			func(req provider.ChatRequest) (provider.LLMStream, error) {
+				llmCalls++
+				return &scriptedStream{chunks: []provider.ChatChunk{{
+					ToolCalls: []provider.ToolCall{{
+						ID:   "m1",
+						Type: "function",
+						Function: provider.ToolCallFunction{
+							Name:      "music_control",
+							Arguments: `{"action":"play_query","query":"神奇校车 第一集"}`,
+						},
+					}},
+				}}}, nil
+			},
+			func(req provider.ChatRequest) (provider.LLMStream, error) {
+				llmCalls++
+				return &scriptedStream{chunks: []provider.ChatChunk{{Content: "</think>不应调用第二轮"}}}, nil
+			},
+		},
+	}
+	ctrl := &fakeMusicCtrl{}
+	reg := NewRegistry()
+	reg.Register(NewMusicTool(ctrl))
+	ap, err := NewAgentProvider(Config{Primary: primary, Registry: reg, MaxSteps: 4})
+	if err != nil {
+		t.Fatalf("NewAgentProvider: %v", err)
+	}
+	st, err := ap.StreamChat(context.Background(), provider.ChatRequest{
+		Model:    "agnes-3.0-flash",
+		Messages: []provider.ChatMessage{{Role: provider.RoleUser, Content: "播放神奇校车第一集"}},
+	})
+	if err != nil {
+		t.Fatalf("StreamChat: %v", err)
+	}
+	reply := readAllStream(t, st)
+	if reply != "" {
+		t.Fatalf("expected empty reply after terminal music_control, got %q", reply)
+	}
+	if llmCalls != 1 {
+		t.Fatalf("expected exactly 1 LLM call (terminal tool stops step 2), got %d", llmCalls)
+	}
+	if len(ctrl.calls) != 1 || ctrl.calls[0] != "播放神奇校车 第一集" {
+		t.Fatalf("unexpected music_control calls: %v", ctrl.calls)
+	}
+}

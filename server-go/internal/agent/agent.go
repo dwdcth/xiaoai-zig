@@ -17,7 +17,7 @@ import (
 const (
 	defaultMaxSteps       = 4
 	defaultFailoverCoolMs = 30000
-	voiceSystemTailAnchor = "【语音播报规则】始终使用简体中文口语化回复，简短自然（通常2到4句话），严禁输出Markdown符号、表格、代码块、URL链接或Emoji；若没听清用户意思，只用一句简短中文温和请对方再说一遍；用户要求讲笑话或故事时直接开讲，不要先加客套前缀或标题。"
+	voiceSystemTailAnchor = "【语音播报规则】始终使用简体中文口语化回复，简短自然（通常2到4句话），严禁输出Markdown符号、表格、代码块、URL链接、XML/HTML标签或Emoji；若没听清用户意思，只用一句简短中文温和请对方再说一遍；用户要求讲笑话或故事时直接开讲，不要先加客套前缀或标题；调用music_control时直接发tool_call，不要先输出前置口头客套话。"
 )
 
 // Config configures the in-process AgentProvider.
@@ -310,7 +310,10 @@ func (a *AgentProvider) runLoop(ctx context.Context, req provider.ChatRequest, o
 			Content:   assistantText.String(),
 			ToolCalls: toolCalls,
 		})
-		toolMsgs := a.registry.ExecuteAll(ctx, tc, toolCalls)
+		toolMsgs, terminate := a.registry.ExecuteAllWithMeta(ctx, tc, toolCalls)
+		if terminate {
+			return nil
+		}
 		messages = append(messages, toolMsgs...)
 	}
 

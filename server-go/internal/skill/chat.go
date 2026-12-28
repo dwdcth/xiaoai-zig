@@ -559,10 +559,30 @@ func (c *ChatSkill) streamAndPlay(
 	}
 	defer stream.Close()
 
-	if sess != nil {
-		sess.SetAISpeaking(true)
-		defer sess.SetAISpeaking(false)
+	// Defer SetAISpeaking(true) until the first audio chunk/sentence is actually sent to the speaker,
+	// so the user's trailing phrase is not swallowed during the silent LLM TTFT wait.
+	var aiSpeakOnce sync.Once
+	var aiSpeakActive bool
+	var aiSpeakMu sync.Mutex
+	markAISpeaking := func() {
+		if sess == nil {
+			return
+		}
+		aiSpeakOnce.Do(func() {
+			sess.SetAISpeaking(true)
+			aiSpeakMu.Lock()
+			aiSpeakActive = true
+			aiSpeakMu.Unlock()
+		})
 	}
+	defer func() {
+		aiSpeakMu.Lock()
+		active := aiSpeakActive
+		aiSpeakMu.Unlock()
+		if active && sess != nil {
+			sess.SetAISpeaking(false)
+		}
+	}()
 
 	playCtx, cancelPlay := context.WithCancel(ctx)
 	defer cancelPlay()
@@ -671,6 +691,7 @@ func (c *ChatSkill) streamAndPlay(
 				}
 				if item.fallbackText != "" {
 					stopPCMIfStarted(true)
+					markAISpeaking()
 					if err := playSentence(playCtx, sess, item.fallbackText); err != nil {
 						sendErr = err
 						cancelSynth()
@@ -684,6 +705,7 @@ func (c *ChatSkill) streamAndPlay(
 						cancelSynth()
 						break
 					}
+					markAISpeaking()
 					if err := sess.StartPlay(device.DefaultPlayConfig()); err != nil {
 						sendErr = err
 						cancelSynth()
@@ -729,6 +751,7 @@ func (c *ChatSkill) streamAndPlay(
 				}
 				if switchedToPCM && pcmTTS != nil {
 					log.Printf("🤖 [chat] ai(pcm-failover): %s", sentence)
+					markAISpeaking()
 					if err := c.playViaLocalPCM(playCtx, sess, pcmTTS, sentence); err != nil {
 						errCh <- err
 						return
@@ -743,6 +766,7 @@ func (c *ChatSkill) streamAndPlay(
 				}
 				if pcmTTS != nil {
 					// offline_only online path: dynamic timeout + 0-dropped-sentence failover to local PCM.
+					markAISpeaking()
 					err := sess.PlayTTSContext(playCtx, sentence, nativeTTSTimeoutMs(sentence))
 					if err != nil {
 						if playCtx.Err() != nil {
@@ -759,6 +783,7 @@ func (c *ChatSkill) streamAndPlay(
 					}
 					continue
 				}
+				markAISpeaking()
 				if err := playSentence(playCtx, sess, sentence); err != nil {
 					errCh <- err
 					return
@@ -1086,8 +1111,9 @@ func isSentenceEnd(r rune) bool {
 }
 
 var (
-	mdLinkRe        = regexp.MustCompile(`\[([^\]]+)\]\([^)]*\)`)
-	mdListPrefixRe  = regexp.MustCompile(`(?m)^\s*(?:[-*+>|]|\d+[.)、])\s+`)
+	xmlTagRe       = regexp.MustCompile(`</?[a-zA-Z_][a-zA-Z0-9_:-]*>`)
+	mdLinkRe       = regexp.MustCompile(`\[([^\]]+)\]\([^)]*\)`)
+	mdListPrefixRe = regexp.MustCompile(`(?m)^\s*(?:[-*+>|]|\d+[.)、])\s+`)
 )
 
 func isEmojiOrSymbol(r rune) bool {
@@ -1111,8 +1137,9 @@ func isEmojiOrSymbol(r rune) bool {
 	}
 }
 
-// sanitizeForTTS strips Markdown formatting, emoji/pictographs, and returns "" for symbol-only chunks.
+// sanitizeForTTS strips XML/control tags, Markdown formatting, emoji/pictographs, and returns "" for symbol-only chunks.
 func sanitizeForTTS(s string) string {
+	s = xmlTagRe.ReplaceAllString(s, "")
 	s = mdLinkRe.ReplaceAllString(s, "$1")
 	s = mdListPrefixRe.ReplaceAllString(s, "")
 	var b strings.Builder

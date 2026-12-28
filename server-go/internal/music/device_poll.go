@@ -200,6 +200,29 @@ func (p *Player) pollDeviceOnce() {
 		}
 		p.pollIdle++
 		if p.pollIdle >= devicePollIdleCount {
+			// 与 OnPlayingStatus 对齐：真实进度 < 70% 时严禁误判为自然播完乱切下一首，
+			// 同步为 StatePaused 保留当前曲与进度（含分集故事，防被 TTS 抢占后误跳第 2 集）。
+			durMs := song.DurationMs
+			if durMs <= 0 {
+				durMs = p.deviceDurMs
+			}
+			if durMs > 0 {
+				posMs := st.PositionMs
+				if posMs <= 0 && !p.lastPlayURLAt.IsZero() {
+					posMs = (p.currentOffset + now.Sub(p.lastPlayURLAt)).Milliseconds()
+				}
+				if posMs < int64(float64(durMs)*earlyIdleThresholdRatio) {
+					log.Printf("⏸️ [music/player] 轮询: 设备空闲但进度仅 %ds/%ds (<%.0f%%)，判定外部打断，同步为 Paused",
+						posMs/1000, durMs/1000, earlyIdleThresholdRatio*100)
+					p.pollIdle = 0
+					p.state = StatePaused
+					p.pausedAt = now
+					if posMs > 0 {
+						p.currentOffset = time.Duration(posMs) * time.Millisecond
+					}
+					return
+				}
+			}
 			log.Printf("⏭️ [music/player] 轮询: 设备已空闲 (连续 %d 次)，切下一首", p.pollIdle)
 			p.advanceLocked("设备空闲")
 		}

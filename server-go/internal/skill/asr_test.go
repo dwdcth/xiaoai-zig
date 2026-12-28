@@ -502,10 +502,17 @@ func TestASRSkillKwsSpeakerPropagationAndDynamicTail(t *testing.T) {
 		t.Fatalf("OnEvent kws: %v", err)
 	}
 
-	// 8 x 80ms loud (640ms >= 600ms, RMS ~0.12 >> 0.05) + 6 x 80ms quiet (480ms >= 480ms fast tail, < 750ms base).
+	// 16 x 80ms loud (1280ms >= 1200ms, RMS ~0.12 >> 0.05) + 7 x 80ms quiet (560ms >= 500ms fast tail, < 750ms base).
 	loud := makePCMFrame(1280, 4000)
 	silent := makePCMFrame(1280, 0)
-	for _, f := range [][]byte{loud, loud, loud, loud, loud, loud, loud, loud, silent, silent, silent, silent, silent, silent} {
+	frames := make([][]byte, 0, 23)
+	for i := 0; i < 16; i++ {
+		frames = append(frames, loud)
+	}
+	for i := 0; i < 7; i++ {
+		frames = append(frames, silent)
+	}
+	for _, f := range frames {
 		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
 	}
 
@@ -1183,7 +1190,7 @@ func TestASRSkillPCM16FastPathAndWarmupThrottle(t *testing.T) {
 		Language:       "zh",
 		TimeoutSec:     5,
 		RMSThreshold:   0.02,
-		SilenceMs:      580, // high-SNR >=500ms speech should fast-cut at 348ms (3/5*580, >=340ms)
+		SilenceMs:      680, // high-SNR >=1200ms speech should fast-cut at 500ms (max(500, 3/5*680))
 		MinSpeechMs:    160,
 		MaxUtteranceMs: 5000,
 		PreRollMs:      0,
@@ -1208,8 +1215,28 @@ func TestASRSkillPCM16FastPathAndWarmupThrottle(t *testing.T) {
 	loud := makePCMFrame(1280, 4000) // 80ms
 	silent := makePCMFrame(1280, 0)
 
-	// 7 loud (560ms >= 500ms) + 5 silent (400ms >= 348ms, < 580ms base) -> must emit via fast tail + pcm16.
-	for _, f := range [][]byte{loud, loud, loud, loud, loud, loud, loud, silent, silent, silent, silent, silent} {
+	// 1) Throttle check: two onsets within 1.5s must only fire /warmup once.
+	_ = asr.OnStream(ctx, nil, gateway.NewStream("record", loud, nil))
+	adv(500 * time.Millisecond)
+	asr.resetVAD()
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	w1 := warmupCalls
+	mu.Unlock()
+	if w1 != 1 {
+		t.Fatalf("expected 1 warmup on first onset, got %d", w1)
+	}
+
+	// 2) Second onset 500ms later (< 1.5s throttle) must NOT re-trigger /warmup;
+	//    continue with 15 more loud (1280ms total >= 1200ms) + 7 silent (560ms >= 500ms, < 680ms base) to verify fast tail + pcm16.
+	frames := make([][]byte, 0, 23)
+	for i := 0; i < 16; i++ {
+		frames = append(frames, loud)
+	}
+	for i := 0; i < 7; i++ {
+		frames = append(frames, silent)
+	}
+	for _, f := range frames {
 		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
 		adv(80 * time.Millisecond)
 	}
@@ -1220,16 +1247,10 @@ func TestASRSkillPCM16FastPathAndWarmupThrottle(t *testing.T) {
 			t.Fatalf("unexpected transcript: %q", txt)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("expected fast tail cut (348ms) and pcm16 transcription")
+		t.Fatal("expected fast tail cut (500ms) and pcm16 transcription")
 	}
 
-	// Second utterance within 1.5s from first onset must NOT re-trigger /warmup.
-	for _, f := range [][]byte{loud, loud, loud, silent, silent, silent} {
-		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
-		adv(80 * time.Millisecond)
-	}
 	time.Sleep(100 * time.Millisecond)
-
 	mu.Lock()
 	defer mu.Unlock()
 	if pcmCalls != 1 || wavCalls != 0 {

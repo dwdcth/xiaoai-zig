@@ -418,6 +418,10 @@ fn applyToneMark(fin: []const u8, tone: u8, out: []u8) []const u8 {
 ///   2) 原生音素写法：`HH EY1 S IH1 R IY0 :2.2 #0.15 @HEY_SIRI`
 /// 若未显式包含 `@结束`，自动附带内置 6 条退出指令。
 pub fn compileKeywordsConfig(spec: []const u8, out: []u8) ![]const u8 {
+    return compileKeywordsConfigWithThreshold(spec, DEFAULT_KEYWORDS_THRESHOLD, out);
+}
+
+pub fn compileKeywordsConfigWithThreshold(spec: []const u8, default_threshold: f32, out: []u8) ![]const u8 {
     const trimmed_all = std.mem.trim(u8, spec, " \t\r\n;");
     if (trimmed_all.len == 0) {
         if (DEFAULT_KEYWORDS_TXT.len > out.len) return error.BufferTooSmall;
@@ -443,10 +447,14 @@ pub fn compileKeywordsConfig(spec: []const u8, out: []u8) ![]const u8 {
             if (std.mem.eql(u8, label, "结束")) has_exit = true;
 
             // 先检查并收集音节与可选修饰符（:boost / #threshold）
+            var default_th_buf: [16]u8 = undefined;
+            const default_th_s = try std.fmt.bufPrint(&default_th_buf, "#{d:.2}", .{default_threshold});
+            var variant_th_buf: [16]u8 = undefined;
+            const variant_th_s = try std.fmt.bufPrint(&variant_th_buf, "#{d:.2}", .{@max(@as(f32, 0.15), default_threshold)});
             var syls: [24][]const u8 = undefined;
             var n_syl: usize = 0;
             var boost_s: []const u8 = ":2.5";
-            var thresh_s: []const u8 = "#0.10";
+            var thresh_s: []const u8 = default_th_s;
             var it = std.mem.tokenizeAny(u8, rhs, " \t");
             while (it.next()) |tok| {
                 if (tok[0] == ':') {
@@ -475,7 +483,7 @@ pub fn compileKeywordsConfig(spec: []const u8, out: []u8) ![]const u8 {
                     // 偶数位音节放宽为轻声（对齐默认豆包豆包变体策略）
                     try writePinyinSyllable(s, (si & 1) == 1, w);
                 }
-                try w.print(" :2.2 #0.15 @{s}\n", .{label});
+                try w.print(" :2.2 {s} @{s}\n", .{ variant_th_s, label });
             }
             compiled_entries += 1;
         } else {
@@ -1166,4 +1174,15 @@ test "compileKeywordsConfig converts pinyin shorthand & raw phonemes and builds 
 
     // 非法拼音必须返回错误
     try std.testing.expectError(error.InvalidPinyin, compileKeywordsConfig("坏词=xyz9", &buf));
+
+    // 自定义 kws_threshold=0.22 时主词条与自动轻声变体均不得残留硬编码 #0.10 / #0.15
+    const compiled_hi = try compileKeywordsConfigWithThreshold(
+        "小智小智=xiao3 zhi4 xiao3 zhi4",
+        0.22,
+        &buf,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, compiled_hi, "#0.22 @小智小智") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compiled_hi, "#0.10") == null);
+    try std.testing.expect(std.mem.indexOf(u8, compiled_hi, "#0.15") == null);
+    try std.testing.expect(std.mem.indexOf(u8, compiled_hi, ":2.2 #0.22 @小智小智") != null);
 }

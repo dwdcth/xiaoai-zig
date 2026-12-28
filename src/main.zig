@@ -285,7 +285,7 @@ fn runMain(init: std.process.Init) !void {
     const kw_compiled_buf = try gpa.alloc(u8, 16 * 1024);
     defer gpa.free(kw_compiled_buf);
     const kw_text: []const u8 = if (cfg.keywords.len > 0)
-        try decoder_mod.compileKeywordsConfig(cfg.keywords, kw_compiled_buf)
+        try decoder_mod.compileKeywordsConfigWithThreshold(cfg.keywords, cfg.kws_threshold, kw_compiled_buf)
     else if (cfg.keywords_file.len > 0) blk: {
         kw_owned = try std.Io.Dir.cwd().readFileAlloc(io, cfg.keywords_file, gpa, .limited(64 << 10));
         break :blk kw_owned.?;
@@ -571,7 +571,7 @@ fn runMain(init: std.process.Init) !void {
 
                     // 实时热重建 Aho-Corasick 唤醒词前缀树（无需重启！）
                     const new_kw_txt: []const u8 = if (cfg.keywords.len > 0)
-                        (decoder_mod.compileKeywordsConfig(cfg.keywords, kw_compiled_buf) catch decoder_mod.DEFAULT_KEYWORDS_TXT)
+                        (decoder_mod.compileKeywordsConfigWithThreshold(cfg.keywords, cfg.kws_threshold, kw_compiled_buf) catch decoder_mod.DEFAULT_KEYWORDS_TXT)
                     else
                         decoder_mod.DEFAULT_KEYWORDS_TXT;
                     if (decoder_mod.ContextGraph.init(gpa, cfg.kws_score, cfg.kws_threshold)) |*new_cg_val| {
@@ -753,6 +753,9 @@ fn runMain(init: std.process.Init) !void {
                                 }
                                 if (!cli.kws_only) {
                                     const eff = router.onKwsHit(hit, t_now);
+                                    if (eff.switch_open_xiaoai or eff.start_doubao_session or eff.close_session or eff.interrupt_playback) {
+                                        kws_dec.reset();
+                                    }
                                     if (eff.interrupt_playback) _ = aplay.interrupt();
                                     if (eff.cancel_cloud_response) o2_sess.cancelResponse();
                                     if (eff.led_mode) |lm| led.setMode(io, lm);

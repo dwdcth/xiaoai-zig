@@ -507,12 +507,13 @@ func (s *ASRSkill) resetVAD() {
 }
 
 func (s *ASRSkill) maybeFinishUtteranceLocked(cfg gateway.ASRConfig, rms float64, now time.Time) finishResult {
-	// Two-stage dynamic tail silence: cut cleanly after speech drops below 10% of peak RMS.
+	// Two-stage dynamic tail silence: only fast-cut longer utterances (>=1200ms) with floor >=500ms
+	// so natural breathing pauses like "播放...神奇校车第一集" are never sliced in half.
 	effectiveSilenceMs := cfg.SilenceMs
-	if s.speechMs >= 500 && s.peakRMS >= cfg.RMSThreshold*2.5 && rms < math.Max(0.006, s.peakRMS*0.10) {
+	if s.speechMs >= 1200 && s.peakRMS >= cfg.RMSThreshold*2.5 && rms < math.Max(0.006, s.peakRMS*0.10) {
 		fast := (cfg.SilenceMs * 3) / 5
-		if fast < 340 {
-			fast = 340
+		if fast < 500 {
+			fast = 500
 		}
 		if fast < effectiveSilenceMs {
 			effectiveSilenceMs = fast

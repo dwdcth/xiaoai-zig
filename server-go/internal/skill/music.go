@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sync"
+	"time"
 
 	"yinxiang/server-go/internal/device"
 	"yinxiang/server-go/internal/gateway"
@@ -291,9 +292,13 @@ func (s *MusicSkill) Stop() {
 }
 
 // ExecuteText dispatches a natural-language music command directly into the in-process MusicSkill module.
+// When AI TTS is currently speaking (e.g. model emitted a filler phrase alongside music_control),
+// execution is deferred asynchronously until AISpeaking drops + 150ms buffer so PlayURL never overlaps TTS
+// and never deadlocks AgentProvider.runLoop waiting for streamAndPlay to exit.
 func (s *MusicSkill) ExecuteText(text string) (bool, string) {
 	s.mu.RLock()
 	mod := s.mod
+	sess := s.sess
 	s.mu.RUnlock()
 	if mod == nil {
 		return false, "音乐模块未启用"
@@ -313,6 +318,21 @@ func (s *MusicSkill) ExecuteText(text string) (bool, string) {
 	lineBytes, _ := json.Marshal(lineObj)
 	wrapBytes, _ := json.Marshal(map[string]string{"NewLine": string(lineBytes)})
 	raw := json.RawMessage(wrapBytes)
+
+	if sess != nil && sess.AISpeaking() {
+		go func(target *device.Session, m *music.Module, payload json.RawMessage, cmd string) {
+			deadline := time.Now().Add(10 * time.Second)
+			for target.AISpeaking() && time.Now().Before(deadline) {
+				time.Sleep(25 * time.Millisecond)
+			}
+			time.Sleep(150 * time.Millisecond)
+			if !m.OnEvent("instruction", &payload) {
+				log.Printf("⚠️ [music] deferred ExecuteText unmatched: %q", cmd)
+			}
+		}(sess, mod, raw, text)
+		return true, "已安排在语音播报完成后执行音乐指令：" + text
+	}
+
 	handled := mod.OnEvent("instruction", &raw)
 	if !handled {
 		return false, "未匹配到音乐操作：" + text

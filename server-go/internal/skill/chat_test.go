@@ -1082,3 +1082,28 @@ func TestChatSkillOfflineOnlyModeFailoverAndRecovery(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func TestSanitizeForTTSStripsXMLTagsAndDeferredMusicExecuteText(t *testing.T) {
+	if got := sanitizeForTTS("</think>"); got != "" {
+		t.Fatalf("expected </think> stripped to empty, got %q", got)
+	}
+	if got := sanitizeForTTS("好的</think>正在播放<tool_call>晴天</tool_call>"); got != "好的正在播放晴天" {
+		t.Fatalf("unexpected sanitizeForTTS output: %q", got)
+	}
+
+	// MusicSkill.ExecuteText defers execution while AISpeaking is true without deadlocking.
+	dir := t.TempDir()
+	cfg := gateway.DefaultConfig()
+	cfg.Music.Enabled = true
+	cfg.Music.Dirs = []string{dir}
+	cfg.Music.HTTP.Port = 0
+	cfg.Music.Search.IndexFile = ""
+	cfg.Music.History.StateDB = ":memory:"
+	sess, _, _, _ := newMockSession(t)
+	sess.SetAISpeaking(true)
+	ms := NewMusicSkill(cfg.Music, sess)
+	if handled, msg := ms.ExecuteText("播放测试"); !handled || !strings.Contains(msg, "播报完成") {
+		t.Fatalf("expected deferred handled=true while AISpeaking, got handled=%v msg=%q", handled, msg)
+	}
+	sess.SetAISpeaking(false)
+}

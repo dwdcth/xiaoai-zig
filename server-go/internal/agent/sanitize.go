@@ -14,9 +14,10 @@ var (
 // StreamSanitizer strips <think>...</think>, <thinking>...</thinking>, <tool_call>...</tool_call>,
 // <minimax:tool_call>...</minimax:tool_call>, and echoed bracketed meta tags incrementally across SSE chunks.
 type StreamSanitizer struct {
-	buf      string
-	inHidden bool
-	closeTag string
+	buf            string
+	inHidden       bool
+	closeTag       string
+	emittedVisible bool
 }
 
 // Feed processes an incremental token delta and returns the safe visible text ready to emit.
@@ -26,6 +27,16 @@ func (s *StreamSanitizer) Feed(delta string) string {
 	}
 	s.buf += delta
 	var out strings.Builder
+	writeVisible := func(seg string) {
+		if seg == "" {
+			return
+		}
+		clean := cleanBracketNoise(seg)
+		if strings.TrimSpace(clean) != "" {
+			s.emittedVisible = true
+		}
+		out.WriteString(clean)
+	}
 
 	for len(s.buf) > 0 {
 		if s.inHidden {
@@ -44,26 +55,50 @@ func (s *StreamSanitizer) Feed(delta string) string {
 			continue
 		}
 
-		// Find earliest opening tag.
+		// Find earliest opening OR orphan closing tag.
 		bestIdx := -1
-		bestTag := -1
+		bestLen := 0
+		bestIsClose := false
+		bestOpenIdx := -1
+		bestCloseTag := ""
 		for i, tag := range thinkOpenTags {
 			if idx := strings.Index(s.buf, tag); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
 				bestIdx = idx
-				bestTag = i
+				bestLen = len(tag)
+				bestIsClose = false
+				bestOpenIdx = i
+			}
+		}
+		for _, tag := range thinkCloseTags {
+			if idx := strings.Index(s.buf, tag); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
+				bestIdx = idx
+				bestLen = len(tag)
+				bestIsClose = true
+				bestCloseTag = tag
 			}
 		}
 		if bestIdx >= 0 {
-			out.WriteString(s.buf[:bestIdx])
-			s.buf = s.buf[bestIdx+len(thinkOpenTags[bestTag]):]
+			if bestIsClose {
+				isThinkClose := bestCloseTag == "</think>" || bestCloseTag == "</thinking>"
+				if isThinkClose && !s.emittedVisible {
+					// Headless reasoning emitted before an orphan </think>: discard everything before it.
+					out.Reset()
+				} else {
+					writeVisible(s.buf[:bestIdx])
+				}
+				s.buf = s.buf[bestIdx+bestLen:]
+				continue
+			}
+			writeVisible(s.buf[:bestIdx])
+			s.buf = s.buf[bestIdx+bestLen:]
 			s.inHidden = true
-			s.closeTag = thinkCloseTags[bestTag]
+			s.closeTag = thinkCloseTags[bestOpenIdx]
 			continue
 		}
 
-		// Hold back a potential partial opening tag at the end of the buffer.
-		if lt := strings.LastIndexByte(s.buf, '<'); lt >= 0 && couldBeOpenTagPrefix(s.buf[lt:]) {
-			out.WriteString(s.buf[:lt])
+		// Hold back a potential partial opening or closing tag at the end of the buffer.
+		if lt := strings.LastIndexByte(s.buf, '<'); lt >= 0 && couldBeTagPrefix(s.buf[lt:]) {
+			writeVisible(s.buf[:lt])
 			s.buf = s.buf[lt:]
 			break
 		}
@@ -73,17 +108,17 @@ func (s *StreamSanitizer) Feed(delta string) string {
 			if strings.HasPrefix("[Tool Call:", s.buf[lb:]) || strings.HasPrefix(s.buf[lb:], "[Tool Call:") ||
 				strings.HasPrefix("[当前时间：", s.buf[lb:]) || strings.HasPrefix(s.buf[lb:], "[当前时间：") ||
 				strings.HasPrefix("[说话人 ", s.buf[lb:]) || strings.HasPrefix(s.buf[lb:], "[说话人 ") {
-				out.WriteString(s.buf[:lb])
+				writeVisible(s.buf[:lb])
 				s.buf = s.buf[lb:]
 				break
 			}
 		}
 
-		out.WriteString(s.buf)
+		writeVisible(s.buf)
 		s.buf = ""
 	}
 
-	return cleanBracketNoise(out.String())
+	return out.String()
 }
 
 // Flush emits any remaining non-hidden text at end of stream.
@@ -96,11 +131,20 @@ func (s *StreamSanitizer) Flush() string {
 	}
 	rem := s.buf
 	s.buf = ""
-	return cleanBracketNoise(rem)
+	clean := cleanBracketNoise(rem)
+	if strings.TrimSpace(clean) != "" {
+		s.emittedVisible = true
+	}
+	return clean
 }
 
-func couldBeOpenTagPrefix(tail string) bool {
+func couldBeTagPrefix(tail string) bool {
 	for _, tag := range thinkOpenTags {
+		if strings.HasPrefix(tag, tail) {
+			return true
+		}
+	}
+	for _, tag := range thinkCloseTags {
 		if strings.HasPrefix(tag, tail) {
 			return true
 		}
