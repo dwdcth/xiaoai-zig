@@ -32,3 +32,6 @@ venv/
 
 # Runtime server-go data (SQLite DB, WAL/SHM)
 server-go/data/
+
+# Compiled Android NDK helper binaries
+tools/mnn-asr-server/mnn_asr_server
