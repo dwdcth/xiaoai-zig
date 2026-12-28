@@ -725,6 +725,12 @@ func (m *Module) classifyInstruction(text, normalized string) func() {
 			m.handleContinueStory()
 		}
 	}
+	if IsWhatPlayingQuery(normalized) {
+		return func() {
+			log.Printf("🎯 [music] 命中曲目查询: %q", text)
+			m.handleWhatPlaying()
+		}
+	}
 	if keyword := m.extractKeyword(text, m.config.Commands.DownloadKeywords); keyword != "" {
 		return func() {
 			log.Printf("🎯 [music] 命中 download_keywords: 提取关键词=%q", keyword)

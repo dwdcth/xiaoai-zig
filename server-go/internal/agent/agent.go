@@ -20,8 +20,10 @@ import (
 const (
 	defaultMaxSteps           = 4
 	defaultFailoverCoolMs     = 30000
+	defaultVoiceMaxTokens     = 350
+	cotLeakFallback           = "抱歉，我刚才没组织好语言，你可以再说一遍吗？"
 	ungroundedPromiseFallback = "没听清你想听什么，可以再说一遍吗？"
-	voiceSystemTailAnchor     = "【语音播报规则】始终使用简体中文口语化回复，简短自然（通常2到4句话），严禁输出Markdown符号、表格、代码块、URL链接、XML/HTML标签或Emoji；若没听清用户意思，只用一句简短中文温和请对方再说一遍；用户要求讲笑话或故事时直接开讲，不要先加客套前缀或标题；调用music_control时直接发tool_call，不要先输出前置口头客套话；涉及播放、切歌、选集、暂停或继续音乐/故事时，必须实际调用music_control工具，未实际调用工具时严禁口头承诺“好的，我这就给你播放/切到/换到/正在播放…”，即使历史对话刚讨论过某个节目或收到疑似误识别的短词，也只能温和请对方再说一遍。"
+	voiceSystemTailAnchor     = "【语音播报规则】你的名字是小智，不要自称小爱；严禁输出任何思考过程、上下文回顾或第三人称分析（如“根据之前的对话历史”“用户之前提到了”“回顾上下文”等），只输出直接对用户说的最终简短答复；始终使用简体中文口语化回复，简短自然（通常2到4句话），严禁输出Markdown符号、表格、代码块、URL链接、XML/HTML标签或Emoji；若没听清用户意思，只用一句简短中文温和请对方再说一遍；用户要求讲笑话或故事时直接开讲，不要先加客套前缀或标题；调用music_control时直接发tool_call，不要先输出前置口头客套话；涉及播放、切歌、选集、暂停或继续音乐/故事时，必须实际调用music_control工具，未实际调用工具时严禁口头承诺“好的，我这就给你播放/切到/换到/正在播放…”，即使历史对话刚讨论过某个节目或收到疑似误识别的短词，也只能温和请对方再说一遍。"
 )
 
 var ungroundedPlaybackPromiseRe = regexp.MustCompile(`(我(?:这就|马上|现在|立刻)?(?:给|为)你(?:播放?|切(?:到|回|换|过去)|换(?:到|成)|放(?:一?首|个)?)|(?:正在|马上|这就)(?:为你|给你)?(?:播放?|切(?:到|回|换|过去)|换(?:到|成))|我给你切过去)`)
@@ -275,12 +277,16 @@ func (a *AgentProvider) runLoop(ctx context.Context, req provider.ChatRequest, o
 			stepModel = "" // let fallback use its own configured model during cooldown
 		}
 
+		maxTokens := req.MaxTokens
+		if maxTokens <= 0 {
+			maxTokens = defaultVoiceMaxTokens
+		}
 		stream, err := llm.StreamChat(ctx, provider.ChatRequest{
 			Model:       stepModel,
 			Messages:    messages,
 			Tools:       stepTools,
 			Temperature: req.Temperature,
-			MaxTokens:   req.MaxTokens,
+			MaxTokens:   maxTokens,
 			SessionKey:  req.SessionKey,
 			SpeakerID:   req.SpeakerID,
 		})
@@ -353,6 +359,10 @@ func (a *AgentProvider) runLoop(ctx context.Context, req provider.ChatRequest, o
 						return err
 					}
 				}
+				if sanitizer.CoTTripped() {
+					log.Printf("🚫 [agent] truncated untagged CoT monologue leak")
+					break
+				}
 			}
 		}
 		_ = stream.Close()
@@ -376,6 +386,16 @@ func (a *AgentProvider) runLoop(ctx context.Context, req provider.ChatRequest, o
 					return err
 				}
 			}
+		}
+
+		if sanitizer.CoTTripped() {
+			if !promiseChecked && promiseBuf.Len() > 0 {
+				return flushPromiseBuf()
+			}
+			if !emittedAnyText {
+				return emit(cotLeakFallback)
+			}
+			return nil
 		}
 
 		if len(toolCalls) == 0 {
@@ -431,10 +451,14 @@ func (a *AgentProvider) runLoop(ctx context.Context, req provider.ChatRequest, o
 }
 
 func (a *AgentProvider) streamFallbackOnly(ctx context.Context, req provider.ChatRequest, messages []provider.ChatMessage, emit func(string) error) error {
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = defaultVoiceMaxTokens
+	}
 	st, err := a.fallback.StreamChat(ctx, provider.ChatRequest{
 		Messages:    messages,
 		Temperature: req.Temperature,
-		MaxTokens:   req.MaxTokens,
+		MaxTokens:   maxTokens,
 		SessionKey:  req.SessionKey,
 		SpeakerID:   req.SpeakerID,
 	})
@@ -443,6 +467,7 @@ func (a *AgentProvider) streamFallbackOnly(ctx context.Context, req provider.Cha
 	}
 	defer st.Close()
 	var sanitizer StreamSanitizer
+	emittedAny := false
 	for {
 		ch, rerr := st.Recv()
 		if errors.Is(rerr, io.EOF) {
@@ -453,14 +478,25 @@ func (a *AgentProvider) streamFallbackOnly(ctx context.Context, req provider.Cha
 		}
 		if ch.Content != "" {
 			if clean := sanitizer.Feed(ch.Content); clean != "" {
+				emittedAny = true
 				if err := emit(clean); err != nil {
 					return err
 				}
 			}
+			if sanitizer.CoTTripped() {
+				log.Printf("🚫 [agent] truncated untagged CoT monologue leak on fallback")
+				break
+			}
 		}
 	}
 	if tail := sanitizer.Flush(); tail != "" {
-		return emit(tail)
+		emittedAny = true
+		if err := emit(tail); err != nil {
+			return err
+		}
+	}
+	if sanitizer.CoTTripped() && !emittedAny {
+		return emit(cotLeakFallback)
 	}
 	return nil
 }

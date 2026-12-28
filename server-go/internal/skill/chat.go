@@ -1244,7 +1244,7 @@ func isBareWakeWord(text string) bool {
 		b.WriteRune(r)
 	}
 	switch b.String() {
-	case "小智小智", "小子小子", "小智":
+	case "小智", "小智小智", "小子", "小子小子", "小志", "小志小志", "小治", "小治小治", "小知", "小知小知", "小做", "小做小做", "小车小车":
 		return true
 	default:
 		return false

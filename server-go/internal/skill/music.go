@@ -311,6 +311,19 @@ func (s *MusicSkill) Status() music.Status {
 	return mod.Status()
 }
 
+// PlaybackStatusSummary returns a synchronous status summary of current or last playback
+// without entering the deferred AISpeaking execution queue.
+func (s *MusicSkill) PlaybackStatusSummary() string {
+	s.mu.RLock()
+	mod := s.mod
+	s.mu.RUnlock()
+	if mod == nil {
+		return "status=disabled 音乐模块未启用"
+	}
+	_, detail := mod.DescribePlayback()
+	return detail
+}
+
 // OnEvent forwards instruction and playing events to the music module, returning handled=true when consumed.
 func (s *MusicSkill) OnEvent(_ context.Context, sess *device.Session, event gateway.Event) (bool, error) {
 	s.mu.Lock()

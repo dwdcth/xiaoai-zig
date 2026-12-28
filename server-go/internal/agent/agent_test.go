@@ -459,3 +459,72 @@ func TestAgentProviderBlocksUngroundedPlaybackPromise(t *testing.T) {
 		t.Fatal("expected '我喜欢' not held by promise prefix check")
 	}
 }
+
+type syncStatusMusicCtrl struct {
+	execSummary   string
+	statusSummary string
+}
+
+func (s *syncStatusMusicCtrl) ExecuteText(string) (bool, string) { return true, s.execSummary }
+func (s *syncStatusMusicCtrl) PlaybackStatusSummary() string     { return s.statusSummary }
+
+func TestMusicToolStatusUsesSyncSummaryAndNoXiaoAiMention(t *testing.T) {
+	tool := NewMusicTool(&syncStatusMusicCtrl{
+		execSummary:   "已安排在语音播报完成后执行音乐指令：现在在放什么歌",
+		statusSummary: `status=playing title="我们的歌谣" singer="凤凰传奇" pos_sec=42 remaining=3`,
+	})
+	def := tool.Definition()
+	if strings.Contains(def.Function.Description, "小爱") {
+		t.Fatalf("tool description must not mention 小爱: %q", def.Function.Description)
+	}
+	out, err := tool.Execute(context.Background(), ToolContext{}, json.RawMessage(`{"action":"status"}`))
+	if err != nil {
+		t.Fatalf("Execute status: %v", err)
+	}
+	if !strings.Contains(out, "我们的歌谣") || !strings.Contains(out, "凤凰传奇") || strings.Contains(out, "已安排") {
+		t.Fatalf("expected sync playback summary, got %q", out)
+	}
+	if tm, ok := tool.(TerminalTool); ok && tm.IsTerminal(json.RawMessage(`{"action":"status"}`), nil) {
+		t.Fatal("status action must NOT be terminal")
+	}
+}
+
+func TestAgentTruncatesUntaggedCoTAndSetsDefaultMaxTokens(t *testing.T) {
+	llm := &scriptedLLM{
+		name: "primary",
+		steps: []func(provider.ChatRequest) (provider.LLMStream, error){
+			func(provider.ChatRequest) (provider.LLMStream, error) {
+				return &scriptedStream{chunks: []provider.ChatChunk{
+					{Content: "根据之前"},
+					{Content: "的对话历史，而且用户之前还提到了《神奇校车》。回顾上下文：1. 用户问…"},
+				}}, nil
+			},
+		},
+	}
+	ap, err := NewAgentProvider(Config{Primary: llm, Registry: NewRegistry(), MaxSteps: 2})
+	if err != nil {
+		t.Fatalf("NewAgentProvider: %v", err)
+	}
+	st, err := ap.StreamChat(context.Background(), provider.ChatRequest{
+		Model:    "agnes-3.0-flash",
+		Messages: []provider.ChatMessage{{Role: provider.RoleUser, Content: "这首歌叫什么"}},
+	})
+	if err != nil {
+		t.Fatalf("StreamChat: %v", err)
+	}
+	if got := readAllStream(t, st); got != cotLeakFallback {
+		t.Fatalf("expected CoT leak blocked -> %q, got %q", cotLeakFallback, got)
+	}
+	if len(llm.reqs) != 1 || llm.reqs[0].MaxTokens != defaultVoiceMaxTokens {
+		t.Fatalf("expected default MaxTokens=%d, got %+v", defaultVoiceMaxTokens, llm.reqs)
+	}
+	if !strings.Contains(voiceSystemTailAnchor, "小智") || !strings.Contains(voiceSystemTailAnchor, "回顾上下文") {
+		t.Fatalf("expected voiceSystemTailAnchor identity & CoT rules, got %q", voiceSystemTailAnchor)
+	}
+
+	var san StreamSanitizer
+	got := san.Feed("这是凤凰传奇的《我们的歌谣》。回顾") + san.Feed("上下文：用户问") + san.Feed("后续垃圾") + san.Flush()
+	if got != "这是凤凰传奇的《我们的歌谣》。" || !san.CoTTripped() {
+		t.Fatalf("expected clean prefix kept and tail truncated, got=%q tripped=%v", got, san.CoTTripped())
+	}
+}

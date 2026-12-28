@@ -315,6 +315,30 @@ func parseInt(s string) int {
 	return n
 }
 
+// IsWhatPlayingQuery 判断是否为“正在播什么歌/谁唱的”查询问句。
+// 必须在 classifyInstruction 中置于 extractPlayKeyword 之前，避免“播放的是什么的歌”被误截去“播放”搜歌；
+// 同时要求包含疑问特征，避免误伤“播放凤凰传奇的歌”或“播放什么歌”等点歌句。
+var whatPlayingQueryPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`^(?:现在|当前|目前|刚刚|刚才)?(?:正在|在)?(?:播放|播|放|听|唱)的是(?:什么|啥|哪首|哪一首|谁的)(?:的)?(?:歌|歌曲|音乐|故事|名字)?$`),
+	regexp.MustCompile(`^(?:这首歌|这首|这个故事)(?:叫什么(?:名字)?|是什么(?:歌)?|是谁唱的)$`),
+	regexp.MustCompile(`^谁唱的(?:这首歌)?$`),
+	regexp.MustCompile(`^(?:现在|当前)(?:在放|在播|放的|播的)(?:什么|啥)(?:歌|歌曲|故事)?$`),
+}
+
+func IsWhatPlayingQuery(normalized string) bool {
+	norm := NormalizedForMatch(normalized)
+	if norm == "" {
+		return false
+	}
+	norm = strings.TrimRight(norm, "啊呢呀吗吧嘛")
+	for _, re := range whatPlayingQueryPatterns {
+		if re.MatchString(norm) {
+			return true
+		}
+	}
+	return false
+}
+
 // parseEpisodeNumber 解析 episodeRegex 捕获组里的集数：优先按阿拉伯数字解析，
 // 失败（含中文数字字符）则按中文数字解析。
 func parseEpisodeNumber(s string) int {

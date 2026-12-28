@@ -743,6 +743,16 @@ func (p *Player) IsPaused() bool {
 	return p.state == StatePaused
 }
 
+// PausedAt 返回进入 StatePaused 的时刻；非暂停态或未记录时 ok=false。
+func (p *Player) PausedAt() (time.Time, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.state != StatePaused || p.pausedAt.IsZero() {
+		return time.Time{}, false
+	}
+	return p.pausedAt, true
+}
+
 // PositionMs 估算当前曲的播放位置（毫秒）。设备端没有可靠的进度查询接口，
 // 用"开始播放时间 + 起播偏移 - 暂停时长"估算，精度在秒级，足够断点续播用。
 func (p *Player) PositionMs() int64 {

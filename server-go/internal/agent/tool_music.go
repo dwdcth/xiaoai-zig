@@ -30,7 +30,7 @@ func (t *musicTool) Definition() provider.ToolDefinition {
 		Type: "function",
 		Function: provider.ToolFunctionDef{
 			Name:        "music_control",
-			Description: "控制小爱音箱本地和在线音乐/故事播放（搜索播放歌曲/歌手/剧集、暂停、继续、上一首、下一首、收藏）。调用本工具时直接发送 tool_call，不要输出前置口头客套话。",
+			Description: "控制当前智能音箱本地和在线音乐/故事播放（搜索播放歌曲/歌手/剧集、暂停、继续、上一首、下一首、收藏、查询当前曲目状态）。调用本工具时直接发送 tool_call，不要输出前置口头客套话。",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -80,6 +80,9 @@ func (t *musicTool) Execute(_ context.Context, _ ToolContext, rawArgs json.RawMe
 	case "favorite":
 		cmdText = "收藏这首歌"
 	case "status":
+		if st, ok := t.ctrl.(interface{ PlaybackStatusSummary() string }); ok {
+			return st.PlaybackStatusSummary(), nil
+		}
 		cmdText = "现在在放什么歌"
 	default:
 		return "", fmt.Errorf("不支持的音乐动作: %s", args.Action)

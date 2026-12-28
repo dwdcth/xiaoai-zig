@@ -16,6 +16,7 @@ import (
 	"yinxiang/server-go/internal/device"
 	"yinxiang/server-go/internal/gateway"
 	"yinxiang/server-go/internal/memory"
+	"yinxiang/server-go/internal/music"
 	"yinxiang/server-go/internal/provider"
 )
 
@@ -1182,5 +1183,73 @@ func TestChatSkillSlowQueryWaitCueSerialized(t *testing.T) {
 	mu.Unlock()
 	if got != "cue_start,cue_end,reply_start" {
 		t.Fatalf("expected strictly serialized cue_start,cue_end,reply_start, got %s", got)
+	}
+}
+
+func TestChatSkillBareHomophoneWakeWordAndSyncMusicStatus(t *testing.T) {
+	cfg := gateway.DefaultConfig()
+	cfg.ReplyPrefix = ""
+	if !strings.Contains(cfg.Prompt.System, "小智") || !strings.Contains(cfg.Prompt.System, "不要自称小爱") {
+		t.Fatalf("unexpected default Prompt.System: %q", cfg.Prompt.System)
+	}
+	var mu sync.Mutex
+	var ttsTexts []string
+	rpc := gateway.NewRPC()
+	handlers := gateway.NewMessageHandlers(rpc)
+	defer handlers.Close()
+	mgr := gateway.NewMessageManager(rpc, handlers)
+	sess := device.NewSession(mgr)
+	rpc.Init(func(req gateway.Request) error {
+		var script string
+		if req.Payload != nil {
+			_ = json.Unmarshal(*req.Payload, &script)
+		}
+		mu.Lock()
+		ttsTexts = append(ttsTexts, script)
+		mu.Unlock()
+		go func() {
+			res := json.RawMessage(`{"stdout":"","stderr":"","exit_code":0}`)
+			rpc.OnResponse(gateway.Response{ID: req.ID, Data: &res})
+		}()
+		return nil
+	})
+
+	var llmCalls int
+	llm := &countingFakeLLM{onCall: func() {
+		mu.Lock()
+		llmCalls++
+		mu.Unlock()
+	}}
+	chat := NewChatSkill(cfg, llm, "m")
+	for _, w := range []string{"小志，小志。", "小治小治", "小知，小知", "小车小车"} {
+		if err := chat.HandleText(context.Background(), sess, w); err != nil {
+			t.Fatalf("HandleText(%q): %v", w, err)
+		}
+	}
+	mu.Lock()
+	gotCalls := llmCalls
+	mu.Unlock()
+	if gotCalls != 0 {
+		t.Fatalf("bare homophone wake words must not invoke LLM, got %d calls", gotCalls)
+	}
+	mu.Lock()
+	if len(ttsTexts) != 4 {
+		mu.Unlock()
+		t.Fatalf("expected 4 '我在' replies, got %v", ttsTexts)
+	}
+	for _, s := range ttsTexts {
+		if !strings.Contains(s, "我在") {
+			mu.Unlock()
+			t.Fatalf("expected '我在' reply, got %q", s)
+		}
+	}
+	mu.Unlock()
+
+	ms := NewMusicSkill(music.MusicConfig{Enabled: true}, sess)
+	sess.SetAISpeaking(true)
+	defer sess.SetAISpeaking(false)
+	summary := ms.PlaybackStatusSummary()
+	if strings.Contains(summary, "已安排") || !strings.HasPrefix(summary, "status=") {
+		t.Fatalf("expected synchronous status summary while AISpeaking, got %q", summary)
 	}
 }

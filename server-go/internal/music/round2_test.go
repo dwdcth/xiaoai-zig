@@ -668,3 +668,74 @@ func TestHandleArtistPlayFallbackSpeaksWaitCueOnce(t *testing.T) {
 		t.Fatalf("unexpected playedURL=%q", playedURL)
 	}
 }
+
+func TestWhatPlayingQueryAndResumeOnRecentPause(t *testing.T) {
+	positives := []string{
+		"播放的是什么的歌",
+		"播放的是什么歌",
+		"这首歌叫什么名字？",
+		"刚刚播的是什么歌？",
+		"现在在放什么歌",
+		"这首歌是谁唱的",
+		"谁唱的",
+	}
+	for _, q := range positives {
+		if !IsWhatPlayingQuery(q) {
+			t.Fatalf("expected IsWhatPlayingQuery(%q) = true", q)
+		}
+	}
+	negatives := []string{
+		"播放凤凰传奇的歌",
+		"播放什么歌",
+		"播放什么歌好听",
+		"来一首凤凰传奇",
+	}
+	for _, q := range negatives {
+		if IsWhatPlayingQuery(q) {
+			t.Fatalf("expected IsWhatPlayingQuery(%q) = false", q)
+		}
+	}
+
+	cfg := &MusicConfig{
+		Enabled: true,
+		HTTP:    HTTPConfig{Port: 18995, BaseURL: "http://127.0.0.1:18995"},
+		Search:  SearchConfig{MaxResults: 10},
+	}
+	cfg.ApplyDefaults()
+	m := New(cfg)
+	var spoken []string
+	resumed := 0
+	m.player = NewPlayer(m.fileSrv, m.indexer, WithWatchdog(false))
+	m.player.speak = func(text string) error {
+		spoken = append(spoken, text)
+		return nil
+	}
+	m.player.playURL = func(string) error { return nil }
+	m.player.runShell = func(script string) (string, error) {
+		if strings.Contains(script, "resume") || strings.Contains(script, "unpause") {
+			resumed++
+		}
+		return "", nil
+	}
+	m.player.mu.Lock()
+	m.player.currentSong = &SongItem{Path: "/opt/server-go/music/我们的歌谣 - 凤凰传奇.mp3"}
+	m.player.state = StatePaused
+	m.player.pausedAt = time.Now().Add(-3 * time.Second)
+	m.player.mu.Unlock()
+
+	job := m.classifyInstruction("播放的是什么的歌", NormalizedForMatch("播放的是什么的歌"))
+	if job == nil {
+		t.Fatal("expected classifyInstruction to handle '播放的是什么的歌'")
+	}
+	job()
+	if len(spoken) != 1 || !strings.Contains(spoken[0], "凤凰传奇") || !strings.Contains(spoken[0], "我们的歌谣") {
+		t.Fatalf("unexpected spoken=%v", spoken)
+	}
+	_, detail := m.DescribePlayback()
+	if !strings.Contains(detail, "凤凰传奇") || !strings.Contains(detail, "我们的歌谣") {
+		t.Fatalf("unexpected detail=%q", detail)
+	}
+	if resumed == 0 && m.player.IsPaused() {
+		t.Fatal("expected recent pause (<20s) to auto-resume after speaking track title")
+	}
+}

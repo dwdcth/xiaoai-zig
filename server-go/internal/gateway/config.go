@@ -142,7 +142,7 @@ type ASRConfig struct {
 
 var (
 	// DefaultWakePromptEchoes are standalone prompt/wake echoes discarded on turn 1.
-	DefaultWakePromptEchoes = []string{"我在", "在呢", "小智", "小智小智", "小子小子", "智", "音乐", "纯音乐", "背景音乐", "伴奏"}
+	DefaultWakePromptEchoes = []string{"我在", "在呢", "小智", "小智小智", "小子小子", "智", "小志", "小志小志", "小治", "小治小治", "小知", "小知小知", "小车小车", "音乐", "纯音乐", "背景音乐", "伴奏"}
 	// DefaultWakePrefixTokens are exact wake prefixes stripped from glued first-turn utterances.
 	DefaultWakePrefixTokens = []string{"小智小智", "小子小子", "小智"}
 	// DefaultNearWakePrefixes are common near-homophone wake units stripped safely when repeated or followed by sep+verb.
@@ -329,7 +329,7 @@ func DefaultConfig() *Config {
 			TimeoutSec:  8,
 		},
 		Prompt: PromptConfig{
-			System:     "你是一个智能助手，请用简洁口语化的中文回答用户的问题。",
+			System:     "你是小智，一个聪明、亲切的家用智能音箱语音助手（不要自称小爱或小爱同学）。请用简洁自然的口语化中文回答用户问题。",
 			InjectTime: true,
 			Timezone:   "Asia/Shanghai",
 		},

@@ -6,6 +6,7 @@ import (
 	"log"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -243,6 +244,174 @@ func (m *Module) handlePlayFavorites() bool {
 	m.player.SetExhaustedHandler(nil)
 	m.player.SetQueue(items)
 	return true
+}
+
+func firstNonEmptyMusicStr(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+// extractCleanTrackMeta 从 SongItem（结合本地索引及 "<歌名> - <歌手>" 文件名）提取干净的元数据，
+// 避免把 "我们的歌谣 - 凤凰传奇" 当作歌名和歌手重复朗读。
+func (m *Module) extractCleanTrackMeta(item SongItem) (title, singer, series string, episode int) {
+	title = strings.TrimSpace(item.Title)
+	singer = strings.TrimSpace(item.Singer)
+	series = strings.TrimSpace(item.SeriesName)
+	episode = item.Episode
+
+	var idxSong IndexedSong
+	var found bool
+	if m.indexer != nil && item.Path != "" {
+		idxSong, found = m.indexer.SongByPath(item.Path)
+	}
+	if found {
+		if episode == 0 && idxSong.Episode > 0 {
+			episode = idxSong.Episode
+		}
+	}
+	if series == "" && episode > 0 {
+		series = strings.TrimSpace(inferSeriesFromTitle(item.DisplayName()))
+	}
+
+	if title == "" && singer == "" && strings.HasPrefix(item.Path, "lx:") {
+		raw := strings.TrimPrefix(item.Path, "lx:")
+		if parts := strings.SplitN(raw, "-", 2); len(parts) == 2 {
+			singer = strings.TrimSpace(parts[0])
+			title = strings.TrimSpace(parts[1])
+		} else {
+			title = strings.TrimSpace(raw)
+		}
+	}
+
+	stem := title
+	if stem == "" && item.Path != "" && !strings.HasPrefix(item.Path, "lx:") {
+		base := filepath.Base(item.Path)
+		stem = strings.TrimSpace(strings.TrimSuffix(base, filepath.Ext(base)))
+	}
+	if (title == "" || singer == "") && strings.Contains(stem, " - ") {
+		parts := strings.SplitN(stem, " - ", 2)
+		left := strings.TrimSpace(parts[0])
+		right := strings.TrimSpace(parts[1])
+		if found && idxSong.ArtistLower != "" && lxNormalize(left) == lxNormalize(idxSong.ArtistLower) {
+			if singer == "" {
+				singer = left
+			}
+			if title == "" || title == stem {
+				title = right
+			}
+		} else {
+			if title == "" || title == stem {
+				title = left
+			}
+			if singer == "" {
+				singer = right
+			}
+		}
+	}
+
+	if found {
+		if title == "" && idxSong.TitleLower != "" {
+			title = strings.TrimSpace(idxSong.TitleLower)
+		}
+		if singer == "" && idxSong.ArtistLower != "" {
+			singer = strings.TrimSpace(idxSong.ArtistLower)
+		}
+	}
+	if title == "" {
+		title = strings.TrimSpace(stem)
+	}
+	if singer != "" && strings.HasSuffix(strings.ToLower(title), " - "+strings.ToLower(singer)) {
+		title = strings.TrimSpace(title[:len(title)-len(" - "+singer)])
+	}
+	return title, singer, series, episode
+}
+
+// DescribePlayback 同步返回当前或最近播放曲目的口语化播报文本及 LLM 工具结构化摘要。
+func (m *Module) DescribePlayback() (spoken string, detail string) {
+	if p := m.getPlayer(); p != nil {
+		if snap, ok := p.Snapshot(); ok {
+			title, singer, series, episode := m.extractCleanTrackMeta(snap.Current)
+			pausedAt, isPausedAt := p.PausedAt()
+			justPaused := snap.Paused && isPausedAt && time.Since(pausedAt) < 20*time.Second
+			prefix := "当前播放的是"
+			if snap.Paused && !justPaused {
+				prefix = "刚才播放的是"
+			}
+			if episode > 0 {
+				name := firstNonEmptyMusicStr(series, title, snap.Current.DisplayName())
+				spoken = fmt.Sprintf("%s《%s》第%d集", prefix, name, episode)
+			} else if singer != "" && title != "" {
+				spoken = fmt.Sprintf("%s%s的《%s》", prefix, singer, title)
+			} else {
+				name := firstNonEmptyMusicStr(title, snap.Current.DisplayName())
+				spoken = fmt.Sprintf("%s《%s》", prefix, name)
+			}
+			stateStr := "playing"
+			if snap.Paused {
+				stateStr = "paused"
+			}
+			posSec := snap.PositionMs / 1000
+			if episode > 0 {
+				detail = fmt.Sprintf("status=%s title=%q singer=%q series=%q episode=%d pos_sec=%d remaining=%d",
+					stateStr, title, singer, series, episode, posSec, len(snap.Remaining))
+			} else {
+				detail = fmt.Sprintf("status=%s title=%q singer=%q pos_sec=%d remaining=%d",
+					stateStr, title, singer, posSec, len(snap.Remaining))
+			}
+			return spoken, detail
+		}
+	}
+
+	var musicHist MusicHistoryEntry
+	if m.musicHistory != nil {
+		musicHist = m.musicHistory.Get()
+	}
+	var storyHist PlayHistoryEntry
+	if m.history != nil {
+		storyHist = m.history.Get()
+	}
+	if storyHist.SeriesName != "" && (musicHist.Path == "" || storyHist.UpdatedAt.After(musicHist.UpdatedAt)) {
+		spoken = fmt.Sprintf("当前没有在播放，上次播放的是《%s》第%d集", storyHist.SeriesName, storyHist.Episode)
+		detail = fmt.Sprintf("status=idle last_type=story series=%q episode=%d", storyHist.SeriesName, storyHist.Episode)
+		return spoken, detail
+	}
+	if musicHist.Path != "" {
+		title, singer, _, _ := m.extractCleanTrackMeta(SongItem{
+			Path:   musicHist.Path,
+			Title:  musicHist.Title,
+			Singer: musicHist.Singer,
+		})
+		if singer != "" && title != "" {
+			spoken = fmt.Sprintf("当前没有在播放，上次播放的是%s的《%s》", singer, title)
+		} else {
+			name := firstNonEmptyMusicStr(title, filepath.Base(musicHist.Path))
+			spoken = fmt.Sprintf("当前没有在播放，上次播放的是《%s》", name)
+		}
+		detail = fmt.Sprintf("status=idle last_type=music title=%q singer=%q", title, singer)
+		return spoken, detail
+	}
+	return "当前没有正在播放的歌曲或故事", "status=idle"
+}
+
+func (m *Module) handleWhatPlaying() {
+	p := m.getPlayer()
+	shouldResume := false
+	if p != nil {
+		if pausedAt, ok := p.PausedAt(); ok && time.Since(pausedAt) < 20*time.Second {
+			shouldResume = true
+		}
+	}
+	spoken, _ := m.DescribePlayback()
+	if p != nil {
+		_ = p.Speak(spoken)
+		if shouldResume {
+			_ = p.Resume()
+		}
+	}
 }
 
 // handleArtistPlay "播放XX的歌"：先本地按歌手筛选，没有再在线搜这个歌手的多首歌。
