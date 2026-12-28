@@ -104,6 +104,7 @@ pub const OxRuntime = struct {
     local_kws_spk_len: usize = 0,
     local_kws_grp_buf: [16]u8 = undefined,
     local_kws_grp_len: usize = 0,
+    local_kws_was_playing: bool = false,
     /// 本地唤醒后 2.5s 建连握手窗内保留最多 61,440B (~1.92s @16kHz) 预滚语音不排空（u32 兼容 arm32 原子操作）
     kws_preroll_hold_active: std.atomic.Value(bool) = .init(false),
     kws_preroll_hold_until_ms: std.atomic.Value(u32) = .init(0),
@@ -218,6 +219,17 @@ pub const OxRuntime = struct {
         speaker_id: []const u8,
         speaker_group: []const u8,
     ) void {
+        self.notifyLocalKwsEx(io, phrase, speaker_id, speaker_group, false);
+    }
+
+    pub fn notifyLocalKwsEx(
+        self: *OxRuntime,
+        io: std.Io,
+        phrase: []const u8,
+        speaker_id: []const u8,
+        speaker_group: []const u8,
+        was_playing: bool,
+    ) void {
         self.local_kws_mu.lockUncancelable(io);
         const n = @min(phrase.len, self.local_kws_buf.len);
         @memcpy(self.local_kws_buf[0..n], phrase[0..n]);
@@ -228,13 +240,14 @@ pub const OxRuntime = struct {
         const gn = @min(speaker_group.len, self.local_kws_grp_buf.len);
         @memcpy(self.local_kws_grp_buf[0..gn], speaker_group[0..gn]);
         self.local_kws_grp_len = gn;
+        self.local_kws_was_playing = was_playing;
         self.local_kws_mu.unlock(io);
-        // 从当前 tail 往回保留最多 4480B (140ms @16kHz S16LE，2B 偶数对齐)，
-        // 避免零停顿连说「小智小智播放...」切掉块尾首字声母；残留尾音由服务端 stripLeadingWakeOrPrompt 剥离。
+        // 外放打断唤醒（was_playing=true）不回退预滚，避免把唤醒前 140ms 伴奏塞进上行流；
+        // 安静态（was_playing=false）维持 4480B (140ms) 零停顿连说保护。
         const head = self.record_ring.head.load(.acquire);
         const tail = self.record_ring.tail.load(.monotonic);
         const avail = tail -% head;
-        const back = @min(avail, 4480) & ~@as(usize, 1);
+        const back: usize = if (was_playing) 0 else (@min(avail, 4480) & ~@as(usize, 1));
         self.kws_prewake_tail.store(tail -% back, .release);
         self.kws_trim_prewake.store(true, .release);
         self.kws_preroll_hold_until_ms.store(@truncate(nowMs(io) +% 2500), .release);
@@ -255,8 +268,9 @@ pub const OxRuntime = struct {
         @memcpy(spk_buf[0..sn], self.local_kws_spk_buf[0..sn]);
         const gn = self.local_kws_grp_len;
         @memcpy(grp_buf[0..gn], self.local_kws_grp_buf[0..gn]);
+        const was_playing = self.local_kws_was_playing;
         self.local_kws_mu.unlock(io);
-        sendKwsEvent(conn, buf[0..n], spk_buf[0..sn], grp_buf[0..gn]) catch {
+        sendKwsEvent(conn, buf[0..n], spk_buf[0..sn], grp_buf[0..gn], was_playing) catch {
             // 发送失败（刚断线）：重新挂起供下次重连补发
             self.local_kws_pending.store(true, .release);
         };
@@ -571,7 +585,7 @@ pub const OxRuntime = struct {
                 // switch 匹配不在 kws 路径——Go 端 main.go:98 直发）
                 while (kws_mon.poll(io)) |kw| {
                     log.print("[ox] kws.log 唤醒：{s}\n", .{kw});
-                    if (conn.connected()) sendKwsEvent(conn, kw, "", "") catch break;
+                    if (conn.connected()) sendKwsEvent(conn, kw, "", "", false) catch break;
                 }
                 // instruction.log 最终识别 → switch 词命中即轮换端点重连
                 // （不转发，audit §4.2 / Go 端 main.go:92-104）；否则转发 NewLine。
@@ -899,14 +913,14 @@ fn flushUplink(uplink: *ox_media.RecordUplink, conn: *ox_conn.Conn) usize {
 }
 
 /// 发送 kws 唤醒事件（兼容附加端侧声纹 speaker_id 与 speaker_group）。
-fn sendKwsEvent(conn: *ox_conn.Conn, keyword: []const u8, speaker_id: []const u8, speaker_group: []const u8) !void {
+fn sendKwsEvent(conn: *ox_conn.Conn, keyword: []const u8, speaker_id: []const u8, speaker_group: []const u8, was_playing: bool) !void {
     var id_buf: [36]u8 = undefined;
     var seed_bytes: [8]u8 = undefined;
     conn.io.random(&seed_bytes);
     const id = ox.formatUuidV4(std.mem.readInt(u64, &seed_bytes, .little), &id_buf);
     // keyword/speaker 走统一转义（P1-9）：1024B 兜住转义扩张
     var ev_buf: [1024]u8 = undefined;
-    const ev = try ox.encodeEventKwsWithSpeaker(id, keyword, speaker_id, speaker_group, &ev_buf);
+    const ev = try ox.encodeEventKwsEx(id, keyword, speaker_id, speaker_group, was_playing, &ev_buf);
     try conn.sendText(ev);
 }
 
@@ -1418,4 +1432,15 @@ test "notifyLocalKwsWithSpeaker + applyPrewakeTrim 保留尾部 4480B 辅音并 
     for (0..8) |_| rt.pushRecordPcm(&fill_chunk); // 65,536B 塞满
     rt.drainIdleRecordRing(nowMs(io));
     try std_testing.expectEqual(@as(usize, 61_440), rt.record_ring.readable());
+
+    // 6) 外放打断唤醒（was_playing=true）：不回退 4480B，精确裁掉唤醒前全部伴奏，仅保留唤醒后新音频
+    _ = rt.record_ring.read(&out_buf);
+    while (rt.record_ring.readable() > 0) _ = rt.record_ring.read(&out_buf);
+    rt.pushRecordPcm(&prewake);
+    rt.notifyLocalKwsEx(io, "小智小智", "dad", "adult_male", true);
+    rt.pushRecordPcm(&postwake);
+    rt.drainIdleRecordRing(nowMs(io));
+    try std_testing.expectEqual(postwake.len * 2, rt.record_ring.readable());
+    const n2 = rt.record_ring.read(&out_buf);
+    try std_testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&postwake), out_buf[0..n2]);
 }

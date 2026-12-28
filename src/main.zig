@@ -686,13 +686,15 @@ fn runMain(init: std.process.Init) !void {
                 if (chunk_s32_max > dbg_peak_s32) dbg_peak_s32 = chunk_s32_max;
             }
 
-            // 180ms 连说检测：按 s32_shift 同步缩放 mean_sq 门限（shift=13 -> 2200，shift=12 -> 8800），防安静底噪误取消「我在」
+            // 连说检测：按 s32_shift 同步缩放 mean_sq 门限；外放排空期 (hw_playing=true) 仅超强近讲人声 (×8) 才跳过「我在」，
+            // 防止尚未停透的音乐残余误取消提示音。
             const cont_msq_thresh: u64 = if (cfg.s32_shift <= 12) 8800 else if (cfg.s32_shift == 13) 2200 else 550;
-            if (wake_sound_due_ms != 0 and mean_sq >= cont_msq_thresh) {
+            const eff_cont_thresh: u64 = if (hw_playing) cont_msq_thresh * 8 else cont_msq_thresh;
+            if (wake_sound_due_ms != 0 and mean_sq >= eff_cont_thresh) {
                 wake_sound_due_ms = 0;
                 wake_sound_played = true;
                 last_wake_sound_ms = t_now;
-                log.print("[kws] 检测到连说语音 (mean_sq={d})，跳过「我在」提示音\n", .{mean_sq});
+                log.print("[kws] 检测到连说语音 (mean_sq={d}, hw={any})，跳过「我在」提示音\n", .{ mean_sq, hw_playing });
             }
 
             // 将未过 AGC 的干净 6 麦波束人声写入 1.6s 声纹滚动窗，并响应网页端声纹录制
@@ -846,21 +848,23 @@ fn runMain(init: std.process.Init) !void {
                                         })) |child| {
                                             if (child.id) |pid| pause_child_pid = pid;
                                         } else |_| {}
-                                        // 2) 延迟 180ms（~2 块）再播「我在」：若期间检测到连说人声则取消不抢嘴
+                                        // 2) 外放打断唤醒延迟 300ms 给 mphelper pause 排空，安静态维持 180ms 连说检测
+                                        const wake_delay_ms: u64 = if (hw_playing or aec_active) 300 else 180;
                                         if (wake_child_pid == 0 and
                                             (!wake_sound_played or t_now -| last_wake_sound_ms >= 1500))
                                         {
-                                            wake_sound_due_ms = t_now + 180;
+                                            wake_sound_due_ms = t_now + wake_delay_ms;
                                         }
                                     }
-                                    ox_rt.notifyLocalKwsWithSpeaker(
+                                    ox_rt.notifyLocalKwsEx(
                                         io,
                                         hit.phrase,
                                         if (spk_match.is_registered) spk_match.name() else "",
                                         spk_match.group.code(),
+                                        hw_playing,
                                     );
                                     ox_rt.requestConnect();
-                                    log.print("[kws] 唤醒词 A 命中 -> 立即暂停/建连（180ms 连说检测后决定是否播「我在」）\n", .{});
+                                    log.print("[kws] 唤醒词 A 命中 -> 立即暂停/建连 (hw={any}, aec={any})\n", .{ hw_playing, aec_active });
                                 }
                                 // 原生让位残留退出 / `@结束` 退出词 → ox 会话 dispose
                                 if (eff.close_session) {

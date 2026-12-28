@@ -480,8 +480,10 @@ func (s *ASRSkill) ReloadConfig(cfg *gateway.Config) error {
 	return nil
 }
 
+const kwsPlaybackDrainSuppressMs = 280
+
 // OnEvent never short-circuits other skills; it resets VAD state and manages the wake window on kws.
-func (s *ASRSkill) OnEvent(_ context.Context, _ *device.Session, event gateway.Event) (bool, error) {
+func (s *ASRSkill) OnEvent(_ context.Context, sess *device.Session, event gateway.Event) (bool, error) {
 	switch event.Event {
 	case "kws":
 		s.mu.RLock()
@@ -490,9 +492,15 @@ func (s *ASRSkill) OnEvent(_ context.Context, _ *device.Session, event gateway.E
 		var kwsPayload struct {
 			SpeakerID    string `json:"speaker_id"`
 			SpeakerGroup string `json:"speaker_group"`
+			WasPlaying   bool   `json:"was_playing"`
 		}
 		if event.Data != nil {
 			_ = json.Unmarshal(*event.Data, &kwsPayload)
+		}
+		wasPlaying := kwsPayload.WasPlaying || (sess != nil && sess.Status() == "playing")
+		effSuppressMs := cfg.KwsSuppressMs
+		if wasPlaying && effSuppressMs < kwsPlaybackDrainSuppressMs {
+			effSuppressMs = kwsPlaybackDrainSuppressMs
 		}
 		now := s.now()
 		s.vadMu.Lock()
@@ -516,8 +524,8 @@ func (s *ASRSkill) OnEvent(_ context.Context, _ *device.Session, event gateway.E
 		s.peakRMS = 0
 		s.windowMaxRMS = 0
 		s.clearCarryLocked()
-		if cfg.KwsSuppressMs > 0 {
-			s.suppressUntil = now.Add(time.Duration(cfg.KwsSuppressMs) * time.Millisecond)
+		if effSuppressMs > 0 {
+			s.suppressUntil = now.Add(time.Duration(effSuppressMs) * time.Millisecond)
 		} else {
 			s.suppressUntil = time.Time{}
 		}
@@ -526,7 +534,7 @@ func (s *ASRSkill) OnEvent(_ context.Context, _ *device.Session, event gateway.E
 		}
 		s.vadMu.Unlock()
 		if cfg.WakeWindowSec > 0 {
-			log.Printf("👂 [asr] wake window opened (%ds, suppress=%dms, speaker=%s)", cfg.WakeWindowSec, cfg.KwsSuppressMs, firstNonEmptyStr(kwsPayload.SpeakerID, cfg.SpeakerID))
+			log.Printf("👂 [asr] wake window opened (%ds, suppress=%dms (playback_drain=%v), speaker=%s)", cfg.WakeWindowSec, effSuppressMs, wasPlaying, firstNonEmptyStr(kwsPayload.SpeakerID, cfg.SpeakerID))
 		}
 	case "playing":
 		if event.Data != nil && strings.Contains(string(*event.Data), "Playing") {

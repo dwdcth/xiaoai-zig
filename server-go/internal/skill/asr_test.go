@@ -1376,6 +1376,10 @@ func TestASRSkillKwsGraceIgnoresStalePlayingStatus(t *testing.T) {
 	if _, err := asr.OnEvent(ctx, sess, gateway.NewEvent("kws", nil)); err != nil {
 		t.Fatalf("OnEvent kws: %v", err)
 	}
+	// Advance past the 280ms playback-drain suppression window (still well inside the 3.5s playing grace window).
+	nowMu.Lock()
+	now = now.Add(300 * time.Millisecond)
+	nowMu.Unlock()
 
 	loud := makePCMFrame(1280, 4000)
 	silent := makePCMFrame(1280, 0)
@@ -2045,5 +2049,95 @@ func TestASRSkillTurn1ShortHeadMergeAndWakeWordHotReload(t *testing.T) {
 	rules := asr.wakeRulesSnapshot()
 	if !isWakeOrPromptEchoWithRules("哎呀呀。", rules) {
 		t.Fatal("expected hot-reloaded wake_prompt_echoes '哎呀呀' active")
+	}
+}
+
+func TestASRSkillPlaybackDrainSuppressAndBGMEchoFilter(t *testing.T) {
+	now := time.Date(2026, 12, 28, 8, 55, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	adv := func(d time.Duration) { nowMu.Lock(); now = now.Add(d); nowMu.Unlock() }
+
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        "http://127.0.0.1:1",
+		Model:          "qwen3-asr",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.013,
+		SilenceMs:      320,
+		MinSpeechMs:    200,
+		MaxUtteranceMs: 8000,
+		PreRollMs:      0,
+		SampleRate:     16000,
+		SpeakerID:      "default",
+		WakeWindowSec:  8,
+		KwsSuppressMs:  0,
+	}, "", http.DefaultClient)
+	asr.nowFunc = func() time.Time { nowMu.Lock(); defer nowMu.Unlock(); return now }
+
+	// (a1) was_playing=true in kws payload enforces >=280ms drain suppression.
+	kwsPB := json.RawMessage(`{"Type":"Keyword","Keyword":"小智小智","was_playing":true}`)
+	if _, err := asr.OnEvent(context.Background(), nil, gateway.NewEvent("kws", &kwsPB)); err != nil {
+		t.Fatalf("OnEvent kws was_playing: %v", err)
+	}
+	loud := makePCMFrame(1280, 2000)
+	adv(100 * time.Millisecond)
+	_ = asr.OnStream(context.Background(), nil, gateway.NewStream("record", loud, nil))
+	asr.vadMu.Lock()
+	if asr.inSpeech {
+		asr.vadMu.Unlock()
+		t.Fatal("expected frame at +100ms suppressed during playback drain (280ms)")
+	}
+	asr.vadMu.Unlock()
+
+	adv(200 * time.Millisecond) // total +300ms > 280ms
+	_ = asr.OnStream(context.Background(), nil, gateway.NewStream("record", loud, nil))
+	asr.vadMu.Lock()
+	if !asr.inSpeech {
+		asr.vadMu.Unlock()
+		t.Fatal("expected frame at +300ms accepted after playback drain elapsed")
+	}
+	asr.vadMu.Unlock()
+
+	// (a2) sess.Status() == "playing" also enforces >=280ms drain suppression even without payload flag.
+	sess := device.NewSession(nil)
+	sess.UpdateStatus(`"Playing"`)
+	kwsPlain := json.RawMessage(`{"Type":"Keyword","Keyword":"小智小智"}`)
+	if _, err := asr.OnEvent(context.Background(), sess, gateway.NewEvent("kws", &kwsPlain)); err != nil {
+		t.Fatalf("OnEvent kws playing sess: %v", err)
+	}
+	adv(100 * time.Millisecond)
+	_ = asr.OnStream(context.Background(), sess, gateway.NewStream("record", loud, nil))
+	asr.vadMu.Lock()
+	if asr.inSpeech {
+		asr.vadMu.Unlock()
+		t.Fatal("expected frame at +100ms suppressed when session status is playing")
+	}
+	asr.vadMu.Unlock()
+
+	// (a3) Quiet wake (was_playing=false, idle session) preserves 0ms suppression.
+	sess.UpdateStatus(`"Idle"`)
+	if _, err := asr.OnEvent(context.Background(), sess, gateway.NewEvent("kws", &kwsPlain)); err != nil {
+		t.Fatalf("OnEvent kws quiet: %v", err)
+	}
+	_ = asr.OnStream(context.Background(), sess, gateway.NewStream("record", loud, nil))
+	asr.vadMu.Lock()
+	if !asr.inSpeech {
+		asr.vadMu.Unlock()
+		t.Fatal("expected quiet wake frame at +0ms accepted immediately (0ms suppress)")
+	}
+	asr.vadMu.Unlock()
+
+	// (b) Standalone BGM/music hallucination echoes ignored; real play commands preserved.
+	rules := asr.wakeRulesSnapshot()
+	for _, echo := range []string{"音乐。", "纯音乐。", "背景音乐", "伴奏。"} {
+		if !isWakeOrPromptEchoWithRules(echo, rules) {
+			t.Fatalf("expected BGM hallucination echo %q ignored", echo)
+		}
+	}
+	for _, cmd := range []string{"放音乐", "播放凤凰传奇的歌"} {
+		if isWakeOrPromptEchoWithRules(cmd, rules) {
+			t.Fatalf("expected real command %q NOT ignored", cmd)
+		}
 	}
 }

@@ -283,6 +283,18 @@ pub fn encodeEventKwsWithSpeaker(
     speaker_group: []const u8,
     out: []u8,
 ) ![]const u8 {
+    return encodeEventKwsEx(id, keyword, speaker_id, speaker_group, false, out);
+}
+
+/// 扩展 kws 事件编码，额外在外放打断唤醒时附加 `"was_playing":true` 供服务端启用排空抑制。
+pub fn encodeEventKwsEx(
+    id: []const u8,
+    keyword: []const u8,
+    speaker_id: []const u8,
+    speaker_group: []const u8,
+    was_playing: bool,
+    out: []u8,
+) ![]const u8 {
     var fbs = std.Io.Writer.fixed(out);
     const w = &fbs;
     try w.writeAll("{\"Event\":{\"id\":");
@@ -296,6 +308,9 @@ pub fn encodeEventKwsWithSpeaker(
     if (speaker_group.len > 0) {
         try w.writeAll(",\"speaker_group\":");
         try writeJsonStr(w, speaker_group);
+    }
+    if (was_playing) {
+        try w.writeAll(",\"was_playing\":true");
     }
     try w.writeAll("}}}");
     return out[0..fbs.end];
@@ -786,6 +801,12 @@ test "Response/Event 编码器插值统一 JSON 转义（P1-9 回归）" {
     const ev = p2.value.object.get("Event").?;
     try std.testing.expectEqualStrings("kws", ev.object.get("event").?.string);
     try std.testing.expectEqualStrings("唤\"醒\\词", ev.object.get("data").?.object.get("Keyword").?.string);
+    try std.testing.expect(ev.object.get("data").?.object.get("was_playing") == null);
+
+    const j_kws_pb = try encodeEventKwsEx("id2", "小智小智", "我", "adult_male", true, &buf);
+    const p2b = try std.json.parseFromSlice(std.json.Value, gpa, j_kws_pb, .{});
+    defer p2b.deinit();
+    try std.testing.expectEqual(true, p2b.value.object.get("Event").?.object.get("data").?.object.get("was_playing").?.bool);
 
     const j_ok = try encodeResponseOk("plain", &buf);
     const p3 = try std.json.parseFromSlice(std.json.Value, gpa, j_ok, .{});

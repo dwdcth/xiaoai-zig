@@ -142,7 +142,7 @@ type ASRConfig struct {
 
 var (
 	// DefaultWakePromptEchoes are standalone prompt/wake echoes discarded on turn 1.
-	DefaultWakePromptEchoes = []string{"我在", "在呢", "小智", "小智小智", "小子小子", "智"}
+	DefaultWakePromptEchoes = []string{"我在", "在呢", "小智", "小智小智", "小子小子", "智", "音乐", "纯音乐", "背景音乐", "伴奏"}
 	// DefaultWakePrefixTokens are exact wake prefixes stripped from glued first-turn utterances.
 	DefaultWakePrefixTokens = []string{"小智小智", "小子小子", "小智"}
 	// DefaultNearWakePrefixes are common near-homophone wake units stripped safely when repeated or followed by sep+verb.
