@@ -63,6 +63,7 @@ type Module struct {
 
 	defaultStoryMu     sync.RWMutex
 	defaultStorySeries string
+	lastStorySeries    string
 
 	// history 播放历史持久化（只针对故事/有声书）：记录"最近播放到哪个系列第几集"，
 	// 支撑"继续播放故事"跨会话/跨重启恢复。参见 history.go。
@@ -735,13 +736,25 @@ func (m *Module) classifyInstruction(text, normalized string) func() {
 			m.handlePlay(keyword)
 		}
 	}
-	// 省略"播放"前缀的选集指令（如「神奇校车，第一集」）：仅在本地曲库确有对应系列与集数时拦截。
-	if m.indexer != nil {
-		intent := ParsePlayIntent(text)
-		if intent.SeriesName != "" && intent.Episode > 0 && len(m.indexer.SearchEpisode(intent.SeriesName, intent.Episode, 1)) > 0 {
-			return func() {
-				log.Printf("🎯 [music] 命中无前缀选集指令: series=%q episode=%d", intent.SeriesName, intent.Episode)
-				m.playIntent(intent, false)
+	if keyword, ok := ExtractEpisodeSelectKeyword(text); ok {
+		return func() {
+			log.Printf("🎯 [music] 命中切集/选集动词指令: 关键词=%q", keyword)
+			m.handlePlay(keyword)
+		}
+	}
+	// 无动词前缀的选集指令（如「神奇校车，第一集」或上下文裸「第一集」/「第二集」）：
+	// 本地有对应集，或在线可用且属当前活跃/历史/默认故事系列时直接接管。
+	if rawIntent := ParsePlayIntent(text); rawIntent.Episode > 0 {
+		resolved := m.applyDefaultStoryContext(rawIntent)
+		if resolved.SeriesName != "" {
+			localHit := m.indexer != nil && len(m.indexer.SearchEpisode(resolved.SeriesName, resolved.Episode, 1)) > 0
+			knownSeries := m.isKnownStorySeries(resolved.SeriesName)
+			if localHit || (m.lx != nil && knownSeries) {
+				return func() {
+					log.Printf("🎯 [music] 命中无前缀选集指令: series=%q episode=%d (local=%v)",
+						resolved.SeriesName, resolved.Episode, localHit)
+					m.playIntent(resolved, false)
+				}
 			}
 		}
 	}
@@ -875,15 +888,77 @@ func (m *Module) getDefaultStorySeries() string {
 	return m.defaultStorySeries
 }
 
+func (m *Module) setLastStorySeries(series string) {
+	series = strings.TrimSpace(series)
+	if series == "" {
+		return
+	}
+	m.defaultStoryMu.Lock()
+	m.lastStorySeries = series
+	m.defaultStoryMu.Unlock()
+}
+
+func (m *Module) getLastStorySeries() string {
+	m.defaultStoryMu.RLock()
+	defer m.defaultStoryMu.RUnlock()
+	return m.lastStorySeries
+}
+
+func (m *Module) currentStorySeries() string {
+	if p := m.getPlayer(); p != nil {
+		if song, ok := p.CurrentSong(); ok {
+			if s := strings.TrimSpace(song.SeriesName); s != "" {
+				return s
+			}
+			if s := inferSeriesFromTitle(song.DisplayName()); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func (m *Module) isKnownStorySeries(series string) bool {
+	norm := NormalizedForMatch(series)
+	if norm == "" {
+		return false
+	}
+	candidates := []string{
+		m.currentStorySeries(),
+		m.getLastStorySeries(),
+		m.getDefaultStorySeries(),
+	}
+	if m.history != nil {
+		candidates = append(candidates, m.history.Get().SeriesName)
+	}
+	for _, c := range candidates {
+		if c != "" && NormalizedForMatch(c) == norm {
+			return true
+		}
+	}
+	return m.matchStory(series)
+}
+
 func (m *Module) applyDefaultStoryContext(intent PlayIntent) PlayIntent {
 	if intent.SeriesName != "" || intent.Episode <= 0 {
 		return intent
 	}
-	defaultSeries := m.getDefaultStorySeries()
-	if defaultSeries == "" {
+	// 优先级：1) 当前在播/暂停曲目（SeriesName 或标题推断）-> 2) 本进程最近按集播放 ->
+	// 3) play_history.json 持久化历史 -> 4) 用户显式设置的默认故事。
+	series := m.currentStorySeries()
+	if series == "" {
+		series = m.getLastStorySeries()
+	}
+	if series == "" && m.history != nil {
+		series = strings.TrimSpace(m.history.Get().SeriesName)
+	}
+	if series == "" {
+		series = m.getDefaultStorySeries()
+	}
+	if series == "" {
 		return intent
 	}
-	intent.SeriesName = defaultSeries
+	intent.SeriesName = series
 	intent.IsStory = true
 	return intent
 }
@@ -970,8 +1045,13 @@ func (m *Module) playIntent(intent PlayIntent, isContinuation bool) bool {
 	} else {
 		songs = m.indexer.Search(intent.SeriesName, m.config.Search.MaxResults)
 	}
-	if len(songs) == 0 {
-		log.Printf("🔍 [music] 搜索无结果: series=%q episode=%d", intent.SeriesName, intent.Episode)
+	exactEpisodeMissing := useEpisode && intent.Episode > 0 && (len(songs) == 0 || songs[0].Episode != intent.Episode)
+	if len(songs) == 0 || exactEpisodeMissing {
+		if len(songs) > 0 && exactEpisodeMissing {
+			log.Printf("🔍 [music] 本地跳集缺口: series=%q want=%d nearest_local=%d", intent.SeriesName, intent.Episode, songs[0].Episode)
+		} else {
+			log.Printf("🔍 [music] 搜索无结果: series=%q episode=%d", intent.SeriesName, intent.Episode)
+		}
 		if isContinuation {
 			m.player.Speak(fmt.Sprintf("没有找到%s第%d集，可能文件被移动或删除了", intent.SeriesName, intent.Episode))
 			return true
@@ -1048,6 +1128,7 @@ func (m *Module) playIntent(intent PlayIntent, isContinuation bool) bool {
 	// 搜索/随机播放的结果条数）。非按集播放（普通搜索）清空续播回调，避免残留上一次
 	// 故事播放的续播逻辑错误地接到这次不相关的播放上。
 	if useEpisode {
+		m.setLastStorySeries(intent.SeriesName)
 		m.player.SetExhaustedHandler(m.buildEpisodeContinuation(intent.SeriesName, songs))
 	} else {
 		m.player.SetExhaustedHandler(nil)
@@ -1135,11 +1216,17 @@ func (m *Module) handleLXEpisodePlay(epQuery, seriesName string, episode int) bo
 	if item, ok := m.downloadLXTrack(ctx, track, name); ok {
 		item.Title = name
 		item.Singer = track.Singer
+		item.SeriesName = seriesName
+		item.Episode = episode
 		if song, found := m.indexer.SongByPath(item.Path); found {
 			item.Size, item.DurationMs = song.Size, song.DurationMs
 		}
 		if item.DurationMs == 0 {
 			item.DurationMs = track.DurationMs
+		}
+		m.setLastStorySeries(seriesName)
+		if m.history != nil {
+			m.history.Update(seriesName, episode, item.Path)
 		}
 		m.maybeAbortXiaoAI()
 		if m.announceOnPlay() {
@@ -1150,18 +1237,25 @@ func (m *Module) handleLXEpisodePlay(epQuery, seriesName string, episode int) bo
 		return true
 	}
 	log.Printf("⚠️ [music/lx] 在线集数下载失败，改为直链播放: %s", name)
+	onlineItem := SongItem{
+		Path:       fmt.Sprintf("lx:%s-%s", track.Singer, name),
+		URL:        track.URL,
+		Title:      name,
+		Singer:     track.Singer,
+		SeriesName: seriesName,
+		Episode:    episode,
+		DurationMs: track.DurationMs,
+	}
+	m.setLastStorySeries(seriesName)
+	if m.history != nil {
+		m.history.Update(seriesName, episode, onlineItem.Path)
+	}
 	m.maybeAbortXiaoAI()
 	if m.announceOnPlay() {
 		_ = m.player.Speak(fmt.Sprintf("好的，当前在线播放%s", name))
 	}
 	m.player.SetExhaustedHandler(nil)
-	m.player.SetQueue([]SongItem{{
-		Path:       fmt.Sprintf("lx:%s-%s", track.Singer, name),
-		URL:        track.URL,
-		Title:      name,
-		Singer:     track.Singer,
-		DurationMs: track.DurationMs,
-	}})
+	m.player.SetQueue([]SongItem{onlineItem})
 	return true
 }
 

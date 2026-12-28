@@ -1661,3 +1661,106 @@ func TestASRSkillTieredVADAndWakePromptEchoHandling(t *testing.T) {
 		t.Fatalf("expected no ASR call for follow-up RMS=0.035 noise, got %d calls", callIdx)
 	}
 }
+
+func TestASRSkillLowTurn1ThresholdAndFollowUpNoiseGateWithMaxRMS(t *testing.T) {
+	var mu sync.Mutex
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/pcm16" && r.URL.Path != "/v1/audio/transcriptions" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": "播放第一集"})
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 28, 5, 35, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	adv := func(d time.Duration) { nowMu.Lock(); now = now.Add(d); nowMu.Unlock() }
+
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		Model:          "qwen3-asr",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.013,
+		SilenceMs:      240,
+		MinSpeechMs:    200,
+		MaxUtteranceMs: 5000,
+		PreRollMs:      0,
+		SampleRate:     16000,
+		SpeakerID:      "default",
+		WakeWindowSec:  8,
+		KwsSuppressMs:  0,
+	}, "", srv.Client())
+	asr.nowFunc = func() time.Time { nowMu.Lock(); defer nowMu.Unlock(); return now }
+
+	gotCh := make(chan string, 2)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		gotCh <- device.ParseInstructionEvent(*ev.Data).Text
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	// 1) Turn-1 (!inFollowUp): post-wake 10.5x far-field soft voice (RMS=0.0143, amp=468) MUST trigger.
+	if _, err := asr.OnEvent(ctx, nil, gateway.NewEvent("kws", nil)); err != nil {
+		t.Fatalf("OnEvent kws: %v", err)
+	}
+	softFirst := makePCMFrame(1280, 468) // RMS=0.0143 > 0.013
+	silent := makePCMFrame(1280, 0)
+	for _, f := range [][]byte{softFirst, softFirst, softFirst, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+		adv(80 * time.Millisecond)
+	}
+	select {
+	case txt := <-gotCh:
+		if txt != "播放第一集" {
+			t.Fatalf("unexpected transcript: %q", txt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Turn-1 RMS=0.0143 (>0.013) to trigger transcription")
+	}
+
+	// 2) Follow-Up (inFollowUp == true): ambient noises 0.018 and 0.035 (< 0.042) MUST NOT trigger,
+	//    while windowMaxRMS tracks 0.035 and resets cleanly when the wake window expires.
+	asr.ExtendWakeWindow()
+	adv(1 * time.Second) // past 900ms post-TTS suppress
+	for _, amp := range []int16{590, 1147} {
+		noise := makePCMFrame(1280, amp) // 0.0180, 0.0350
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", noise, nil))
+		adv(80 * time.Millisecond)
+	}
+	asr.vadMu.Lock()
+	maxSeen := asr.windowMaxRMS
+	triggered := asr.inSpeech || len(asr.uttBuf) != 0
+	asr.vadMu.Unlock()
+	if triggered {
+		t.Fatal("expected follow-up noise < 0.042 rejected")
+	}
+	if maxSeen < 0.034 || maxSeen > 0.036 {
+		t.Fatalf("expected windowMaxRMS ~0.035, got %.4f", maxSeen)
+	}
+	adv(9 * time.Second)
+	_ = asr.OnStream(ctx, nil, gateway.NewStream("record", silent, nil))
+	asr.vadMu.Lock()
+	cleared := asr.wakeUntil.IsZero() && asr.windowMaxRMS == 0
+	asr.vadMu.Unlock()
+	if !cleared {
+		t.Fatal("expected wakeUntil and windowMaxRMS cleared after expiry")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("expected only 1 ASR call (Turn-1), got %d", calls)
+	}
+}

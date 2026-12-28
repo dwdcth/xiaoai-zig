@@ -163,6 +163,57 @@ func ParseArtistIntent(keyword string) (string, bool) {
 	return artist, true
 }
 
+// episodeVerbPrefixes 切集/选集动词前缀（按长度降序，避免短前缀抢先匹配）。
+var episodeVerbPrefixes = []string{"切换到", "播放", "切到", "换到", "跳到", "播", "放", "听", "换", "选"}
+
+// ExtractEpisodeSelectKeyword 识别带切集动词前缀的选集指令（如「切到第一集」「换到第一集」
+// 「听第一集」「跳到第二集」「选第一集」）。仅在去掉前缀后明确含集数（Episode>0）时命中。
+func ExtractEpisodeSelectKeyword(text string) (string, bool) {
+	norm := NormalizedForMatch(text)
+	if norm == "" {
+		return "", false
+	}
+	for _, prefix := range episodeVerbPrefixes {
+		if strings.HasPrefix(norm, prefix) {
+			rest := Normalize(strings.TrimSpace(strings.TrimPrefix(norm, prefix)))
+			if rest == "" {
+				continue
+			}
+			intent := ParsePlayIntent(rest)
+			if intent.Episode > 0 {
+				return rest, true
+			}
+		}
+	}
+	return "", false
+}
+
+var (
+	inferSeriesExplicitRe = regexp.MustCompile(`第\s*[0-9零〇一二两三四五六七八九十百千]+\s*[集话期讲章回]`)
+	inferSeriesBracketRe  = regexp.MustCompile(`[\(（\[【]\s*(?:[0-9]+|[一二两三四五六七八九十百千]+)\s*[\)）\]】]`)
+	inferSeriesSepNumRe   = regexp.MustCompile(`[\s\-_]+[0-9]{1,4}(?:\s|$|[-_（(\[【])`)
+)
+
+// inferSeriesFromTitle 从曲目标题（如「神奇校车（2）上集-在人体中游览」或「神奇校车 第1集」）
+// 提取前导系列名；不含分集特征时返回空串。
+func inferSeriesFromTitle(title string) string {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return ""
+	}
+	cut := -1
+	for _, re := range []*regexp.Regexp{inferSeriesExplicitRe, inferSeriesBracketRe, inferSeriesSepNumRe} {
+		if loc := re.FindStringIndex(title); loc != nil && (cut == -1 || loc[0] < cut) {
+			cut = loc[0]
+		}
+	}
+	if cut <= 0 {
+		return ""
+	}
+	series := strings.Trim(strings.TrimSpace(title[:cut]), " -_·:：，,《》「」\"'")
+	return series
+}
+
 // ParsePlayIntent 从播放关键词中解析系列名和集数
 // 例如：「西游记11集」-> {SeriesName:"西游记", Episode:11}
 //

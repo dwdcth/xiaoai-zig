@@ -145,6 +145,7 @@ type ASRSkill struct {
 	lastBargeIn     time.Time
 	lastKwsAt       time.Time
 	peakRMS         float64
+	windowMaxRMS    float64
 	activeSpeakerID string
 	wakeUntil       time.Time
 	suppressExtend  bool
@@ -197,7 +198,7 @@ func normalizeASRConfig(cfg gateway.ASRConfig) gateway.ASRConfig {
 		cfg.TimeoutSec = 15
 	}
 	if cfg.RMSThreshold <= 0 {
-		cfg.RMSThreshold = 0.015
+		cfg.RMSThreshold = 0.013
 	}
 	if cfg.SilenceMs <= 0 {
 		cfg.SilenceMs = 750
@@ -295,6 +296,7 @@ func (s *ASRSkill) ExtendWakeWindow() {
 	s.bargeInMs = 0
 	s.bargeInActive = false
 	s.peakRMS = 0
+	s.windowMaxRMS = 0
 	until := now.Add(postTTSSuppressDuration)
 	if until.After(s.suppressUntil) {
 		s.suppressUntil = until
@@ -322,6 +324,7 @@ func (s *ASRSkill) CloseWakeWindow() {
 	s.bargeInMs = 0
 	s.bargeInActive = false
 	s.peakRMS = 0
+	s.windowMaxRMS = 0
 	until := now.Add(postTTSSuppressDuration)
 	if until.After(s.suppressUntil) {
 		s.suppressUntil = until
@@ -457,6 +460,7 @@ func (s *ASRSkill) OnEvent(_ context.Context, _ *device.Session, event gateway.E
 		s.lastBargeIn = time.Time{}
 		s.lastKwsAt = now
 		s.peakRMS = 0
+		s.windowMaxRMS = 0
 		if cfg.KwsSuppressMs > 0 {
 			s.suppressUntil = now.Add(time.Duration(cfg.KwsSuppressMs) * time.Millisecond)
 		} else {
@@ -490,6 +494,7 @@ func (s *ASRSkill) Stop() {
 	s.resetVAD()
 	s.vadMu.Lock()
 	s.lastKwsAt = time.Time{}
+	s.windowMaxRMS = 0
 	s.vadMu.Unlock()
 }
 
@@ -746,18 +751,23 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 		s.vadMu.Unlock()
 		return nil
 	}
+	if !s.wakeUntil.IsZero() && rms > s.windowMaxRMS {
+		s.windowMaxRMS = rms
+	}
 	if !s.inSpeech {
 		if cfg.WakeWindowSec > 0 && now.After(s.wakeUntil) {
 			wakeExpired := !s.wakeUntil.IsZero()
+			expiredMaxRMS := s.windowMaxRMS
 			if wakeExpired {
 				s.wakeUntil = time.Time{}
+				s.windowMaxRMS = 0
 			}
 			if preRollBytes > 0 {
 				s.preRoll.write(pcm)
 			}
 			s.vadMu.Unlock()
 			if wakeExpired {
-				log.Println("😴 [asr] wake window expired (returning to standby)")
+				log.Printf("😴 [asr] wake window expired (max_rms=%.4f, threshold=%.4f; returning to standby)", expiredMaxRMS, cfg.RMSThreshold)
 				if sess != nil {
 					go func(target *device.Session) {
 						if err := target.FinishDialog(); err != nil {
@@ -768,7 +778,7 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 			}
 			return nil
 		}
-		if s.inFollowUp && rms < math.Max(0.042, cfg.RMSThreshold*1.9) {
+		if s.inFollowUp && rms < math.Max(0.042, cfg.RMSThreshold*2.2) {
 			if preRollBytes > 0 {
 				s.preRoll.write(pcm)
 			}

@@ -229,8 +229,13 @@ pub const OxRuntime = struct {
         @memcpy(self.local_kws_grp_buf[0..gn], speaker_group[0..gn]);
         self.local_kws_grp_len = gn;
         self.local_kws_mu.unlock(io);
-        // 精确标记唤醒词结束瞬间的生产者游标，供消费者裁掉唤醒词及之前旧音频、无损保留连说指令
-        self.kws_prewake_tail.store(self.record_ring.tail.load(.monotonic), .release);
+        // 从当前 tail 往回保留最多 4480B (140ms @16kHz S16LE，2B 偶数对齐)，
+        // 避免零停顿连说「小智小智播放...」切掉块尾首字声母；残留尾音由服务端 stripLeadingWakeOrPrompt 剥离。
+        const head = self.record_ring.head.load(.acquire);
+        const tail = self.record_ring.tail.load(.monotonic);
+        const avail = tail -% head;
+        const back = @min(avail, 4480) & ~@as(usize, 1);
+        self.kws_prewake_tail.store(tail -% back, .release);
         self.kws_trim_prewake.store(true, .release);
         self.kws_preroll_hold_until_ms.store(@truncate(nowMs(io) +% 2500), .release);
         self.kws_preroll_hold_active.store(true, .release);
@@ -1372,7 +1377,7 @@ test "OxRuntime 未连接待命期持续排空 record_ring 不写满死锁" {
     try std_testing.expectEqual(@as(i16, 777), std.mem.readInt(i16, out_bytes[0..2], .little));
 }
 
-test "notifyLocalKwsWithSpeaker + applyPrewakeTrim 精确裁掉唤醒前字节并 100% 保留连说字节" {
+test "notifyLocalKwsWithSpeaker + applyPrewakeTrim 保留尾部 4480B 辅音并 100% 保留连说字节" {
     const io = std_testing.io;
     const gpa = std_testing.allocator;
 
@@ -1380,12 +1385,12 @@ test "notifyLocalKwsWithSpeaker + applyPrewakeTrim 精确裁掉唤醒前字节�
     try rt.init(io, gpa);
     defer rt.deinitBacking();
 
-    // 1) 写入唤醒词前序旧音频（含唤醒词本身）
+    // 1) 写入唤醒词前序旧音频（4000 样本 = 8000B，含唤醒词尾音）
     var prewake: [4000]i16 = undefined;
     for (&prewake, 0..) |*s, i| s.* = @intCast(@as(i32, @intCast(i % 1000)) - 2000);
     rt.pushRecordPcm(&prewake);
 
-    // 2) 唤醒命中瞬间标记 kws_prewake_tail 并开启 2.5s 预滚保留窗
+    // 2) 唤醒命中瞬间标记 kws_prewake_tail（自 tail 回退 4480B = 2240 样本）并开启 2.5s 预滚保留窗
     rt.notifyLocalKwsWithSpeaker(io, "小智小智", "dad", "adult_male");
 
     // 3) 紧跟写入唤醒后的连说指令音频（第 1 毫秒起）
@@ -1395,13 +1400,17 @@ test "notifyLocalKwsWithSpeaker + applyPrewakeTrim 精确裁掉唤醒前字节�
 
     // 4) 消费者在保留窗内执行 drainIdleRecordRing（内部调用 applyPrewakeTrim）
     rt.drainIdleRecordRing(nowMs(io));
-    try std_testing.expectEqual(@as(usize, postwake.len * 2), rt.record_ring.readable());
+    const keep_pre_bytes: usize = 4480;
+    const want_total: usize = keep_pre_bytes + postwake.len * 2;
+    try std_testing.expectEqual(want_total, rt.record_ring.readable());
 
-    // 逐字节验证仅剩完整的唤醒后连说 PCM，前序旧字节 0 残留、后续字节 0 丢失
-    var out_buf: [6400]u8 = undefined;
+    // 逐字节验证：前 3520B 旧音频被裁掉，尾部 4480B 辅音保护区 + 完整连说 6400B 原样保留
+    var out_buf: [10880]u8 = undefined;
     const read_n = rt.record_ring.read(&out_buf);
-    try std_testing.expectEqual(@as(usize, postwake.len * 2), read_n);
-    try std_testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&postwake), out_buf[0..read_n]);
+    try std_testing.expectEqual(want_total, read_n);
+    const pre_bytes = std.mem.sliceAsBytes(&prewake);
+    try std_testing.expectEqualSlices(u8, pre_bytes[pre_bytes.len - keep_pre_bytes ..], out_buf[0..keep_pre_bytes]);
+    try std_testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&postwake), out_buf[keep_pre_bytes..read_n]);
     try std_testing.expectEqual(@as(usize, 0), rt.record_ring.readable());
 
     // 5) 保留窗内超过 61,440B 时仅截最旧超出部分，最多保留 61,440B

@@ -515,6 +515,7 @@ fn runMain(init: std.process.Init) !void {
     var wake_sound_played = false;
     var wake_sound_due_ms: u64 = 0; // 180ms 连说检测窗口：安静到期才播「我在」，连说则直接取消
     var last_wake_sound_ms: u64 = 0;
+    var last_ox_wake_ms: u64 = 0; // 最近一次唤醒 A 命中时刻：6.5s 内锁定 10.5× 上行增益防 pause 过渡期塌陷
     defer if (builtin.os.tag == .linux and wake_child_pid > 0) lx06_mod.reapBlocking(wake_child_pid);
     defer if (builtin.os.tag == .linux and pause_child_pid > 0) lx06_mod.reapBlocking(pause_child_pid);
 
@@ -545,6 +546,7 @@ fn runMain(init: std.process.Init) !void {
                 }
                 if (eff.native_led_takeover) _ = led.nativeTakeover(io);
                 wake_sound_due_ms = 0;
+                last_ox_wake_ms = 0;
                 zf.reset();
                 kws_dec.reset();
                 chunker.reset();
@@ -672,10 +674,13 @@ fn runMain(init: std.process.Init) !void {
             web_state.feedRecordingAudio(io, kws_mono[0..out_frames]);
 
             // open-xiaoai record 上行桥：永不因 wake_playing 物理关麦，确保一句话连说 0 丢字；
-            // 仅在真实外放音乐/TTS（hw_playing and !wake_playing）时降为 3.5×，其余时刻维持 8.0× 满增益。
+            // 唤醒后 6.5s 内强制锁定 10.5× 增益（无视 mphelper pause 异步过渡期的 hw_playing=true），
+            // 近讲大声由 scalePcmS16InPlace 的 0.80 tanh 软拐点保护不削波。
+            const in_post_wake = (last_ox_wake_ms != 0 and t_now -| last_ox_wake_ms < 6500);
             if (!cli.kws_only) {
                 @memcpy(asr_mono[0..out_frames], kws_mono[0..out_frames]);
-                aec_agc_mod.scalePcmS16InPlace(asr_mono[0..out_frames], if (hw_playing and !wake_playing) 3.5 else 8.0);
+                const asr_gain: f32 = if (in_post_wake) 10.5 else if (hw_playing and !wake_playing) 3.5 else 8.0;
+                aec_agc_mod.scalePcmS16InPlace(asr_mono[0..out_frames], asr_gain);
                 ox_rt.pushRecordPcm(asr_mono[0..out_frames]);
             }
 
@@ -774,6 +779,7 @@ fn runMain(init: std.process.Init) !void {
                                     // 真实拨号当前 activeUrl（Round 4：替换 activeUrl() 占位），
                                     // 连接后服务端驱动 start_recording/play 会话流转
                                     if (eff.switch_open_xiaoai) {
+                                        last_ox_wake_ms = t_now;
                                         // 1) 无条件立即通知 ox_rt 置 Paused 并执行 mphelper pause（与提示音节流彻底解耦）
                                         ox_rt.notifyLocalPlaybackPaused();
                                         if (builtin.os.tag == .linux) {
@@ -811,6 +817,7 @@ fn runMain(init: std.process.Init) !void {
                                     // 原生让位残留退出 / `@结束` 退出词 → ox 会话 dispose
                                     if (eff.close_session) {
                                         wake_sound_due_ms = 0;
+                                        last_ox_wake_ms = 0;
                                         ox_rt.requestDispose();
                                         log.print("[kws] 会话退出 -> ox 连接 dispose\n", .{});
                                     }

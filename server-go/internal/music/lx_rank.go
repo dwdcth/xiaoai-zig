@@ -58,6 +58,7 @@ var (
 	lxBracketNumRe    = regexp.MustCompile(`[\(（\[【]\s*([0-9]+|[一二两三四五六七八九十百千]+)\s*[\)）\]】]`)
 	lxStandaloneNumRe = regexp.MustCompile(`[0-9]+`)
 	lxTrailingNumRe   = regexp.MustCompile(`([0-9]{1,4})\s*$`)
+	lxOtherMarkerRe   = regexp.MustCompile(`[\(（\[【]\s*其他\s*[\)）\]】]`)
 )
 
 func lxBaseName(name string) string {
@@ -94,10 +95,11 @@ func extractLXQueryEpisode(keyword string) (string, int) {
 	return "", 0
 }
 
-// extractLXCandidateEpisode extracts a single unambiguous episode number from a raw candidate title
-// (before brackets are stripped), ignoring "第X辑" album markers and returning 0 if multiple distinct
-// numbers appear (e.g. "神奇校车1探寻蝙蝠2").
-func extractLXCandidateEpisode(name string) int {
+// classifyLXCandidateEpisode extracts a single unambiguous episode number from a raw candidate title
+// and reports whether it uses a strong episode marker ("第2集", "神奇校车（2）", or series-adjacent "神奇校车 2")
+// versus a weak subtitle trailing number (e.g. "神奇校车-奋飞的蝴蝶2").
+// Ignores "第X辑" album markers and returns (0, false) if multiple distinct numbers appear.
+func classifyLXCandidateEpisode(kwSeries, name string) (int, bool) {
 	cleaned := lxCollectionJiRe.ReplaceAllString(name, " ")
 	explicitMatches := lxExplicitEpRe.FindAllStringSubmatch(cleaned, -1)
 	if len(explicitMatches) > 0 {
@@ -111,18 +113,20 @@ func extractLXCandidateEpisode(name string) int {
 			}
 		}
 		if len(seen) == 1 {
-			return ep
+			return ep, true
 		}
 		if len(seen) > 1 {
-			return 0
+			return 0, false
 		}
 	}
 	seen := make(map[int]struct{})
 	last := 0
+	hasBracket := false
 	for _, m := range lxBracketNumRe.FindAllStringSubmatch(cleaned, -1) {
 		if n := parseEpisodeNumber(m[1]); n > 0 {
 			seen[n] = struct{}{}
 			last = n
+			hasBracket = true
 		}
 	}
 	for _, s := range lxStandaloneNumRe.FindAllString(cleaned, -1) {
@@ -131,10 +135,63 @@ func extractLXCandidateEpisode(name string) int {
 			last = n
 		}
 	}
-	if len(seen) == 1 {
-		return last
+	if len(seen) != 1 {
+		return 0, false
 	}
-	return 0
+	if hasBracket {
+		return last, true
+	}
+	if kwSeries != "" {
+		// Series-adjacent number with no intervening subtitle Han chars (e.g. "神奇校车 2 ..." or "神奇校车-2 ...").
+		if isSeriesAdjacentEpisode(kwSeries, cleaned) {
+			return last, true
+		}
+	}
+	return last, false
+}
+
+func isSeriesAdjacentEpisode(kwSeries, cleaned string) bool {
+	normName := strings.ToLower(strings.TrimSpace(cleaned))
+	runes := []rune(normName)
+	kwRunes := []rune(kwSeries)
+	if len(kwRunes) == 0 {
+		return false
+	}
+	// Walk raw title matching normalized kwSeries chars, skipping spaces/punctuation.
+	pos := 0
+	matched := 0
+	for pos < len(runes) && matched < len(kwRunes) {
+		r := runes[pos]
+		switch r {
+		case ' ', '\t', '·', '-', '_', '.', '。', '，', ',', '、', '\'', '"', '“', '”', '《', '》', '(', ')', '（', '）', '[', ']', '【', '】':
+			pos++
+			continue
+		}
+		if r == kwRunes[matched] {
+			matched++
+			pos++
+			continue
+		}
+		return false
+	}
+	if matched < len(kwRunes) {
+		return false
+	}
+	// Only optional separators/brackets may appear between series name and episode digits.
+	for pos < len(runes) {
+		r := runes[pos]
+		if r == ' ' || r == '\t' || r == '-' || r == '_' || r == '·' || r == '（' || r == '(' || r == '[' || r == '【' {
+			pos++
+			continue
+		}
+		return r >= '0' && r <= '9'
+	}
+	return false
+}
+
+func extractLXCandidateEpisode(name string) int {
+	ep, _ := classifyLXCandidateEpisode("", name)
+	return ep
 }
 
 // scoreLXCandidate 给一个在线搜索结果打分，分数越高越符合用户说的话。
@@ -277,19 +334,26 @@ func scoreLXCandidate(keyword, name, singer string, rank int) int {
 		}
 	}
 
-	// Episode-aware ranking on raw names (before brackets like "（2）" are stripped):
-	// exact episode + core series match gets +150 (+15 favoring 上集/non-下集), while
-	// wrong episode or "第X辑" collection entries are strongly penalized (-120).
+	if lxOtherMarkerRe.MatchString(name) && !strings.Contains(keyword, "其他") {
+		score -= 35
+	}
+
+	// Tiered episode-aware ranking on raw names (before brackets like "（2）" are stripped):
+	// strong markers ("第2集", "神奇校车（2）", series-adjacent "神奇校车 2") get +180 (+15 favoring 上集/non-下集);
+	// weak subtitle trailing digits (e.g. "神奇校车-奋飞的蝴蝶2") only get +55 so they never beat main episodes;
+	// wrong episode or "第X辑" collection entries are penalized -120.
 	if kwSeries, wantEp := extractLXQueryEpisode(keyword); wantEp > 0 {
-		candEp := extractLXCandidateEpisode(name)
+		candEp, strong := classifyLXCandidateEpisode(kwSeries, name)
 		isCollection := lxCollectionJiRe.MatchString(name) && !lxCollectionJiRe.MatchString(keyword)
 		seriesHit := kwSeries != "" && strings.Contains(fullName, kwSeries)
 		switch {
-		case candEp == wantEp && seriesHit && !isCollection:
-			score += 150
+		case candEp == wantEp && seriesHit && !isCollection && strong:
+			score += 180
 			if strings.Contains(name, "上集") || !strings.Contains(name, "下集") {
 				score += 15
 			}
+		case candEp == wantEp && seriesHit && !isCollection:
+			score += 55
 		case (candEp > 0 && candEp != wantEp) || isCollection:
 			score -= 120
 		}
