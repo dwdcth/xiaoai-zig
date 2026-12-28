@@ -216,7 +216,39 @@ func (w *WeatherSkill) OnEvent(ctx context.Context, sess *device.Session, event 
 	w.notifyDialogClose()
 	go func() {
 		defer cancel()
+		var cueMu sync.Mutex
+		var cueDone chan struct{}
+		cueCanceled := false
+		cueTimer := time.AfterFunc(1200*time.Millisecond, func() {
+			cueMu.Lock()
+			if cueCanceled || reqCtx.Err() != nil {
+				cueMu.Unlock()
+				return
+			}
+			done := make(chan struct{})
+			cueDone = done
+			cueMu.Unlock()
+			defer close(done)
+			log.Printf("⏳ [weather] slow lookup (>=1.2s), playing wait cue")
+			if err := sess.PlayWaitCueContext(reqCtx, "query", "正在查询中，请稍候"); err != nil && reqCtx.Err() == nil {
+				log.Printf("⚠️ [weather] wait cue failed: %v", err)
+			}
+		})
+		waitCue := func() {
+			cueMu.Lock()
+			cueCanceled = true
+			cueTimer.Stop()
+			done := cueDone
+			cueMu.Unlock()
+			if done != nil {
+				select {
+				case <-done:
+				case <-reqCtx.Done():
+				}
+			}
+		}
 		reply, err := w.lookupReply(reqCtx, city, dayOffset)
+		waitCue()
 		if err != nil {
 			if reqCtx.Err() != nil {
 				return

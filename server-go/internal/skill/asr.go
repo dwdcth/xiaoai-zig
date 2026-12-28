@@ -145,6 +145,7 @@ type ASRSkill struct {
 	lastBargeIn     time.Time
 	lastKwsAt       time.Time
 	peakRMS         float64
+	noiseFloorRMS   float64
 	windowMaxRMS    float64
 	activeSpeakerID string
 	wakeUntil       time.Time
@@ -168,12 +169,13 @@ const (
 // NewASRSkill creates an ASRSkill. Pass a nil client to construct one with proxy and ResponseHeaderTimeout.
 func NewASRSkill(cfg gateway.ASRConfig, proxy string, client *http.Client) *ASRSkill {
 	s := &ASRSkill{
-		cfg:        normalizeASRConfig(cfg),
-		proxy:      proxy,
-		httpClient: client,
-		ownClient:  client == nil,
-		nowFunc:    time.Now,
-		jobs:       make(chan asrJob, asrQueueDepth),
+		cfg:           normalizeASRConfig(cfg),
+		proxy:         proxy,
+		httpClient:    client,
+		ownClient:     client == nil,
+		nowFunc:       time.Now,
+		noiseFloorRMS: 0.006,
+		jobs:          make(chan asrJob, asrQueueDepth),
 	}
 	if client == nil {
 		if c, err := buildASRClient(s.cfg, proxy); err == nil {
@@ -207,7 +209,7 @@ func normalizeASRConfig(cfg gateway.ASRConfig) gateway.ASRConfig {
 		cfg.MinSpeechMs = 250
 	}
 	if cfg.MaxUtteranceMs <= 0 {
-		cfg.MaxUtteranceMs = 15000
+		cfg.MaxUtteranceMs = 8000
 	}
 	if cfg.PreRollMs < 0 {
 		cfg.PreRollMs = 280
@@ -518,17 +520,50 @@ func (s *ASRSkill) resetVAD() {
 	s.vadMu.Unlock()
 }
 
-func (s *ASRSkill) maybeFinishUtteranceLocked(cfg gateway.ASRConfig, rms float64, now time.Time) finishResult {
-	// Two-stage dynamic tail silence: only fast-cut longer utterances (>=1200ms) with floor >=500ms
-	// so natural breathing pauses like "播放...神奇校车第一集" are never sliced in half.
-	effectiveSilenceMs := cfg.SilenceMs
-	if s.speechMs >= 1200 && s.peakRMS >= cfg.RMSThreshold*2.5 && rms < math.Max(0.006, s.peakRMS*0.10) {
-		fast := (cfg.SilenceMs * 3) / 5
-		if fast < 500 {
-			fast = 500
+func (s *ASRSkill) updateNoiseFloorLocked(rms float64) {
+	if rms >= 0.024 {
+		return
+	}
+	if s.noiseFloorRMS <= 0 {
+		s.noiseFloorRMS = 0.006
+	}
+	alpha := 0.04
+	if rms < s.noiseFloorRMS {
+		alpha = 0.15
+	}
+	s.noiseFloorRMS = s.noiseFloorRMS*(1-alpha) + rms*alpha
+	if s.noiseFloorRMS < 0.003 {
+		s.noiseFloorRMS = 0.003
+	} else if s.noiseFloorRMS > 0.011 {
+		s.noiseFloorRMS = 0.011
+	}
+}
+
+func (s *ASRSkill) isHoldActiveLocked(cfg gateway.ASRConfig, rms float64) bool {
+	floor := s.noiseFloorRMS
+	if floor <= 0 {
+		floor = 0.006
+	}
+	holdFloor := math.Max(cfg.RMSThreshold*0.85, floor*1.75)
+	if rms < holdFloor {
+		return false
+	}
+	if s.speechMs >= 320 && s.peakRMS >= 0.028 {
+		dropThresh := math.Min(0.016, s.peakRMS*0.20)
+		if rms < dropThresh {
+			return false
 		}
-		if fast < effectiveSilenceMs {
-			effectiveSilenceMs = fast
+	}
+	return true
+}
+
+func (s *ASRSkill) maybeFinishUtteranceLocked(cfg gateway.ASRConfig, rms float64, now time.Time) finishResult {
+	// Fast-cut clear utterances (>=650ms) down to 480ms once energy drops back near floor,
+	// avoiding unnecessary waiting after the user finishes speaking.
+	effectiveSilenceMs := cfg.SilenceMs
+	if s.speechMs >= 650 && s.peakRMS >= cfg.RMSThreshold*2.2 && rms < math.Max(0.011, math.Min(0.015, s.peakRMS*0.18)) {
+		if 480 < effectiveSilenceMs {
+			effectiveSilenceMs = 480
 		}
 	}
 	if s.silenceMs < effectiveSilenceMs && s.totalMs < cfg.MaxUtteranceMs {
@@ -638,7 +673,6 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 	}
 	rms := pcmRMS(pcm)
 	onsetActive := rms >= cfg.RMSThreshold
-	holdActive := rms >= cfg.RMSThreshold*0.60
 	preRollBytes := (cfg.SampleRate * 2 * cfg.PreRollMs) / 1000
 	now := s.now()
 
@@ -660,7 +694,7 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 		if s.inSpeech {
 			s.uttBuf = append(s.uttBuf, pcm...)
 			s.totalMs += frameMs
-			if holdActive {
+			if s.isHoldActiveLocked(cfg, rms) {
 				s.speechMs += frameMs
 				s.silenceMs = 0
 				if rms > s.peakRMS {
@@ -755,6 +789,7 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 		s.windowMaxRMS = rms
 	}
 	if !s.inSpeech {
+		s.updateNoiseFloorLocked(rms)
 		if cfg.WakeWindowSec > 0 && now.After(s.wakeUntil) {
 			wakeExpired := !s.wakeUntil.IsZero()
 			expiredMaxRMS := s.windowMaxRMS
@@ -801,7 +836,7 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 	} else {
 		s.uttBuf = append(s.uttBuf, pcm...)
 		s.totalMs += frameMs
-		if holdActive {
+		if s.isHoldActiveLocked(cfg, rms) {
 			s.speechMs += frameMs
 			s.silenceMs = 0
 			if rms > s.peakRMS {

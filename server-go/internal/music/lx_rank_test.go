@@ -3,9 +3,12 @@ package music
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestRankLXGroupsPrefersFuzzyFullMatchOverShortSubstring(t *testing.T) {
@@ -294,5 +297,169 @@ func TestClosedLoopEpisodeContextGapAndMetadata(t *testing.T) {
 	}
 	if cur, ok := m.player.CurrentSong(); ok && cur.Episode == 3 {
 		t.Fatalf("must NOT play ep3 when ep2 requested, got %+v", cur)
+	}
+}
+
+type slowDownloadLX struct {
+	track      *LXTrack
+	dlStarted  chan struct{}
+	dlRelease  chan struct{}
+	dlFinished chan struct{}
+	startOnce  sync.Once
+}
+
+func (s *slowDownloadLX) Resolve(_ context.Context, _ string) (*LXTrack, error) {
+	return s.track, nil
+}
+
+func (s *slowDownloadLX) Download(_ context.Context, _ *LXTrack, targetPath string) error {
+	s.startOnce.Do(func() { close(s.dlStarted) })
+	<-s.dlRelease
+	defer close(s.dlFinished)
+	// Write a valid tiny WAV (validateAudioFile accepts WAV headers).
+	var hdr [44]byte
+	copy(hdr[0:4], "RIFF")
+	hdr[4] = 0x24
+	hdr[5] = 0x04 // 36 + 1024 = 1060
+	copy(hdr[8:12], "WAVE")
+	copy(hdr[12:16], "fmt ")
+	hdr[16] = 16
+	hdr[20] = 1
+	hdr[22] = 1
+	hdr[24] = 0x80
+	hdr[25] = 0x3e
+	hdr[28] = 0x00
+	hdr[29] = 0x7d
+	hdr[32] = 2
+	hdr[34] = 16
+	copy(hdr[36:40], "data")
+	hdr[40] = 0x00
+	hdr[41] = 0x04 // 1024
+	buf := make([]byte, 44+1024)
+	copy(buf[:44], hdr[:])
+	return os.WriteFile(targetPath, buf, 0o644)
+}
+
+func TestRankLXGroupsHomophonePinyinShenQi(t *testing.T) {
+	cands := []lxSongInfo{
+		{"name": "神奇校车-恐龙侦探2", "singer": "细语微香讲故事", "source": "kw"},
+		{"name": "神奇校车（2）下集-在人体中游览", "singer": "米粒妈英文绘本频道", "source": "kw"},
+		{"name": "神奇校车（2）上集-在人体中游览", "singer": "米粒妈英文绘本频道", "source": "kw"},
+	}
+	ranked := rankLXGroups("神器校车 2", [][]lxSongInfo{cands})
+	if got := stringField(ranked[0], "name"); got != "神奇校车（2）上集-在人体中游览" {
+		t.Fatalf("homophone '神器校车 2' ranked %q first, want 神奇校车（2）上集-在人体中游览", got)
+	}
+	sMain := scoreLXCandidate("神器校车 2", "神奇校车（2）上集-在人体中游览", "米粒妈英文绘本频道", 0)
+	sDino := scoreLXCandidate("神器校车 2", "神奇校车-恐龙侦探2", "细语微香讲故事", 0)
+	if sMain <= sDino+80 {
+		t.Fatalf("expected homophone main ep score >> dino subtitle digit: main=%d dino=%d", sMain, sDino)
+	}
+}
+
+func TestOnlineEpisodeWaitCueAndStreamFirstBackgroundDownload(t *testing.T) {
+	dir := t.TempDir()
+	ep1 := filepath.Join(dir, "神奇校车（1）上集-气候大挑战.wav")
+	writeTinyWAV(t, ep1, 16000, 16000*2*10)
+
+	dev := &fakeDevice{}
+	noWatch := 0.0
+	zero := 0
+	cfg := &MusicConfig{
+		Enabled: true,
+		Dirs:    []string{dir},
+		HTTP:    HTTPConfig{Port: 0},
+		Search:  SearchConfig{IndexFile: filepath.Join(dir, "idx.json"), DirWatchIntervalSec: &noWatch},
+		History: HistoryConfig{
+			File:          filepath.Join(dir, "story.json"),
+			MusicFile:     filepath.Join(dir, "music.json"),
+			FavoritesFile: filepath.Join(dir, "fav.json"),
+			StateDB:       filepath.Join(dir, "state.db"),
+		},
+		Player: PlayerConfig{StatusPollSec: &zero},
+	}
+	cfg.ApplyDefaults()
+	m := New(cfg)
+	m.SetDevice(dev)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = m.Stop() }()
+	if err := m.indexer.AddSong(ep1); err != nil {
+		t.Fatalf("AddSong ep1: %v", err)
+	}
+
+	var cueCalls int
+	var cueMu sync.Mutex
+	m.player.waitCueFn = func(kind, _ string) error {
+		cueMu.Lock()
+		if kind == "music" {
+			cueCalls++
+		}
+		cueMu.Unlock()
+		return nil
+	}
+
+	// 1) Local hit (ep1) MUST trigger zero wait cues.
+	if !m.playIntent(PlayIntent{SeriesName: "神奇校车", Episode: 1, IsStory: true}, false) {
+		t.Fatal("expected local ep1 play")
+	}
+	cueMu.Lock()
+	if cueCalls != 0 {
+		cueMu.Unlock()
+		t.Fatalf("expected 0 wait cues on local hit, got %d", cueCalls)
+	}
+	cueMu.Unlock()
+
+	// 2) Online missing ep2 with slow download (>1s) MUST play wait cue, stream direct URL promptly,
+	//    and silently index the downloaded file when background download completes.
+	slow := &slowDownloadLX{
+		track: &LXTrack{
+			Name:   "神奇校车（2）上集-在人体中游览",
+			Singer: "米粒妈英文绘本频道",
+			URL:    "http://127.0.0.1/ep2.wav",
+		},
+		dlStarted:  make(chan struct{}),
+		dlRelease:  make(chan struct{}),
+		dlFinished: make(chan struct{}),
+	}
+	m.lx = slow
+	t0 := time.Now()
+	if !m.playIntent(PlayIntent{SeriesName: "神器校车", Episode: 2, IsStory: true}, false) {
+		t.Fatal("expected online ep2 stream-first play")
+	}
+	elapsed := time.Since(t0)
+	if elapsed > 2500*time.Millisecond {
+		t.Fatalf("expected stream-first play shortly after 1s wait, took %v", elapsed)
+	}
+	cueMu.Lock()
+	if cueCalls != 1 {
+		cueMu.Unlock()
+		t.Fatalf("expected 1 wait cue for online episode search, got %d", cueCalls)
+	}
+	cueMu.Unlock()
+	cur, ok := m.player.CurrentSong()
+	if !ok || !cur.IsOnline() || cur.URL != "http://127.0.0.1/ep2.wav" || cur.Episode != 2 {
+		t.Fatalf("expected online direct URL playing first with ep=2, got ok=%v song=%+v", ok, cur)
+	}
+
+	// Release background download and confirm it silently adds ep2 to local index without interrupting playback.
+	<-slow.dlStarted
+	close(slow.dlRelease)
+	<-slow.dlFinished
+	deadline := time.Now().Add(2 * time.Second)
+	found := false
+	for time.Now().Before(deadline) {
+		hits := m.indexer.SearchEpisode("神奇校车", 2, 1)
+		if len(hits) > 0 && hits[0].Episode == 2 {
+			found = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !found {
+		t.Fatal("expected background download to silently add episode 2 into local index")
 	}
 }

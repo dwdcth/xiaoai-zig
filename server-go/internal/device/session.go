@@ -431,6 +431,25 @@ func firstMeaningfulTTSErr(stderr string) string {
 	return ""
 }
 
+// PlayWaitCueContext plays a pre-cached native XiaoAi wait cue on the speaker (<80ms, offline-safe)
+// without auto-resuming paused background music; falls back to PlayTTSContext if the cache file is absent.
+func (s *Session) PlayWaitCueContext(ctx context.Context, kind string, fallbackText string) error {
+	file := "wait_query.mp3"
+	if kind == "music" {
+		file = "wait_music.mp3"
+	}
+	path := "/data/xiaoai-zig/tts_cache/" + file
+	script := fmt.Sprintf("if [ -s '%s' ]; then /usr/bin/mphelper pause >/dev/null 2>&1; miplayer -f '%s'; else echo '__CUE_MISSING__'; fi", path, path)
+	res, err := s.RunShellContext(ctx, script, 10000)
+	if err != nil {
+		return err
+	}
+	if res != nil && strings.Contains(res.Stdout, "__CUE_MISSING__") {
+		return s.PlayTTSContext(ctx, fallbackText, 10000)
+	}
+	return nil
+}
+
 // PlayURL plays an audio URL via miplayer (blocking) or mediaplayer ubus (non-blocking).
 func (s *Session) PlayURL(rawURL string, blocking bool) error {
 	if blocking {

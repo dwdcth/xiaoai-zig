@@ -272,7 +272,11 @@ func (m *Module) handleArtistPlay(artist string) bool {
 	}
 
 	if searcher, ok := m.lx.(lxArtistSearcher); ok && m.lx != nil {
+		cueDone := m.startWaitCueAsync()
+		abortDone := m.abortXiaoAIAsync()
 		cands, err := searcher.SearchArtistSongs(m.context(), artist, m.config.Search.MaxResults)
+		<-cueDone
+		<-abortDone
 		if err != nil {
 			log.Printf("⚠️ [music/lx] 按歌手在线搜索失败: artist=%q err=%v", artist, err)
 		}
@@ -301,10 +305,6 @@ func (m *Module) handleArtistPlay(artist string) bool {
 						return track.URL, nil
 					},
 				})
-			}
-			m.maybeAbortXiaoAI()
-			if m.announceOnPlay() {
-				_ = m.player.Speak(fmt.Sprintf("好的，为你播放%d首%s的在线歌曲", len(items), artist))
 			}
 			m.player.SetExhaustedHandler(nil)
 			m.player.SetQueue(items)

@@ -23,6 +23,11 @@ type Device interface {
 	AbortXiaoAI() error
 }
 
+// waitCueDevice is an optional extension allowing zero-latency cached native wait cues.
+type waitCueDevice interface {
+	PlayWaitCue(kind string, fallbackText string) error
+}
+
 // shellResult holds the decoded output of a device run_shell RPC call.
 type shellResult struct {
 	Stdout   string `json:"stdout"`
@@ -179,6 +184,7 @@ type Player struct {
 	device      Device
 	playURL     func(url string) error
 	speak       func(text string) error
+	waitCueFn   func(kind, text string) error
 	abortXiaoAI func() error
 	// runShell 可覆盖的 shell 执行入口（测试用），默认 nil 时走真实 RPC。
 	runShell func(script string) (stdout string, err error)
@@ -927,6 +933,29 @@ func (p *Player) Speak(text string) error {
 	// Speak 返回后再延一会儿：mphelper play 恢复 mediaplayer 状态需要时间
 	p.extendSuppress(speakSuppressTail)
 	return err
+}
+
+// SpeakWaitCue plays a pre-cached native wait cue (e.g. "music" -> "正在为您查找，请稍候"),
+// falling back to Speak(fallbackText) when the device does not implement PlayWaitCue.
+func (p *Player) SpeakWaitCue(kind, fallbackText string) error {
+	if p.waitCueFn != nil {
+		return p.waitCueFn(kind, fallbackText)
+	}
+	p.extendSuppress(speakSuppressPrefix)
+	defer p.extendSuppress(speakSuppressTail)
+
+	dev, err := p.getDevice()
+	if err != nil {
+		return err
+	}
+	if wc, ok := dev.(waitCueDevice); ok {
+		if err := wc.PlayWaitCue(kind, fallbackText); err == nil {
+			return nil
+		} else {
+			log.Printf("⚠️ [music/player] PlayWaitCue(%s) failed: %v, falling back to Speak", kind, err)
+		}
+	}
+	return p.Speak(fallbackText)
 }
 
 // extendSuppress 把 suppressUntil 至少延后到 now+d。

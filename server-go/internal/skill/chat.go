@@ -30,6 +30,7 @@ type ChatSkill struct {
 	pcmTTS             provider.PCMStreamTTS
 	nativeTTSCoolUntil time.Time
 	nowFunc            func() time.Time
+	waitCueDelay       time.Duration
 	onReplyFinished    func()
 	onDialogExit       func()
 
@@ -587,6 +588,64 @@ func (c *ChatSkill) streamAndPlay(
 	playCtx, cancelPlay := context.WithCancel(ctx)
 	defer cancelPlay()
 
+	// Slow-query comfort cue: silent when first sentence arrives within 1.2s;
+	// otherwise plays cached "正在查询中，请稍候" and serializes real reply playback right behind it.
+	c.mu.RLock()
+	cueDelay := c.waitCueDelay
+	c.mu.RUnlock()
+	if cueDelay <= 0 {
+		cueDelay = 1200 * time.Millisecond
+	}
+	var cueMu sync.Mutex
+	var cueCanceled bool
+	var cueTriggered bool
+	var cueDone chan struct{}
+	var cueTimer *time.Timer
+	if sess != nil {
+		cueTimer = time.AfterFunc(cueDelay, func() {
+			cueMu.Lock()
+			if cueCanceled || playCtx.Err() != nil {
+				cueMu.Unlock()
+				return
+			}
+			cueTriggered = true
+			done := make(chan struct{})
+			cueDone = done
+			cueMu.Unlock()
+			defer close(done)
+			markAISpeaking()
+			log.Printf("⏳ [chat] slow query (>=%v), playing wait cue", cueDelay)
+			if err := sess.PlayWaitCueContext(playCtx, "query", "正在查询中，请稍候"); err != nil && playCtx.Err() == nil {
+				log.Printf("⚠️ [chat] wait cue failed: %v", err)
+			}
+		})
+	}
+	cancelCueTimer := func() {
+		cueMu.Lock()
+		cueCanceled = true
+		if cueTimer != nil {
+			cueTimer.Stop()
+		}
+		cueMu.Unlock()
+	}
+	waitCueIfActive := func() {
+		cueMu.Lock()
+		cueCanceled = true
+		if cueTimer != nil {
+			cueTimer.Stop()
+		}
+		active := cueTriggered
+		done := cueDone
+		cueMu.Unlock()
+		if active && done != nil {
+			select {
+			case <-done:
+			case <-playCtx.Done():
+			}
+		}
+	}
+	defer waitCueIfActive()
+
 	sentenceCh := make(chan string, 12)
 	errCh := make(chan error, 1)
 
@@ -690,6 +749,7 @@ func (c *ChatSkill) streamAndPlay(
 					break
 				}
 				if item.fallbackText != "" {
+					waitCueIfActive()
 					stopPCMIfStarted(true)
 					markAISpeaking()
 					if err := playSentence(playCtx, sess, item.fallbackText); err != nil {
@@ -705,6 +765,7 @@ func (c *ChatSkill) streamAndPlay(
 						cancelSynth()
 						break
 					}
+					waitCueIfActive()
 					markAISpeaking()
 					if err := sess.StartPlay(device.DefaultPlayConfig()); err != nil {
 						sendErr = err
@@ -751,6 +812,7 @@ func (c *ChatSkill) streamAndPlay(
 				}
 				if switchedToPCM && pcmTTS != nil {
 					log.Printf("🤖 [chat] ai(pcm-failover): %s", sentence)
+					waitCueIfActive()
 					markAISpeaking()
 					if err := c.playViaLocalPCM(playCtx, sess, pcmTTS, sentence); err != nil {
 						errCh <- err
@@ -766,6 +828,7 @@ func (c *ChatSkill) streamAndPlay(
 				}
 				if pcmTTS != nil {
 					// offline_only online path: dynamic timeout + 0-dropped-sentence failover to local PCM.
+					waitCueIfActive()
 					markAISpeaking()
 					err := sess.PlayTTSContext(playCtx, sentence, nativeTTSTimeoutMs(sentence))
 					if err != nil {
@@ -783,6 +846,7 @@ func (c *ChatSkill) streamAndPlay(
 					}
 					continue
 				}
+				waitCueIfActive()
 				markAISpeaking()
 				if err := playSentence(playCtx, sess, sentence); err != nil {
 					errCh <- err
@@ -804,6 +868,7 @@ func (c *ChatSkill) streamAndPlay(
 			return nil
 		}
 		firstClausePending = false
+		cancelCueTimer()
 		if !prefixPlayed {
 			prefixPlayed = true
 			if prefix := strings.TrimSpace(cfg.ReplyPrefix); prefix != "" {

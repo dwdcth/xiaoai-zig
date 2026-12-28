@@ -674,12 +674,12 @@ fn runMain(init: std.process.Init) !void {
             web_state.feedRecordingAudio(io, kws_mono[0..out_frames]);
 
             // open-xiaoai record 上行桥：永不因 wake_playing 物理关麦，确保一句话连说 0 丢字；
-            // 唤醒后 6.5s 内强制锁定 10.5× 增益（无视 mphelper pause 异步过渡期的 hw_playing=true），
-            // 近讲大声由 scalePcmS16InPlace 的 0.80 tanh 软拐点保护不削波。
+            // wake_playing 期间（本地播 wakeup_wozai.wav）降为 1.5× 防「我在」冲爆 RMS=0.708；
+            // 唤醒后 6.5s 内（!wake_playing）强制锁定 10.5× 防 pause 过渡期塌陷，近讲由 0.80 tanh 保护。
             const in_post_wake = (last_ox_wake_ms != 0 and t_now -| last_ox_wake_ms < 6500);
             if (!cli.kws_only) {
                 @memcpy(asr_mono[0..out_frames], kws_mono[0..out_frames]);
-                const asr_gain: f32 = if (in_post_wake) 10.5 else if (hw_playing and !wake_playing) 3.5 else 8.0;
+                const asr_gain: f32 = if (wake_playing) 1.5 else if (in_post_wake) 10.5 else if (hw_playing) 3.5 else 8.0;
                 aec_agc_mod.scalePcmS16InPlace(asr_mono[0..out_frames], asr_gain);
                 ox_rt.pushRecordPcm(asr_mono[0..out_frames]);
             }

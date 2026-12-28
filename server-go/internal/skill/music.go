@@ -47,6 +47,13 @@ func (a sessionDeviceAdapter) AbortXiaoAI() error {
 	return a.sess.AbortXiaoAI()
 }
 
+func (a sessionDeviceAdapter) PlayWaitCue(kind, fallbackText string) error {
+	if a.sess == nil {
+		return context.Canceled
+	}
+	return a.sess.PlayWaitCueContext(context.Background(), kind, fallbackText)
+}
+
 // MusicSkill adapts internal/music.Module to the Skill interface.
 // Playback queues, TTS feedback, and device status polling all run over device.Session RPC.
 type MusicSkill struct {

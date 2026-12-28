@@ -973,7 +973,6 @@ func (m *Module) handlePlay(keyword string) bool {
 }
 
 // handleDownload 只处理用户明确说出的“下载”指令，不受 lx.download 配置影响。
-// 普通“播放”永远在线播放，避免 download=true 导致用户随口播放的歌曲全部落盘。
 func (m *Module) handleDownload(keyword string) bool {
 	intent := ParsePlayIntent(keyword)
 	keyword = intent.SeriesName
@@ -982,8 +981,10 @@ func (m *Module) handleDownload(keyword string) bool {
 		return true
 	}
 	ctx := m.context()
+	cueDone := m.startWaitCueAsync()
 	track, err := m.lx.Resolve(ctx, keyword)
 	if err != nil || track == nil || track.URL == "" {
+		<-cueDone
 		log.Printf("⚠️ [music/lx] 下载前在线搜索失败: keyword=%q err=%v", keyword, err)
 		m.player.Speak(fmt.Sprintf("没有找到在线歌曲%s，无法下载", keyword))
 		return true
@@ -993,6 +994,7 @@ func (m *Module) handleDownload(keyword string) bool {
 		name = keyword
 	}
 	item, ok := m.downloadLXTrack(ctx, track, name)
+	<-cueDone
 	if !ok {
 		m.player.Speak(fmt.Sprintf("下载%s失败，请稍后重试", name))
 		return true
@@ -1190,9 +1192,46 @@ func (m *Module) handleLXPlayWithFallback(keyword string) bool {
 	return false
 }
 
+const lxStreamFirstDownloadWait = 1000 * time.Millisecond
+
+func (m *Module) startWaitCueAsync() <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = m.player.SpeakWaitCue("music", "正在为您查找，请稍候")
+	}()
+	return done
+}
+
+func (m *Module) abortXiaoAIAsync() <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.maybeAbortXiaoAI()
+	}()
+	return done
+}
+
+type lxDownloadResult struct {
+	item SongItem
+	ok   bool
+}
+
+func (m *Module) startBackgroundDownload(ctx context.Context, track *LXTrack, name string) <-chan lxDownloadResult {
+	ch := make(chan lxDownloadResult, 1)
+	m.refreshWg.Add(1)
+	go func() {
+		defer m.refreshWg.Done()
+		item, ok := m.downloadLXTrack(ctx, track, name)
+		ch <- lxDownloadResult{item: item, ok: ok}
+	}()
+	return ch
+}
+
 // handleLXEpisodePlay searches online for a specific episode using "<series> <num>",
-// verifies the resolved track does not belong to a different episode, downloads it to
-// local disk (falling back to the direct URL if download fails), and starts playback.
+// plays the native wait cue concurrently while resolving, starts downloading in the background,
+// and streams track.URL immediately if download exceeds 1.0s past the wait cue completion.
+// Background download finishes silently and calls AddSong for instant future playback.
 // Never falls back to local SearchSimilar so a missing episode won't silently replay episode 1.
 func (m *Module) handleLXEpisodePlay(epQuery, seriesName string, episode int) bool {
 	if m.lx == nil {
@@ -1200,12 +1239,18 @@ func (m *Module) handleLXEpisodePlay(epQuery, seriesName string, episode int) bo
 	}
 	ctx := m.context()
 	log.Printf("🌐 [music/lx] 本地缺集，在线按集搜索: query=%q series=%q ep=%d", epQuery, seriesName, episode)
+	cueDone := m.startWaitCueAsync()
+	abortDone := m.abortXiaoAIAsync()
 	track, err := m.lx.Resolve(ctx, epQuery)
 	if err != nil || track == nil || track.URL == "" {
+		<-cueDone
+		<-abortDone
 		log.Printf("⚠️ [music/lx] 在线按集搜索无结果: query=%q err=%v", epQuery, err)
 		return false
 	}
 	if candEp := extractLXCandidateEpisode(track.Name); candEp > 0 && candEp != episode {
+		<-cueDone
+		<-abortDone
 		log.Printf("⚠️ [music/lx] 在线候选集数不匹配，拒绝误播: want=%d got=%d name=%q", episode, candEp, track.Name)
 		return false
 	}
@@ -1213,30 +1258,39 @@ func (m *Module) handleLXEpisodePlay(epQuery, seriesName string, episode int) bo
 	if name == "" {
 		name = fmt.Sprintf("%s 第%d集", seriesName, episode)
 	}
-	if item, ok := m.downloadLXTrack(ctx, track, name); ok {
-		item.Title = name
-		item.Singer = track.Singer
-		item.SeriesName = seriesName
-		item.Episode = episode
-		if song, found := m.indexer.SongByPath(item.Path); found {
-			item.Size, item.DurationMs = song.Size, song.DurationMs
+	dlCh := m.startBackgroundDownload(ctx, track, name)
+	<-cueDone
+	<-abortDone
+
+	waitTimer := time.NewTimer(lxStreamFirstDownloadWait)
+	defer waitTimer.Stop()
+	select {
+	case res := <-dlCh:
+		if res.ok {
+			item := res.item
+			item.Title = name
+			item.Singer = track.Singer
+			item.SeriesName = seriesName
+			item.Episode = episode
+			if song, found := m.indexer.SongByPath(item.Path); found {
+				item.Size, item.DurationMs = song.Size, song.DurationMs
+			}
+			if item.DurationMs == 0 {
+				item.DurationMs = track.DurationMs
+			}
+			m.setLastStorySeries(seriesName)
+			if m.history != nil {
+				m.history.Update(seriesName, episode, item.Path)
+			}
+			m.player.SetExhaustedHandler(nil)
+			m.player.SetQueue([]SongItem{item})
+			return true
 		}
-		if item.DurationMs == 0 {
-			item.DurationMs = track.DurationMs
-		}
-		m.setLastStorySeries(seriesName)
-		if m.history != nil {
-			m.history.Update(seriesName, episode, item.Path)
-		}
-		m.maybeAbortXiaoAI()
-		if m.announceOnPlay() {
-			_ = m.player.Speak(fmt.Sprintf("好的，已找到并播放%s", name))
-		}
-		m.player.SetExhaustedHandler(nil)
-		m.player.SetQueue([]SongItem{item})
-		return true
+		log.Printf("⚠️ [music/lx] 在线集数下载失败，改为直链播放: %s", name)
+	case <-waitTimer.C:
+		log.Printf("⚡ [music/lx] 下载超过 %v，直链抢先开播并后台静默落盘: %s", lxStreamFirstDownloadWait, name)
 	}
-	log.Printf("⚠️ [music/lx] 在线集数下载失败，改为直链播放: %s", name)
+
 	onlineItem := SongItem{
 		Path:       fmt.Sprintf("lx:%s-%s", track.Singer, name),
 		URL:        track.URL,
@@ -1249,10 +1303,6 @@ func (m *Module) handleLXEpisodePlay(epQuery, seriesName string, episode int) bo
 	m.setLastStorySeries(seriesName)
 	if m.history != nil {
 		m.history.Update(seriesName, episode, onlineItem.Path)
-	}
-	m.maybeAbortXiaoAI()
-	if m.announceOnPlay() {
-		_ = m.player.Speak(fmt.Sprintf("好的，当前在线播放%s", name))
 	}
 	m.player.SetExhaustedHandler(nil)
 	m.player.SetQueue([]SongItem{onlineItem})
@@ -1300,12 +1350,18 @@ func (m *Module) handleLXPlay(keyword string) bool {
 		return fallbackLocal("")
 	}
 	ctx := m.context()
+	cueDone := m.startWaitCueAsync()
+	abortDone := m.abortXiaoAIAsync()
 	track, err := m.lx.Resolve(ctx, keyword)
 	if err != nil {
+		<-cueDone
+		<-abortDone
 		log.Printf("⚠️ [music/lx] 在线搜索失败: keyword=%q err=%v", keyword, err)
 		return fallbackLocal(LXUserErrorHint(keyword, err))
 	}
 	if track == nil || track.URL == "" {
+		<-cueDone
+		<-abortDone
 		log.Printf("⚠️ [music/lx] 在线搜索未返回可播放 URL: keyword=%q", keyword)
 		return fallbackLocal(LXUserErrorHint(keyword, wrapLXError(LXErrEmptyURL, fmt.Errorf("empty url for %q", keyword))))
 	}
@@ -1314,30 +1370,36 @@ func (m *Module) handleLXPlay(keyword string) bool {
 	if name == "" {
 		name = keyword
 	}
-	// lx.download=true：先下载到本地再播放本地文件；下载失败退回在线直链。
+	// lx.download=true：后台立即下载，提示音播完后最多再等 1.0s；超时则直链抢先开播，后台静默落盘。
 	if m.config.LX.Download {
-		if item, ok := m.downloadLXTrack(ctx, track, name); ok {
-			item.Title = name
-			item.Singer = track.Singer
-			if song, found := m.indexer.SongByPath(item.Path); found {
-				item.Size, item.DurationMs = song.Size, song.DurationMs
+		dlCh := m.startBackgroundDownload(ctx, track, name)
+		<-cueDone
+		<-abortDone
+		waitTimer := time.NewTimer(lxStreamFirstDownloadWait)
+		defer waitTimer.Stop()
+		select {
+		case res := <-dlCh:
+			if res.ok {
+				item := res.item
+				item.Title = name
+				item.Singer = track.Singer
+				if song, found := m.indexer.SongByPath(item.Path); found {
+					item.Size, item.DurationMs = song.Size, song.DurationMs
+				}
+				if item.DurationMs == 0 {
+					item.DurationMs = track.DurationMs
+				}
+				m.player.SetExhaustedHandler(nil)
+				m.player.SetQueue([]SongItem{item})
+				return true
 			}
-			if item.DurationMs == 0 {
-				item.DurationMs = track.DurationMs
-			}
-			m.maybeAbortXiaoAI()
-			if m.announceOnPlay() {
-				_ = m.player.Speak(fmt.Sprintf("好的，已下载并播放%s", name))
-			}
-			m.player.SetExhaustedHandler(nil)
-			m.player.SetQueue([]SongItem{item})
-			return true
+			log.Printf("⚠️ [music/lx] 下载失败，改为在线播放: %s", name)
+		case <-waitTimer.C:
+			log.Printf("⚡ [music/lx] 下载超过 %v，直链抢先开播并后台静默落盘: %s", lxStreamFirstDownloadWait, name)
 		}
-		log.Printf("⚠️ [music/lx] 下载失败，改为在线播放: %s", name)
-	}
-	m.maybeAbortXiaoAI()
-	if m.announceOnPlay() {
-		_ = m.player.Speak(fmt.Sprintf("好的，当前播放的是在线歌曲%s", name))
+	} else {
+		<-cueDone
+		<-abortDone
 	}
 	m.player.SetExhaustedHandler(nil)
 	m.player.SetQueue([]SongItem{{

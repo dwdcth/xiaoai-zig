@@ -824,8 +824,8 @@ func TestASRSkillHysteresisHoldsWeakMidSyllables(t *testing.T) {
 	}
 	defer func() { _ = asr.Shutdown() }()
 
-	// RMS ~0.028 (amp=920, 0.70x threshold): must NOT start speech on its own.
-	mid := makePCMFrame(1280, 920)
+	// RMS ~0.036 (amp=1180, 0.90x threshold): must NOT start speech (<0.04), held across mid-syllables (>=0.034).
+	mid := makePCMFrame(1280, 1180)
 	// RMS ~0.060 (amp=1966, 1.50x threshold): starts speech.
 	loud := makePCMFrame(1280, 1966)
 	silent := makePCMFrame(1280, 0)
@@ -1762,5 +1762,72 @@ func TestASRSkillLowTurn1ThresholdAndFollowUpNoiseGateWithMaxRMS(t *testing.T) {
 	defer mu.Unlock()
 	if calls != 1 {
 		t.Fatalf("expected only 1 ASR call (Turn-1), got %d", calls)
+	}
+}
+
+func TestASRSkillTailNoiseDoesNotHangPastMaxUtterance(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": "播放神奇校车第二集。"})
+	}))
+	defer srv.Close()
+
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		Model:          "qwen3-asr",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.013,
+		SilenceMs:      680,
+		MinSpeechMs:    200,
+		MaxUtteranceMs: 8000,
+		PreRollMs:      0,
+		SampleRate:     16000,
+		SpeakerID:      "default",
+		KwsSuppressMs:  0,
+	}, "", srv.Client())
+
+	gotCh := make(chan string, 1)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		gotCh <- device.ParseInstructionEvent(*ev.Data).Text
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	// Simulate real 05:49:07 utterance: speech peak RMS=0.061 (amp=2000) for 800ms (10 x 80ms),
+	// followed by 10.5x room floor noise RMS=0.0095 (amp=311 > 0.013*0.60=0.0078!).
+	// New holdFloor + peak drop release must cut at ~480ms (6 frames), never hanging to 8000ms.
+	speech := makePCMFrame(1280, 2000)
+	floorNoise := makePCMFrame(1280, 311)
+	for i := 0; i < 10; i++ {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", speech, nil))
+	}
+	emittedAt := -1
+	for i := 1; i <= 12; i++ {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", floorNoise, nil))
+		asr.vadMu.Lock()
+		stillIn := asr.inSpeech
+		asr.vadMu.Unlock()
+		if !stillIn {
+			emittedAt = i * 80
+			break
+		}
+	}
+	if emittedAt <= 0 || emittedAt > 720 {
+		t.Fatalf("expected utterance cut in ~480-680ms after speech ended, got emittedAt=%dms", emittedAt)
+	}
+	select {
+	case txt := <-gotCh:
+		if txt != "播放神奇校车第二集。" {
+			t.Fatalf("unexpected transcript: %q", txt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fast-cut utterance")
 	}
 }

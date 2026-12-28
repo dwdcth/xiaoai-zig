@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // lxResolveMaxAttempts 按打分排序后，最多依次尝试多少个候选取直链。
@@ -151,13 +152,27 @@ func classifyLXCandidateEpisode(kwSeries, name string) (int, bool) {
 }
 
 func isSeriesAdjacentEpisode(kwSeries, cleaned string) bool {
+	if isSeriesAdjacentExact(kwSeries, cleaned) {
+		return true
+	}
+	// Homophone pinyin fallback (e.g. ASR "神器校车" vs "神奇校车（2）上集-在人体中游览").
+	if utf8.RuneCountInString(kwSeries) < 2 {
+		return false
+	}
+	kwPy, _ := toPinyinAndInitials(kwSeries)
+	if kwPy == "" {
+		return false
+	}
+	return isSeriesAdjacentPinyin(kwPy, cleaned)
+}
+
+func isSeriesAdjacentExact(kwSeries, cleaned string) bool {
 	normName := strings.ToLower(strings.TrimSpace(cleaned))
 	runes := []rune(normName)
 	kwRunes := []rune(kwSeries)
 	if len(kwRunes) == 0 {
 		return false
 	}
-	// Walk raw title matching normalized kwSeries chars, skipping spaces/punctuation.
 	pos := 0
 	matched := 0
 	for pos < len(runes) && matched < len(kwRunes) {
@@ -177,7 +192,37 @@ func isSeriesAdjacentEpisode(kwSeries, cleaned string) bool {
 	if matched < len(kwRunes) {
 		return false
 	}
-	// Only optional separators/brackets may appear between series name and episode digits.
+	return startsWithSeparatorThenDigit(runes, pos)
+}
+
+func isSeriesAdjacentPinyin(kwPy, cleaned string) bool {
+	runes := []rune(strings.ToLower(strings.TrimSpace(cleaned)))
+	var acc strings.Builder
+	pos := 0
+	for pos < len(runes) && acc.Len() < len(kwPy) {
+		r := runes[pos]
+		switch r {
+		case ' ', '\t', '·', '-', '_', '.', '。', '，', ',', '、', '\'', '"', '“', '”', '《', '》', '(', ')', '（', '）', '[', ']', '【', '】':
+			pos++
+			continue
+		}
+		py, _ := toPinyinAndInitials(string(r))
+		if py == "" {
+			return false
+		}
+		acc.WriteString(py)
+		if !strings.HasPrefix(kwPy, acc.String()) {
+			return false
+		}
+		pos++
+	}
+	if acc.String() != kwPy {
+		return false
+	}
+	return startsWithSeparatorThenDigit(runes, pos)
+}
+
+func startsWithSeparatorThenDigit(runes []rune, pos int) bool {
 	for pos < len(runes) {
 		r := runes[pos]
 		if r == ' ' || r == '\t' || r == '-' || r == '_' || r == '·' || r == '（' || r == '(' || r == '[' || r == '【' {
@@ -345,7 +390,10 @@ func scoreLXCandidate(keyword, name, singer string, rank int) int {
 	if kwSeries, wantEp := extractLXQueryEpisode(keyword); wantEp > 0 {
 		candEp, strong := classifyLXCandidateEpisode(kwSeries, name)
 		isCollection := lxCollectionJiRe.MatchString(name) && !lxCollectionJiRe.MatchString(keyword)
-		seriesHit := kwSeries != "" && strings.Contains(fullName, kwSeries)
+		kwSeriesPy, _ := toPinyinAndInitials(kwSeries)
+		fullNamePy, _ := toPinyinAndInitials(fullName)
+		seriesHit := kwSeries != "" && (strings.Contains(fullName, kwSeries) ||
+			(utf8.RuneCountInString(kwSeries) >= 2 && kwSeriesPy != "" && strings.Contains(fullNamePy, kwSeriesPy)))
 		switch {
 		case candEp == wantEp && seriesHit && !isCollection && strong:
 			score += 180

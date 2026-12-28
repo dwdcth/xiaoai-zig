@@ -1107,3 +1107,80 @@ func TestSanitizeForTTSStripsXMLTagsAndDeferredMusicExecuteText(t *testing.T) {
 	}
 	sess.SetAISpeaking(false)
 }
+
+type delayedLLM struct {
+	delay  time.Duration
+	chunks []string
+}
+
+func (d *delayedLLM) Name() string { return "delayed" }
+
+func (d *delayedLLM) StreamChat(ctx context.Context, _ provider.ChatRequest) (provider.LLMStream, error) {
+	return &fakeStream{ctx: ctx, chunks: d.chunks, delay: d.delay}, nil
+}
+
+func TestChatSkillSlowQueryWaitCueSerialized(t *testing.T) {
+	cfg := gateway.DefaultConfig()
+	cfg.ReplyPrefix = ""
+	var mu sync.Mutex
+	var events []string
+
+	rpc := gateway.NewRPC()
+	handlers := gateway.NewMessageHandlers(rpc)
+	defer handlers.Close()
+	mgr := gateway.NewMessageManager(rpc, handlers)
+	sess := device.NewSession(mgr)
+
+	rpc.Init(func(req gateway.Request) error {
+		var script string
+		if req.Payload != nil {
+			_ = json.Unmarshal(*req.Payload, &script)
+		}
+		go func() {
+			switch {
+			case strings.Contains(script, "wait_query.mp3"):
+				mu.Lock()
+				events = append(events, "cue_start")
+				mu.Unlock()
+				time.Sleep(120 * time.Millisecond)
+				mu.Lock()
+				events = append(events, "cue_end")
+				mu.Unlock()
+			case strings.Contains(script, "tts_play.sh"):
+				mu.Lock()
+				events = append(events, "reply_start")
+				mu.Unlock()
+			}
+			res := json.RawMessage(`{"stdout":"/tmp/tts/ok.mp3","stderr":"","exit_code":0}`)
+			rpc.OnResponse(gateway.Response{ID: req.ID, Data: &res})
+		}()
+		return nil
+	})
+
+	// 1) Fast response (< waitCueDelay) -> zero wait cues played.
+	fastChat := NewChatSkill(cfg, &delayedLLM{delay: 10 * time.Millisecond, chunks: []string{"很快答复。"}}, "m")
+	fastChat.waitCueDelay = 120 * time.Millisecond
+	if err := fastChat.HandleText(context.Background(), sess, "你好"); err != nil {
+		t.Fatalf("fast HandleText: %v", err)
+	}
+	mu.Lock()
+	if strings.Join(events, ",") != "reply_start" {
+		mu.Unlock()
+		t.Fatalf("expected fast reply with no wait cue, got events=%v", events)
+	}
+	events = nil
+	mu.Unlock()
+
+	// 2) Slow response (> waitCueDelay) -> cue_start -> cue_end -> reply_start (strictly serialized, never cut off).
+	slowChat := NewChatSkill(cfg, &delayedLLM{delay: 160 * time.Millisecond, chunks: []string{"慢一点但完整。"}}, "m")
+	slowChat.waitCueDelay = 60 * time.Millisecond
+	if err := slowChat.HandleText(context.Background(), sess, "你好，查个复杂问题"); err != nil {
+		t.Fatalf("slow HandleText: %v", err)
+	}
+	mu.Lock()
+	got := strings.Join(events, ",")
+	mu.Unlock()
+	if got != "cue_start,cue_end,reply_start" {
+		t.Fatalf("expected strictly serialized cue_start,cue_end,reply_start, got %s", got)
+	}
+}
