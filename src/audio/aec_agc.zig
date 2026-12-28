@@ -716,16 +716,19 @@ pub const KwsAgc = struct {
     }
 };
 
-/// 唤醒后上行 ASR 保守底噪 + 远场语音自适应增益（热路径零堆分配）：
+/// 唤醒后上行 ASR 保守底噪 + 远场语音平滑自适应增益（热路径零堆分配）：
 /// - `wake_playing`（播「我在」期间）：固定 1.5× 防回声冲爆；
-/// - `in_post_wake && !wake_playing`：底噪/呼吸声 (<45 RMS, mean_sq < ~2000) 保守维持 6.5×，
-///   确保静默底噪稳稳低于 server-go 的 rms_threshold=0.013（不拉爆满 8s 幻觉）；
-///   仅当块 rms >= 45.0（真远场语音起音）时平滑自适应拉升至 10.5×~16.0×，同时受 26000 S16 峰值封顶保护。
+/// - `in_post_wake && !wake_playing`：
+///   * 纯室温底噪 (<25 RMS) 保持 6.5×（稳低于 server-go 的 rms_threshold=0.013）；
+///   * 远场弱音节过渡 (25..45 RMS) 平滑线性拉升 6.5× → 10.5×（防连说弱起音掉成 short speech）；
+///   * 真语音 (>=45 RMS) 平滑自适应 10.5× → 15.0×，受 26000 S16 峰值封顶保护。
 /// - 非唤醒期：`hw_playing` 3.5×，静默 8.0×。
 pub fn computeFarFieldAsrGain(samples: []const i16, wake_playing: bool, in_post_wake: bool, hw_playing: bool) f32 {
     if (wake_playing) return 1.5;
     if (!in_post_wake) return if (hw_playing) 3.5 else 8.0;
     const base_gain: f64 = 6.5;
+    const mid_gain: f64 = 10.5;
+    const max_gain: f64 = 15.0;
     if (samples.len == 0) return @floatCast(base_gain);
     var sum_sq: f64 = 0;
     var peak: f64 = 0;
@@ -736,11 +739,14 @@ pub fn computeFarFieldAsrGain(samples: []const i16, wake_playing: bool, in_post_
         if (av > peak) peak = av;
     }
     const rms = @sqrt(sum_sq / @as(f64, @floatFromInt(samples.len)));
-    if (rms < 45.0) return @floatCast(base_gain);
-    const max_gain: f64 = 16.0;
-    const target_gain: f64 = std.math.clamp(1800.0 / rms, 10.5, max_gain);
-    const ramp: f64 = std.math.clamp((rms - 45.0) / 25.0, 0.0, 1.0);
-    const desired: f64 = base_gain + ramp * (target_gain - base_gain);
+    if (rms < 25.0) return @floatCast(base_gain);
+    const desired: f64 = if (rms < 45.0)
+        base_gain + ((rms - 25.0) / 20.0) * (mid_gain - base_gain)
+    else blk: {
+        const target_gain: f64 = std.math.clamp(1800.0 / rms, mid_gain, max_gain);
+        const ramp: f64 = std.math.clamp((rms - 45.0) / 25.0, 0.0, 1.0);
+        break :blk mid_gain + ramp * (target_gain - mid_gain);
+    };
     const peak_cap: f64 = if (peak > 1.0) std.math.clamp(26000.0 / peak, 1.0, max_gain) else max_gain;
     return @floatCast(@min(desired, peak_cap));
 }
@@ -833,25 +839,21 @@ test "KwsAgc far-field fast attack boosts weak voice and caps playback gain" {
     agc_pb.processMode(&quiet, true);
     try std.testing.expect(agc_pb.gain <= 10.01);
 
-    // 3) computeFarFieldAsrGain：wake_playing 锁定 1.5×；室温底噪 rms=20/44 保守 6.5× 不过 VAD (0.013)；
-    //    远场真语音 rms=80 平滑拉升至 16.0×，近讲大声受 26000 峰值封顶。
-    var room_noise: [160]i16 = @splat(20);
+    // 3) computeFarFieldAsrGain：wake_playing 锁定 1.5×；室温底噪 rms=15 保守 6.5× 不过 VAD (0.013)；
+    //    远场弱音节 rms=35 平滑过渡至 8.5×；真语音 rms=80 拉升至 15.0×；近讲大声受 26000 峰值封顶。
+    var room_noise: [160]i16 = @splat(15);
     const noise_g = computeFarFieldAsrGain(&room_noise, false, true, false);
     try std.testing.expectEqual(@as(f32, 6.5), noise_g);
-    try std.testing.expect((20.0 * noise_g) / 32768.0 < 0.013);
+    try std.testing.expect((15.0 * noise_g) / 32768.0 < 0.013);
     try std.testing.expectEqual(@as(f32, 1.5), computeFarFieldAsrGain(&room_noise, true, true, false));
     try std.testing.expectEqual(@as(f32, 3.5), computeFarFieldAsrGain(&room_noise, false, false, true));
     try std.testing.expectEqual(@as(f32, 8.0), computeFarFieldAsrGain(&room_noise, false, false, false));
 
-    var border_noise: [160]i16 = @splat(44);
-    try std.testing.expectEqual(@as(f32, 6.5), computeFarFieldAsrGain(&border_noise, false, true, false));
-    try std.testing.expect((44.0 * 6.5) / 32768.0 < 0.013);
-
-    var deep_quiet: [160]i16 = @splat(4);
-    try std.testing.expectEqual(@as(f32, 6.5), computeFarFieldAsrGain(&deep_quiet, false, true, false));
+    var weak_syllable: [160]i16 = @splat(35);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.5), computeFarFieldAsrGain(&weak_syllable, false, true, false), 1e-4);
 
     var far_voice: [160]i16 = @splat(80);
-    try std.testing.expectEqual(@as(f32, 16.0), computeFarFieldAsrGain(&far_voice, false, true, true));
+    try std.testing.expectEqual(@as(f32, 15.0), computeFarFieldAsrGain(&far_voice, false, true, true));
 
     var loud_buf: [160]i16 = @splat(6000);
     const loud_g = computeFarFieldAsrGain(&loud_buf, false, true, false);

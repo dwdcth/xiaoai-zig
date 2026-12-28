@@ -205,6 +205,48 @@ func TestAdminConfigHotReloadRollbackAndMemoryAPI(t *testing.T) {
 	if clrResp.StatusCode != http.StatusOK {
 		t.Fatalf("DELETE messages status = %d", clrResp.StatusCode)
 	}
+
+	// 8. GET/PUT wake-word tolerance lists hot-reload atomically and preserve other config keys.
+	getCfgResp, err := http.Get(ts.URL + "/admin/api/config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var getCfgPayload struct {
+		WakePromptEchoes   []string `json:"wake_prompt_echoes"`
+		WakePrefixTokens   []string `json:"wake_prefix_tokens"`
+		NearWakePrefixes   []string `json:"near_wake_prefixes"`
+		PromptVerbPrefixes []string `json:"prompt_verb_prefixes"`
+	}
+	_ = json.NewDecoder(getCfgResp.Body).Decode(&getCfgPayload)
+	_ = getCfgResp.Body.Close()
+	if len(getCfgPayload.WakePromptEchoes) == 0 || len(getCfgPayload.WakePrefixTokens) == 0 ||
+		len(getCfgPayload.NearWakePrefixes) == 0 || len(getCfgPayload.PromptVerbPrefixes) == 0 {
+		t.Fatalf("expected default wake-word lists in GET /admin/api/config, got %+v", getCfgPayload)
+	}
+
+	wakePatch, _ := json.Marshal(map[string]any{
+		"near_wake_prefixes": []string{"小智", "小车", "小乔"},
+		"wake_prompt_echoes": []string{"我在", "小乔"},
+	})
+	wkReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/admin/api/config", bytes.NewReader(wakePatch))
+	wkResp, err := http.DefaultClient.Do(wkReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = wkResp.Body.Close()
+	if wkResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT wake words status = %d", wkResp.StatusCode)
+	}
+	if cfgMgr.Config().Greeting != "updated" {
+		t.Fatalf("wake-word patch clobbered unrelated greeting: %q", cfgMgr.Config().Greeting)
+	}
+	if got := strings.Join(cfgMgr.Config().ASR.NearWakePrefixes, ","); got != "小智,小车,小乔" {
+		t.Fatalf("expected updated near_wake_prefixes, got %q", got)
+	}
+	diskAfter, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(diskAfter), "小乔") || !strings.Contains(string(diskAfter), "updated") {
+		t.Fatalf("wake-word patch did not persist cleanly to disk:\n%s", diskAfter)
+	}
 }
 
 func TestAdminProtectedByGatewayAuth(t *testing.T) {

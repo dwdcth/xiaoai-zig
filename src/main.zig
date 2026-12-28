@@ -667,7 +667,7 @@ fn runMain(init: std.process.Init) !void {
             web_state.feedRecordingAudio(io, kws_mono[0..out_frames]);
 
             // open-xiaoai record 上行桥：永不因 wake_playing 物理关麦，确保一句话连说 0 丢字；
-            // wake_playing 固定 1.5×；唤醒后 6.5s 内底噪 (<45 RMS) 保守 6.5×，真语音平滑自适应 10.5×~16.0×（0.80 tanh 防爆音）。
+            // wake_playing 固定 1.5×；唤醒后 6.5s 内底噪 (<25) 6.5×、弱音节 (25..45) 6.5×→10.5×、真语音 (>=45) 10.5×→15.0×。
             const in_post_wake = (last_ox_wake_ms != 0 and t_now -| last_ox_wake_ms < 6500);
             if (!cli.kws_only) {
                 @memcpy(asr_mono[0..out_frames], kws_mono[0..out_frames]);

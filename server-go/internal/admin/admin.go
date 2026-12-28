@@ -158,6 +158,72 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func asrWakeFields(cfg *gateway.Config) map[string][]string {
+	var asr gateway.ASRConfig
+	if cfg != nil {
+		asr = cfg.ASR
+	}
+	asr.ApplyWakeWordDefaults()
+	return map[string][]string{
+		"wake_prompt_echoes":   asr.WakePromptEchoes,
+		"wake_prefix_tokens":   asr.WakePrefixTokens,
+		"near_wake_prefixes":   asr.NearWakePrefixes,
+		"prompt_verb_prefixes": asr.PromptVerbPrefixes,
+	}
+}
+
+func patchASRWakeWordsYAML(raw []byte, asr gateway.ASRConfig) ([]byte, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	if doc.Kind == 0 {
+		doc.Kind = yaml.DocumentNode
+		doc.Content = []*yaml.Node{{Kind: yaml.MappingNode}}
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("config root is not a YAML mapping")
+	}
+	root := doc.Content[0]
+	findMapVal := func(m *yaml.Node, key string) *yaml.Node {
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			if m.Content[i].Value == key {
+				return m.Content[i+1]
+			}
+		}
+		return nil
+	}
+	setMapVal := func(m *yaml.Node, key string, val *yaml.Node) {
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			if m.Content[i].Value == key {
+				m.Content[i+1] = val
+				return
+			}
+		}
+		m.Content = append(m.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+			val,
+		)
+	}
+	asrNode := findMapVal(root, "asr")
+	if asrNode == nil || asrNode.Kind != yaml.MappingNode {
+		asrNode = &yaml.Node{Kind: yaml.MappingNode}
+		setMapVal(root, "asr", asrNode)
+	}
+	makeSeq := func(items []string) *yaml.Node {
+		n := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+		for _, it := range items {
+			n.Content = append(n.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: it})
+		}
+		return n
+	}
+	setMapVal(asrNode, "wake_prompt_echoes", makeSeq(asr.WakePromptEchoes))
+	setMapVal(asrNode, "wake_prefix_tokens", makeSeq(asr.WakePrefixTokens))
+	setMapVal(asrNode, "near_wake_prefixes", makeSeq(asr.NearWakePrefixes))
+	setMapVal(asrNode, "prompt_verb_prefixes", makeSeq(asr.PromptVerbPrefixes))
+	return yaml.Marshal(&doc)
+}
+
 func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 	if s.deps.ConfigManager == nil {
 		writeError(w, http.StatusInternalServerError, "配置管理器未初始化")
@@ -180,10 +246,15 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 		}
 		content = string(data)
 	}
+	wf := asrWakeFields(s.deps.ConfigManager.Config())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"path":    path,
-		"content": content,
-		"message": "配置已读取",
+		"path":                 path,
+		"content":              content,
+		"message":              "配置已读取",
+		"wake_prompt_echoes":   wf["wake_prompt_echoes"],
+		"wake_prefix_tokens":   wf["wake_prefix_tokens"],
+		"near_wake_prefixes":   wf["near_wake_prefixes"],
+		"prompt_verb_prefixes": wf["prompt_verb_prefixes"],
 	})
 }
 
@@ -197,20 +268,71 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxAdminRequestBytes)
 	var req struct {
-		Content string `json:"content"`
+		Content            string    `json:"content"`
+		WakePromptEchoes   *[]string `json:"wake_prompt_echoes,omitempty"`
+		WakePrefixTokens   *[]string `json:"wake_prefix_tokens,omitempty"`
+		NearWakePrefixes   *[]string `json:"near_wake_prefixes,omitempty"`
+		PromptVerbPrefixes *[]string `json:"prompt_verb_prefixes,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求 JSON 格式不正确")
 		return
 	}
-	if strings.TrimSpace(req.Content) == "" {
-		writeError(w, http.StatusBadRequest, "配置内容不能为空")
-		return
-	}
 
-	nextCfg, err := gateway.LoadConfigFromBytes([]byte(req.Content))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("配置 YAML 解析失败：%v", err))
+	hasWakePatch := req.WakePromptEchoes != nil || req.WakePrefixTokens != nil ||
+		req.NearWakePrefixes != nil || req.PromptVerbPrefixes != nil
+	path := s.deps.ConfigManager.Path()
+	var nextCfg *gateway.Config
+	var writeBytes []byte
+	var err error
+
+	if strings.TrimSpace(req.Content) != "" {
+		writeBytes = []byte(req.Content)
+		nextCfg, err = gateway.LoadConfigFromBytes(writeBytes)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("配置 YAML 解析失败：%v", err))
+			return
+		}
+	} else if hasWakePatch {
+		cur := s.deps.ConfigManager.Config()
+		updatedASR := cur.ASR
+		if req.WakePromptEchoes != nil {
+			updatedASR.WakePromptEchoes = gateway.NormalizeWordList(*req.WakePromptEchoes, gateway.DefaultWakePromptEchoes)
+		}
+		if req.WakePrefixTokens != nil {
+			updatedASR.WakePrefixTokens = gateway.NormalizeWordList(*req.WakePrefixTokens, gateway.DefaultWakePrefixTokens)
+		}
+		if req.NearWakePrefixes != nil {
+			updatedASR.NearWakePrefixes = gateway.NormalizeWordList(*req.NearWakePrefixes, gateway.DefaultNearWakePrefixes)
+		}
+		if req.PromptVerbPrefixes != nil {
+			updatedASR.PromptVerbPrefixes = gateway.NormalizeWordList(*req.PromptVerbPrefixes, gateway.DefaultPromptVerbPrefixes)
+		}
+		updatedASR.ApplyWakeWordDefaults()
+		if path != "" {
+			diskBytes, rerr := os.ReadFile(path)
+			if rerr != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("读取配置文件失败：%v", rerr))
+				return
+			}
+			writeBytes, err = patchASRWakeWordsYAML(diskBytes, updatedASR)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("更新 YAML 容错词失败：%v", err))
+				return
+			}
+			nextCfg, err = gateway.LoadConfigFromBytes(writeBytes)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("配置 YAML 校验失败：%v", err))
+				return
+			}
+		} else {
+			cloned := *cur
+			cloned.ASR = updatedASR
+			nextCfg = &cloned
+			writeBytes, _ = yaml.Marshal(nextCfg)
+		}
+	} else {
+		writeError(w, http.StatusBadRequest, "配置内容不能为空")
 		return
 	}
 
@@ -220,9 +342,8 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	path := s.deps.ConfigManager.Path()
 	if path != "" {
-		if err := writeFileAtomic(path, []byte(req.Content)); err != nil {
+		if err := writeFileAtomic(path, writeBytes); err != nil {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("配置已生效但写回磁盘失败：%v", err))
 			return
 		}
@@ -230,14 +351,23 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	msg := fmt.Sprintf("配置已保存并热更新（hooks=%d）", res.HooksApplied)
+	if hasWakePatch && strings.TrimSpace(req.Content) == "" {
+		msg = fmt.Sprintf("唤醒与前缀容错词已保存并实时生效（hooks=%d）", res.HooksApplied)
+	}
 	if res.RestartRequired {
 		msg += "；检测到 server/proxy/llm/memory/admin 变更，部分字段建议重启进程以确保完全生效"
 	}
+	wf := asrWakeFields(nextCfg)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"path":             path,
-		"message":          msg,
-		"hooks_applied":    res.HooksApplied,
-		"restart_required": res.RestartRequired,
+		"path":                 path,
+		"content":              string(writeBytes),
+		"message":              msg,
+		"hooks_applied":        res.HooksApplied,
+		"restart_required":     res.RestartRequired,
+		"wake_prompt_echoes":   wf["wake_prompt_echoes"],
+		"wake_prefix_tokens":   wf["wake_prefix_tokens"],
+		"near_wake_prefixes":   wf["near_wake_prefixes"],
+		"prompt_verb_prefixes": wf["prompt_verb_prefixes"],
 	})
 }
 

@@ -131,9 +131,53 @@ type ASRConfig struct {
 	WakeWindowSec       int     `yaml:"wake_window_sec" json:"wake_window_sec"`
 	KwsSuppressMs       int     `yaml:"kws_suppress_ms" json:"kws_suppress_ms"`
 	BargeInEnabled             bool    `yaml:"barge_in_enabled" json:"barge_in_enabled"`
-	BargeInRMSThreshold        float64 `yaml:"barge_in_rms_threshold" json:"barge_in_rms_threshold"`
-	BargeInMinSpeechMs         int     `yaml:"barge_in_min_speech_ms" json:"barge_in_min_speech_ms"`
-	IgnoreFirmwareInstructions *bool   `yaml:"ignore_firmware_instructions,omitempty" json:"ignore_firmware_instructions,omitempty"`
+	BargeInRMSThreshold        float64  `yaml:"barge_in_rms_threshold" json:"barge_in_rms_threshold"`
+	BargeInMinSpeechMs         int      `yaml:"barge_in_min_speech_ms" json:"barge_in_min_speech_ms"`
+	IgnoreFirmwareInstructions *bool    `yaml:"ignore_firmware_instructions,omitempty" json:"ignore_firmware_instructions,omitempty"`
+	WakePromptEchoes           []string `yaml:"wake_prompt_echoes,omitempty" json:"wake_prompt_echoes"`
+	WakePrefixTokens           []string `yaml:"wake_prefix_tokens,omitempty" json:"wake_prefix_tokens"`
+	NearWakePrefixes           []string `yaml:"near_wake_prefixes,omitempty" json:"near_wake_prefixes"`
+	PromptVerbPrefixes         []string `yaml:"prompt_verb_prefixes,omitempty" json:"prompt_verb_prefixes"`
+}
+
+var (
+	// DefaultWakePromptEchoes are standalone prompt/wake echoes discarded on turn 1.
+	DefaultWakePromptEchoes = []string{"我在", "在呢", "小智", "小智小智", "小子小子", "智"}
+	// DefaultWakePrefixTokens are exact wake prefixes stripped from glued first-turn utterances.
+	DefaultWakePrefixTokens = []string{"小智小智", "小子小子", "小智"}
+	// DefaultNearWakePrefixes are common near-homophone wake units stripped safely when repeated or followed by sep+verb.
+	DefaultNearWakePrefixes = []string{"小智", "小子", "小车", "小治", "小志", "小知", "小爱"}
+	// DefaultPromptVerbPrefixes are command/query verb prefixes allowed after a near-homophone wake or prompt echo.
+	DefaultPromptVerbPrefixes = []string{"播放", "放", "暂停", "继续", "停止", "打开", "关闭", "查", "讲", "听", "来一首", "来个", "我想听", "帮我播", "帮我放", "下一首", "上一首"}
+)
+
+// NormalizeWordList trims entries, drops blanks, deduplicates preserving order, and falls back to def when empty.
+func NormalizeWordList(in, def []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		w := strings.TrimSpace(raw)
+		if w == "" {
+			continue
+		}
+		if _, dup := seen[w]; dup {
+			continue
+		}
+		seen[w] = struct{}{}
+		out = append(out, w)
+	}
+	if len(out) == 0 && len(def) > 0 {
+		out = append(out, def...)
+	}
+	return out
+}
+
+// ApplyWakeWordDefaults fills any empty wake/prefix tolerance lists with package defaults.
+func (c *ASRConfig) ApplyWakeWordDefaults() {
+	c.WakePromptEchoes = NormalizeWordList(c.WakePromptEchoes, DefaultWakePromptEchoes)
+	c.WakePrefixTokens = NormalizeWordList(c.WakePrefixTokens, DefaultWakePrefixTokens)
+	c.NearWakePrefixes = NormalizeWordList(c.NearWakePrefixes, DefaultNearWakePrefixes)
+	c.PromptVerbPrefixes = NormalizeWordList(c.PromptVerbPrefixes, DefaultPromptVerbPrefixes)
 }
 
 // ShouldIgnoreFirmwareInstructions reports whether non-"asr" firmware instruction.log events
@@ -265,6 +309,10 @@ func DefaultConfig() *Config {
 			BargeInEnabled:      false,
 			BargeInRMSThreshold: 0.06,
 			BargeInMinSpeechMs:  240,
+			WakePromptEchoes:    append([]string(nil), DefaultWakePromptEchoes...),
+			WakePrefixTokens:    append([]string(nil), DefaultWakePrefixTokens...),
+			NearWakePrefixes:    append([]string(nil), DefaultNearWakePrefixes...),
+			PromptVerbPrefixes:  append([]string(nil), DefaultPromptVerbPrefixes...),
 		},
 		TTS: TTSConfig{
 			Enabled:    false,
@@ -388,6 +436,7 @@ func LoadConfigFromBytes(data []byte) (*Config, error) {
 	if cfg.ASR.BargeInMinSpeechMs <= 0 {
 		cfg.ASR.BargeInMinSpeechMs = 240
 	}
+	cfg.ASR.ApplyWakeWordDefaults()
 	if cfg.Weather.DefaultCity == "" {
 		cfg.Weather.DefaultCity = "北京"
 	}

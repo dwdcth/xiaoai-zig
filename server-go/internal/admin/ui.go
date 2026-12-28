@@ -94,6 +94,20 @@ const adminHTML = `<!doctype html>
 
   <section id="tab-config" class="panel active">
     <div class="card">
+      <h2>唤醒与前缀容错词（热更新，保存即刻生效）</h2>
+      <p class="subtitle" style="margin-bottom:10px;">每组词支持中文/英文逗号或换行分隔，留空自动回退默认值。</p>
+      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(240px,1fr));margin-bottom:10px;">
+        <div class="field"><label for="wkEchoes">回声过滤词 (wake_prompt_echoes)</label><textarea id="wkEchoes" rows="3" placeholder="我在, 在呢, 小智, 小智小智"></textarea></div>
+        <div class="field"><label for="wkPrefixes">标准唤醒前缀 (wake_prefix_tokens)</label><textarea id="wkPrefixes" rows="3" placeholder="小智小智, 小子小子, 小智"></textarea></div>
+        <div class="field"><label for="wkNear">近音误识别前缀 (near_wake_prefixes)</label><textarea id="wkNear" rows="3" placeholder="小智, 小子, 小车, 小治, 小志, 小知, 小爱"></textarea></div>
+        <div class="field"><label for="wkVerbs">前缀后接动作动词 (prompt_verb_prefixes)</label><textarea id="wkVerbs" rows="3" placeholder="播放, 放, 暂停, 继续, 停止"></textarea></div>
+      </div>
+      <div class="row">
+        <button id="saveWakeWordsBtn" class="btn" type="button">保存容错词并实时生效</button>
+      </div>
+      <div id="wakeWordsStatus" class="status"></div>
+    </div>
+    <div class="card">
       <h2>YAML 配置编辑器 <span id="configPath" style="font-weight:400;color:#64748b;font-size:12px;"></span></h2>
       <textarea id="configText" class="mono" spellcheck="false"></textarea>
       <div class="row" style="margin-top:10px;">
@@ -251,14 +265,50 @@ async function loadStatus() {
   }
 }
 
+function parseWordList(raw) {
+  return (raw || '').split(/[,，\n\r]+/).map((s) => s.trim()).filter(Boolean);
+}
+
+function fillWakeWords(data) {
+  $('wkEchoes').value = (data.wake_prompt_echoes || []).join(', ');
+  $('wkPrefixes').value = (data.wake_prefix_tokens || []).join(', ');
+  $('wkNear').value = (data.near_wake_prefixes || []).join(', ');
+  $('wkVerbs').value = (data.prompt_verb_prefixes || []).join(', ');
+}
+
 async function loadConfig() {
   try {
     const data = await api('/admin/api/config');
     $('configPath').textContent = data.path || '(in-memory)';
     $('configText').value = data.content || '';
+    fillWakeWords(data);
     setStatus($('configStatus'), data.message || '已读取', true);
   } catch (e) {
     setStatus($('configStatus'), e.message, false);
+  }
+}
+
+async function saveWakeWords() {
+  $('saveWakeWordsBtn').disabled = true;
+  try {
+    const data = await api('/admin/api/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        wake_prompt_echoes: parseWordList($('wkEchoes').value),
+        wake_prefix_tokens: parseWordList($('wkPrefixes').value),
+        near_wake_prefixes: parseWordList($('wkNear').value),
+        prompt_verb_prefixes: parseWordList($('wkVerbs').value)
+      })
+    });
+    if (data.content) $('configText').value = data.content;
+    fillWakeWords(data);
+    setStatus($('wakeWordsStatus'), data.message || '已实时生效', true);
+    await loadStatus();
+  } catch (e) {
+    setStatus($('wakeWordsStatus'), e.message, false);
+  } finally {
+    $('saveWakeWordsBtn').disabled = false;
   }
 }
 
@@ -270,6 +320,7 @@ async function saveConfig() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: $('configText').value })
     });
+    fillWakeWords(data);
     setStatus($('configStatus'), data.message || '已保存', true);
     await loadStatus();
   } catch (e) {
@@ -439,6 +490,7 @@ document.querySelectorAll('nav.tabs button').forEach((btn) => {
 });
 
 $('refreshAllBtn').onclick = () => loadStatus();
+$('saveWakeWordsBtn').onclick = () => saveWakeWords();
 $('saveCfgBtn').onclick = () => saveConfig();
 $('reloadCfgBtn').onclick = () => loadConfig();
 $('ttsBtn').onclick = () => sendTTS();

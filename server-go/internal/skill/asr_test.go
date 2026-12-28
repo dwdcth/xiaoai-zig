@@ -1938,3 +1938,112 @@ func TestASRSkillFiltersMaxUtteranceNoiseHallucination(t *testing.T) {
 		t.Fatalf("expected 1 ASR call, got %d", calls)
 	}
 }
+
+func TestASRSkillTurn1ShortHeadMergeAndWakeWordHotReload(t *testing.T) {
+	// 1) Wake-word list hot reload takes effect immediately on the next utterance.
+	var mu sync.Mutex
+	var replyText string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/pcm16" && r.URL.Path != "/v1/audio/transcriptions" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		txt := replyText
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": txt})
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 28, 7, 40, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	adv := func(d time.Duration) { nowMu.Lock(); now = now.Add(d); nowMu.Unlock() }
+
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		Model:          "qwen3-asr",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.013,
+		SilenceMs:      320,
+		MinSpeechMs:    200,
+		MaxUtteranceMs: 8000,
+		PreRollMs:      160,
+		SampleRate:     16000,
+		SpeakerID:      "default",
+		WakeWindowSec:  8,
+		KwsSuppressMs:  0,
+	}, "", srv.Client())
+	asr.nowFunc = func() time.Time { nowMu.Lock(); defer nowMu.Unlock(); return now }
+
+	gotCh := make(chan string, 2)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		gotCh <- device.ParseInstructionEvent(*ev.Data).Text
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	if _, err := asr.OnEvent(ctx, nil, gateway.NewEvent("kws", nil)); err != nil {
+		t.Fatalf("OnEvent kws: %v", err)
+	}
+
+	// 2) Turn-1 short head (160ms < 200ms, peak_rms=0.018 >= 0.016) is buffered and merged into next speech.
+	mu.Lock()
+	replyText = "播放神奇校车"
+	mu.Unlock()
+	headBurst := makePCMFrame(1280, 600) // 80ms, RMS=0.0183
+	mainVoice := makePCMFrame(1280, 1114) // 80ms, RMS=0.034
+	silent := makePCMFrame(1280, 0)
+
+	// 2 x 80ms = 160ms (< 200ms), then 4 x 80ms = 320ms silence -> carried (not emitted yet).
+	for _, f := range [][]byte{headBurst, headBurst, silent, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+		adv(80 * time.Millisecond)
+	}
+	asr.vadMu.Lock()
+	carried := len(asr.carryBuf) > 0 && asr.carrySpeechMs == 160
+	asr.vadMu.Unlock()
+	if !carried {
+		t.Fatal("expected Turn-1 160ms (peak_rms=0.018) head buffered in carryBuf")
+	}
+
+	// Hot-reload custom wake word "小乔" into near_wake_prefixes before the merged utterance finishes.
+	nextCfg := gateway.DefaultConfig()
+	nextCfg.ASR = asr.cfg
+	nextCfg.ASR.NearWakePrefixes = []string{"小智", "小乔"}
+	nextCfg.ASR.WakePromptEchoes = []string{"我在", "哎呀呀"}
+	if err := asr.ReloadConfig(nextCfg); err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
+	mu.Lock()
+	replyText = "小乔，小乔，播放神奇校车"
+	mu.Unlock()
+
+	// Next utterance within 2s merges with carryBuf and strips hot-reloaded "小乔，小乔，".
+	adv(400 * time.Millisecond)
+	for _, f := range [][]byte{mainVoice, mainVoice, silent, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+		adv(80 * time.Millisecond)
+	}
+	select {
+	case txt := <-gotCh:
+		if txt != "播放神奇校车" {
+			t.Fatalf("expected merged+hot-reloaded stripped text '播放神奇校车', got %q", txt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected merged Turn-1 short head + continuation to emit and transcribe")
+	}
+
+	// Confirm reloaded echo filter drops "哎呀呀。" immediately.
+	rules := asr.wakeRulesSnapshot()
+	if !isWakeOrPromptEchoWithRules("哎呀呀。", rules) {
+		t.Fatal("expected hot-reloaded wake_prompt_echoes '哎呀呀' active")
+	}
+}

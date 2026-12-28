@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -110,23 +111,58 @@ type asrJob struct {
 }
 
 type finishResult struct {
-	emit            []byte
-	speakerID       string
-	peakRMS         float64
-	inFollowUp      bool
-	hitMaxUtterance bool
-	droppedSpeechMs int
-	droppedTotalMs  int
+	emit               []byte
+	speakerID          string
+	peakRMS            float64
+	inFollowUp         bool
+	hitMaxUtterance    bool
+	carriedShortSpeech bool
+	droppedSpeechMs    int
+	droppedTotalMs     int
 }
+
+type wakeWordRules struct {
+	echoSet            map[string]struct{}
+	wakePrefixTokens   []string
+	nearWakeUnits      []string
+	promptVerbPrefixes []string
+}
+
+func sortByRuneLenDesc(in []string) []string {
+	out := append([]string(nil), in...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return utf8.RuneCountInString(out[i]) > utf8.RuneCountInString(out[j])
+	})
+	return out
+}
+
+func compileWakeWordRules(cfg gateway.ASRConfig) wakeWordRules {
+	echoList := gateway.NormalizeWordList(cfg.WakePromptEchoes, gateway.DefaultWakePromptEchoes)
+	echoSet := make(map[string]struct{}, len(echoList))
+	for _, w := range echoList {
+		if core := stripPunctAndSpace(w); core != "" {
+			echoSet[core] = struct{}{}
+		}
+	}
+	return wakeWordRules{
+		echoSet:            echoSet,
+		wakePrefixTokens:   sortByRuneLenDesc(gateway.NormalizeWordList(cfg.WakePrefixTokens, gateway.DefaultWakePrefixTokens)),
+		nearWakeUnits:      sortByRuneLenDesc(gateway.NormalizeWordList(cfg.NearWakePrefixes, gateway.DefaultNearWakePrefixes)),
+		promptVerbPrefixes: sortByRuneLenDesc(gateway.NormalizeWordList(cfg.PromptVerbPrefixes, gateway.DefaultPromptVerbPrefixes)),
+	}
+}
+
+var defaultWakeWordRules = compileWakeWordRules(gateway.ASRConfig{})
 
 // ASRSkill consumes binary "record" PCM streams from the speaker, segments utterances
 // with a lightweight energy VAD (plus pre-roll buffer), calls an OpenAI-compatible
 // POST /v1/audio/transcriptions endpoint (e.g. audio.cpp SenseVoice-Small on fold6-debian),
 // and dispatches final SpeechRecognizer instruction events back into the Router.
 type ASRSkill struct {
-	mu         sync.RWMutex
-	cfg        gateway.ASRConfig
-	proxy      string
+	mu           sync.RWMutex
+	cfg          gateway.ASRConfig
+	rules        wakeWordRules
+	proxy        string
 	httpClient *http.Client
 	ownClient  bool
 	dispatch     EventDispatcher
@@ -155,6 +191,10 @@ type ASRSkill struct {
 	lastSess        *device.Session
 	suppressUntil   time.Time // wall-clock guard after wake prompt / KWS transition
 	lastWarmupAt    time.Time
+	carryBuf        []byte
+	carrySpeechMs   int
+	carryPeakRMS    float64
+	carryAt         time.Time
 
 	jobs   chan asrJob
 	ctx    context.Context
@@ -163,15 +203,21 @@ type ASRSkill struct {
 }
 
 const (
-	warmupMinInterval = 1500 * time.Millisecond
-	warmupHTTPTimeout = 2 * time.Second
-	kwsPlayingGrace   = 3500 * time.Millisecond
+	warmupMinInterval     = 1500 * time.Millisecond
+	warmupHTTPTimeout     = 2 * time.Second
+	kwsPlayingGrace       = 3500 * time.Millisecond
+	turn1CarryTTL         = 2 * time.Second
+	turn1CarryMinSpeechMs = 100
+	turn1CarryMinPeakRMS  = 0.016
+	turn1CarryMaxBytes    = 51200 // 1.6s @ 16kHz S16LE
 )
 
 // NewASRSkill creates an ASRSkill. Pass a nil client to construct one with proxy and ResponseHeaderTimeout.
 func NewASRSkill(cfg gateway.ASRConfig, proxy string, client *http.Client) *ASRSkill {
+	ncfg := normalizeASRConfig(cfg)
 	s := &ASRSkill{
-		cfg:           normalizeASRConfig(cfg),
+		cfg:           ncfg,
+		rules:         compileWakeWordRules(ncfg),
 		proxy:         proxy,
 		httpClient:    client,
 		ownClient:     client == nil,
@@ -231,6 +277,7 @@ func normalizeASRConfig(cfg gateway.ASRConfig) gateway.ASRConfig {
 	if cfg.BargeInMinSpeechMs <= 0 {
 		cfg.BargeInMinSpeechMs = 240
 	}
+	cfg.ApplyWakeWordDefaults()
 	return cfg
 }
 
@@ -301,6 +348,7 @@ func (s *ASRSkill) ExtendWakeWindow() {
 	s.bargeInActive = false
 	s.peakRMS = 0
 	s.windowMaxRMS = 0
+	s.clearCarryLocked()
 	until := now.Add(postTTSSuppressDuration)
 	if until.After(s.suppressUntil) {
 		s.suppressUntil = until
@@ -329,6 +377,7 @@ func (s *ASRSkill) CloseWakeWindow() {
 	s.bargeInActive = false
 	s.peakRMS = 0
 	s.windowMaxRMS = 0
+	s.clearCarryLocked()
 	until := now.Add(postTTSSuppressDuration)
 	if until.After(s.suppressUntil) {
 		s.suppressUntil = until
@@ -406,6 +455,7 @@ func (s *ASRSkill) ReloadConfig(cfg *gateway.Config) error {
 	oldProxy := s.proxy
 	own := s.ownClient
 	s.cfg = next
+	s.rules = compileWakeWordRules(next)
 	s.proxy = cfg.Proxy
 	needClient := own && (s.httpClient == nil || old.TimeoutSec != next.TimeoutSec || oldProxy != cfg.Proxy)
 	s.mu.Unlock()
@@ -465,6 +515,7 @@ func (s *ASRSkill) OnEvent(_ context.Context, _ *device.Session, event gateway.E
 		s.lastKwsAt = now
 		s.peakRMS = 0
 		s.windowMaxRMS = 0
+		s.clearCarryLocked()
 		if cfg.KwsSuppressMs > 0 {
 			s.suppressUntil = now.Add(time.Duration(cfg.KwsSuppressMs) * time.Millisecond)
 		} else {
@@ -519,7 +570,25 @@ func (s *ASRSkill) resetVAD() {
 	s.bargeInMs = 0
 	s.bargeInActive = false
 	s.peakRMS = 0
+	s.clearCarryLocked()
 	s.vadMu.Unlock()
+}
+
+func (s *ASRSkill) clearCarryLocked() {
+	s.carryBuf = s.carryBuf[:0]
+	s.carrySpeechMs = 0
+	s.carryPeakRMS = 0
+	s.carryAt = time.Time{}
+}
+
+func (s *ASRSkill) wakeRulesSnapshot() wakeWordRules {
+	s.mu.RLock()
+	r := s.rules
+	s.mu.RUnlock()
+	if len(r.echoSet) == 0 && len(r.wakePrefixTokens) == 0 {
+		return defaultWakeWordRules
+	}
+	return r
 }
 
 func (s *ASRSkill) updateNoiseFloorLocked(rms float64) {
@@ -600,6 +669,24 @@ func (s *ASRSkill) maybeFinishUtteranceLocked(cfg gateway.ASRConfig, rms float64
 			s.wakeUntil = now.Add(time.Duration(cfg.WakeWindowSec) * time.Second)
 		}
 	} else if s.speechMs > 0 {
+		if !s.inFollowUp && !s.bargeInActive && s.speechMs >= turn1CarryMinSpeechMs && s.peakRMS >= turn1CarryMinPeakRMS {
+			carry := s.uttBuf
+			if cfg.SilenceMs >= 320 && s.silenceMs > 240 {
+				trimMs := s.silenceMs - 240
+				trimBytes := ((cfg.SampleRate * 2 * trimMs) / 1000) &^ 1
+				if len(carry)-trimBytes >= ((cfg.SampleRate * 2 * 120) / 1000) {
+					carry = carry[:len(carry)-trimBytes]
+				}
+			}
+			if len(carry) > turn1CarryMaxBytes {
+				carry = carry[len(carry)-turn1CarryMaxBytes:]
+			}
+			s.carryBuf = append(s.carryBuf[:0], carry...)
+			s.carrySpeechMs = s.speechMs
+			s.carryPeakRMS = s.peakRMS
+			s.carryAt = now
+			res.carriedShortSpeech = true
+		}
 		res.droppedSpeechMs = s.speechMs
 		res.droppedTotalMs = s.totalMs
 	}
@@ -826,12 +913,26 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 				s.lastWarmupAt = now
 				triggerWarmup = true
 			}
-			s.uttBuf = s.preRoll.dumpTo(s.uttBuf[:0])
+			s.uttBuf = s.uttBuf[:0]
+			carried := false
+			if !s.inFollowUp && len(s.carryBuf) > 0 && !s.carryAt.IsZero() && now.Sub(s.carryAt) <= turn1CarryTTL {
+				s.uttBuf = append(s.uttBuf, s.carryBuf...)
+				if now.Sub(s.carryAt) > time.Duration(cfg.PreRollMs)*time.Millisecond {
+					s.uttBuf = s.preRoll.dumpTo(s.uttBuf)
+				}
+				s.speechMs = s.carrySpeechMs + frameMs
+				s.peakRMS = math.Max(s.carryPeakRMS, rms)
+				carried = true
+			}
+			s.clearCarryLocked()
+			if !carried {
+				s.uttBuf = s.preRoll.dumpTo(s.uttBuf)
+				s.speechMs = frameMs
+				s.peakRMS = rms
+			}
 			s.uttBuf = append(s.uttBuf, pcm...)
 			s.preRoll.reset()
-			s.speechMs = frameMs
 			s.silenceMs = 0
-			s.peakRMS = rms
 			s.totalMs = (len(s.uttBuf) / 2) * 1000 / cfg.SampleRate
 		} else if preRollBytes > 0 {
 			s.preRoll.write(pcm)
@@ -858,6 +959,8 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 
 	if len(res.emit) > 0 {
 		s.enqueueJob(asrJob{sess: sess, pcm: res.emit, cfg: cfg, speakerID: res.speakerID, peakRMS: res.peakRMS, inFollowUp: res.inFollowUp, hitMaxUtterance: res.hitMaxUtterance})
+	} else if res.carriedShortSpeech {
+		log.Printf("↩️ [asr] buffered Turn-1 short head (speech=%dms < %dms, total=%dms, peak_rms=%.3f) for merge", res.droppedSpeechMs, cfg.MinSpeechMs, res.droppedTotalMs, res.peakRMS)
 	} else if res.droppedSpeechMs > 0 {
 		log.Printf("🔇 [asr] dropped short speech (speech=%dms < %dms, total=%dms, peak_rms=%.3f)", res.droppedSpeechMs, cfg.MinSpeechMs, res.droppedTotalMs, res.peakRMS)
 	}
@@ -889,11 +992,12 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 		return
 	}
 	if !job.inFollowUp {
-		if isWakeOrPromptEcho(text) {
+		rules := s.wakeRulesSnapshot()
+		if isWakeOrPromptEchoWithRules(text, rules) {
 			log.Printf("🔇 [asr] ignored wake/prompt echo (%dms audio -> %dms, rms=%.3f, gain=%.1fx) %q", durMs, elapsedMs, job.peakRMS, gain, text)
 			return
 		}
-		if stripped := stripLeadingWakeOrPrompt(text); stripped != text {
+		if stripped := stripLeadingWakeOrPromptWithRules(text, rules); stripped != text {
 			log.Printf("✂️ [asr] stripped wake/prompt prefix %q -> %q", text, stripped)
 			text = stripped
 			if text == "" {
@@ -1083,16 +1187,12 @@ const (
 	asrMaxGainFollowUp   = 3.5
 )
 
-var wakePromptEchoSet = map[string]struct{}{
-	"我在": {}, "在呢": {}, "小智": {}, "小智小智": {}, "小子小子": {}, "智": {},
+func isWakeOrPromptEcho(text string) bool {
+	return isWakeOrPromptEchoWithRules(text, defaultWakeWordRules)
 }
 
-var wakePrefixTokens = []string{"小智小智", "小子小子", "小智"}
-var nearWakePrefixUnits = []string{"小智", "小子", "小车", "小治", "小志", "小知", "小爱"}
-var promptVerbPrefixes = []string{"播放", "放", "暂停", "继续", "停止", "打开", "关闭", "查", "讲", "听", "来一首", "来个", "我想听", "帮我播", "帮我放", "下一首", "上一首"}
-
-func isWakeOrPromptEcho(text string) bool {
-	_, hit := wakePromptEchoSet[stripPunctAndSpace(text)]
+func isWakeOrPromptEchoWithRules(text string, rules wakeWordRules) bool {
+	_, hit := rules.echoSet[stripPunctAndSpace(text)]
 	return hit
 }
 
@@ -1100,8 +1200,8 @@ func isWakeTrimRune(r rune) bool {
 	return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
 }
 
-func hasWakeFollowVerb(rest string) bool {
-	for _, verb := range promptVerbPrefixes {
+func hasWakeFollowVerb(rest string, verbs []string) bool {
+	for _, verb := range verbs {
 		if strings.HasPrefix(rest, verb) {
 			return true
 		}
@@ -1117,13 +1217,19 @@ func hasLeadingWakeSep(s string) bool {
 	return isWakeTrimRune(r)
 }
 
-// stripLeadingWakeOrPrompt trims glued wake words ("小智，播放..."), repeated near-homophone
+// stripLeadingWakeOrPrompt trims glued wake words, repeated near-homophone wake prefixes,
+// and prompt echoes using default wake-word rules.
+func stripLeadingWakeOrPrompt(text string) string {
+	return stripLeadingWakeOrPromptWithRules(text, defaultWakeWordRules)
+}
+
+// stripLeadingWakeOrPromptWithRules trims glued wake words ("小智，播放..."), repeated near-homophone
 // wake prefixes ("小车，小车，播放..." / "小治小治，暂停"), and prompt echoes ("我在"/"在呢")
 // only when followed by a separator or a known control/query verb so ordinary dialogue is untouched.
 // When no wake/prompt prefix matches, text is returned verbatim (preserving e.g. leading "《").
-func stripLeadingWakeOrPrompt(text string) string {
+func stripLeadingWakeOrPromptWithRules(text string, rules wakeWordRules) string {
 	trimmed := strings.TrimLeftFunc(text, isWakeTrimRune)
-	for _, u := range nearWakePrefixUnits {
+	for _, u := range rules.nearWakeUnits {
 		if !strings.HasPrefix(trimmed, u) {
 			continue
 		}
@@ -1135,16 +1241,16 @@ func stripLeadingWakeOrPrompt(text string) string {
 			after2 := sep1[len(u):]
 			hadSep2 := hasLeadingWakeSep(after2)
 			rest := strings.TrimLeftFunc(after2, isWakeTrimRune)
-			if rest != "" && (hadSep2 || hasWakeFollowVerb(rest)) {
+			if rest != "" && (hadSep2 || hasWakeFollowVerb(rest, rules.promptVerbPrefixes)) {
 				return rest
 			}
 		}
 		// Single near-homophone wake unit: require separator AND explicit control/query verb.
-		if hadSep1 && sep1 != "" && hasWakeFollowVerb(sep1) {
+		if hadSep1 && sep1 != "" && hasWakeFollowVerb(sep1, rules.promptVerbPrefixes) {
 			return sep1
 		}
 	}
-	for _, p := range wakePrefixTokens {
+	for _, p := range rules.wakePrefixTokens {
 		if strings.HasPrefix(trimmed, p) {
 			rest := strings.TrimLeftFunc(trimmed[len(p):], isWakeTrimRune)
 			if rest != "" {
@@ -1156,7 +1262,7 @@ func stripLeadingWakeOrPrompt(text string) string {
 	for _, p := range []string{"我在", "在呢"} {
 		if strings.HasPrefix(trimmed, p) {
 			rest := strings.TrimLeftFunc(trimmed[len(p):], isWakeTrimRune)
-			if hasWakeFollowVerb(rest) {
+			if hasWakeFollowVerb(rest, rules.promptVerbPrefixes) {
 				return rest
 			}
 		}
