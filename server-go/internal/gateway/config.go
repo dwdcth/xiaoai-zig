@@ -164,6 +164,10 @@ type AgentConfig struct {
 	EnableMemoryTool   bool   `yaml:"enable_memory_tool" json:"enable_memory_tool"`
 	EnableReminderTool bool   `yaml:"enable_reminder_tool" json:"enable_reminder_tool"`
 	EnableWebTool      bool   `yaml:"enable_web_tool" json:"enable_web_tool"`
+	FallbackBaseURL    string `yaml:"fallback_base_url,omitempty" json:"fallback_base_url,omitempty"`
+	FallbackAPIKey     string `yaml:"fallback_api_key,omitempty" json:"fallback_api_key,omitempty"`
+	FallbackModel      string `yaml:"fallback_model,omitempty" json:"fallback_model,omitempty"`
+	FallbackTimeoutSec int    `yaml:"fallback_timeout_sec,omitempty" json:"fallback_timeout_sec,omitempty"`
 }
 
 // Config is the root server YAML configuration, adapted from .refs/open-xiaoai/apps/chat/config.go.

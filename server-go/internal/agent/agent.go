@@ -300,7 +300,6 @@ func (a *AgentProvider) runLoop(ctx context.Context, req provider.ChatRequest, o
 
 func (a *AgentProvider) streamFallbackOnly(ctx context.Context, req provider.ChatRequest, messages []provider.ChatMessage, emit func(string) error) error {
 	st, err := a.fallback.StreamChat(ctx, provider.ChatRequest{
-		Model:       req.Model,
 		Messages:    messages,
 		Temperature: req.Temperature,
 		MaxTokens:   req.MaxTokens,

@@ -1,9 +1,12 @@
 // Lightweight resident OpenAI-compatible HTTP ASR server backed by MNN 3.6.2 Llm/Omni.
 // Implements:
 //   GET  /health
-//   POST /v1/audio/transcriptions  (multipart/form-data with "file" WAV field)
+//   POST /warmup                        (non-blocking KGSL clock wake-up, try_to_lock + 400ms cooldown)
+//   POST /v1/audio/pcm16?sr=16000       (raw S16LE mono PCM -> NEON float32 fast path)
+//   POST /v1/audio/transcriptions       (OpenAI multipart/form-data WAV fallback)
 //
 // Zero external dependencies beyond POSIX sockets + libMNN.so.
+// HTTP/1.1 Keep-Alive enabled by default to eliminate per-utterance TCP handshakes.
 // Designed to run inside Fold6 Debian under /data/local/tests/unrestricted/mnn-asr/
 // so Android's [unrestricted] linker namespace grants native access to Adreno OpenCL
 // and Hexagon CDSP FastRPC/QNN while systemd supervises the service directly.
@@ -12,8 +15,13 @@
 #include <MNN/expr/ExecutorScope.hpp>
 #include <MNN/expr/ExprCreator.hpp>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include <arpa/inet.h>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -32,7 +40,6 @@
 #include <sstream>
 #include <string>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/time.h>
 #include <thread>
 #include <unistd.h>
@@ -51,6 +58,9 @@ void handleSignal(int) {
 constexpr size_t kMaxRequestBytes = 16 * 1024 * 1024; // 16 MiB
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr int kTargetSampleRate = 16000;
+constexpr int kKeepAliveTimeoutSec = 30;
+constexpr int kWarmupCooldownMs = 400;
+constexpr float kInvInt16Scale = 1.0f / 32768.0f;
 
 std::string absolutePath(const std::string& path) {
     char buf[PATH_MAX];
@@ -105,29 +115,96 @@ std::string jsonEscape(const std::string& in) {
 }
 
 std::string stripSpecialTokens(std::string s) {
-    const std::vector<std::string> markers = {
-        "<|im_end|>", "<|endoftext|>", "<|end|>", "<asr_text>"
-    };
-    for (const auto& m : markers) {
+    const char* markers[] = {"<|im_end|>", "<|endoftext|>", "<|end|>", "<asr_text>"};
+    for (const char* m : markers) {
+        size_t mlen = std::strlen(m);
         size_t pos = 0;
         while ((pos = s.find(m, pos)) != std::string::npos) {
-            s.erase(pos, m.size());
+            s.erase(pos, mlen);
         }
     }
     return trim(s);
 }
 
-bool readU16LE(const uint8_t* p, uint16_t& v) {
+inline void readU16LE(const uint8_t* p, uint16_t& v) {
     v = static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
-    return true;
 }
 
-bool readU32LE(const uint8_t* p, uint32_t& v) {
+inline void readU32LE(const uint8_t* p, uint32_t& v) {
     v = static_cast<uint32_t>(p[0]) |
         (static_cast<uint32_t>(p[1]) << 8) |
         (static_cast<uint32_t>(p[2]) << 16) |
         (static_cast<uint32_t>(p[3]) << 24);
+}
+
+bool resampleTo16k(const std::vector<float>& mono, uint32_t sampleRate, std::vector<float>& out, std::string& err) {
+    if (mono.empty()) {
+        err = "empty audio";
+        return false;
+    }
+    if (sampleRate == static_cast<uint32_t>(kTargetSampleRate)) {
+        out = mono;
+        return true;
+    }
+    double ratio = static_cast<double>(kTargetSampleRate) / static_cast<double>(sampleRate);
+    size_t outFrames = static_cast<size_t>(std::llround(static_cast<double>(mono.size()) * ratio));
+    if (outFrames == 0) {
+        err = "resampled audio is empty";
+        return false;
+    }
+    out.resize(outFrames);
+    size_t lastIdx = mono.size() - 1;
+    for (size_t i = 0; i < outFrames; ++i) {
+        double srcIdx = static_cast<double>(i) / ratio;
+        size_t i0 = static_cast<size_t>(srcIdx);
+        size_t i1 = (i0 < lastIdx) ? (i0 + 1) : lastIdx;
+        float frac = static_cast<float>(srcIdx - static_cast<double>(i0));
+        out[i] = mono[i0] * (1.0f - frac) + mono[i1] * frac;
+    }
     return true;
+}
+
+// Fast S16LE mono PCM -> float32 [-1, 1] conversion using ARM NEON when available.
+bool decodePcm16MonoTo16k(const std::string& bytes, uint32_t sampleRate,
+                          std::vector<float>& out, double& origDurMs, std::string& err) {
+    if (sampleRate < 8000 || sampleRate > 96000) {
+        err = "unsupported sample rate";
+        return false;
+    }
+    size_t numSamples = bytes.size() / 2;
+    if (numSamples == 0) {
+        err = "empty pcm16 body";
+        return false;
+    }
+
+    const int16_t* src = reinterpret_cast<const int16_t*>(bytes.data());
+    // Ensure safe alignment for NEON loads by using unaligned vld1q_s16 (safe on arm64) or memcpy.
+    std::vector<float> mono(numSamples);
+    size_t i = 0;
+#if defined(__ARM_NEON)
+    const float32x4_t vscale = vdupq_n_f32(kInvInt16Scale);
+    for (; i + 8 <= numSamples; i += 8) {
+        int16_t tmp[8];
+        std::memcpy(tmp, src + i, sizeof(tmp));
+        int16x8_t v16 = vld1q_s16(tmp);
+        int32x4_t v32_lo = vmovl_s16(vget_low_s16(v16));
+        int32x4_t v32_hi = vmovl_s16(vget_high_s16(v16));
+        vst1q_f32(mono.data() + i, vmulq_f32(vcvtq_f32_s32(v32_lo), vscale));
+        vst1q_f32(mono.data() + i + 4, vmulq_f32(vcvtq_f32_s32(v32_hi), vscale));
+    }
+#endif
+    for (; i < numSamples; ++i) {
+        int16_t s = 0;
+        std::memcpy(&s, bytes.data() + i * 2, 2);
+        mono[i] = static_cast<float>(s) * kInvInt16Scale;
+    }
+
+    origDurMs = (static_cast<double>(numSamples) * 1000.0) / static_cast<double>(sampleRate);
+    if (sampleRate == static_cast<uint32_t>(kTargetSampleRate)) {
+        out = std::move(mono);
+        return true;
+    }
+    return resampleTo16k(mono, sampleRate, out, err);
 }
 
 // Decodes RIFF/WAVE PCM16, PCM32, or IEEE Float32 into mono 16kHz float32 [-1, 1].
@@ -157,7 +234,6 @@ bool decodeWavTo16kMono(const std::string& bytes, std::vector<float>& out, doubl
         readU32LE(data + pos + 4, chunkSize);
         pos += 8;
         if (pos + chunkSize > bytes.size()) {
-            // Allow truncated final data chunk (some streamers write 0xFFFFFFFF).
             if (std::memcmp(chunkId, "data", 4) == 0) {
                 chunkSize = static_cast<uint32_t>(bytes.size() - pos);
             } else {
@@ -170,7 +246,6 @@ bool decodeWavTo16kMono(const std::string& bytes, std::vector<float>& out, doubl
             readU32LE(data + pos + 4, sampleRate);
             readU16LE(data + pos + 14, bitsPerSample);
             if (audioFormat == 0xFFFE && chunkSize >= 40) {
-                // WAVE_FORMAT_EXTENSIBLE: read SubFormat GUID's first 2 bytes.
                 readU16LE(data + pos + 24, audioFormat);
             }
             hasFmt = true;
@@ -201,49 +276,58 @@ bool decodeWavTo16kMono(const std::string& bytes, std::vector<float>& out, doubl
 
     size_t numFrames = pcmSize / frameSize;
     std::vector<float> mono(numFrames);
+    if (audioFormat == 1 && bitsPerSample == 16 && numChannels == 1) {
+        std::string slice(reinterpret_cast<const char*>(pcmPtr), numFrames * 2);
+        return decodePcm16MonoTo16k(slice, sampleRate, out, origDurMs, err);
+    }
+
     for (size_t i = 0; i < numFrames; ++i) {
-        double sum = 0.0;
+        float sum = 0.0f;
         const uint8_t* frame = pcmPtr + i * frameSize;
         for (uint16_t ch = 0; ch < numChannels; ++ch) {
             const uint8_t* sp = frame + ch * bytesPerSample;
             if (audioFormat == 1 && bitsPerSample == 16) {
                 int16_t s = static_cast<int16_t>(static_cast<uint16_t>(sp[0]) | (static_cast<uint16_t>(sp[1]) << 8));
-                sum += static_cast<double>(s) / 32768.0;
+                sum += static_cast<float>(s) * kInvInt16Scale;
             } else if (audioFormat == 1 && bitsPerSample == 32) {
                 int32_t s = 0;
                 std::memcpy(&s, sp, 4);
-                sum += static_cast<double>(s) / 2147483648.0;
+                sum += static_cast<float>(s) * (1.0f / 2147483648.0f);
             } else {
                 float f = 0.0f;
                 std::memcpy(&f, sp, 4);
-                sum += static_cast<double>(f);
+                sum += f;
             }
         }
-        mono[i] = static_cast<float>(sum / numChannels);
+        mono[i] = sum / static_cast<float>(numChannels);
     }
 
     origDurMs = (static_cast<double>(numFrames) * 1000.0) / static_cast<double>(sampleRate);
-
     if (sampleRate == static_cast<uint32_t>(kTargetSampleRate)) {
         out = std::move(mono);
         return true;
     }
+    return resampleTo16k(mono, sampleRate, out, err);
+}
 
-    double ratio = static_cast<double>(kTargetSampleRate) / static_cast<double>(sampleRate);
-    size_t outFrames = static_cast<size_t>(std::llround(static_cast<double>(numFrames) * ratio));
-    if (outFrames == 0) {
-        err = "resampled wav is empty";
-        return false;
+int parseQueryInt(const std::string& query, const std::string& key, int defaultVal) {
+    size_t pos = 0;
+    while (pos < query.size()) {
+        size_t amp = query.find('&', pos);
+        std::string pair = (amp == std::string::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+        size_t eq = pair.find('=');
+        if (eq != std::string::npos && pair.substr(0, eq) == key) {
+            std::string val = pair.substr(eq + 1);
+            char* endp = nullptr;
+            long v = std::strtol(val.c_str(), &endp, 10);
+            if (endp != val.c_str() && *endp == '\0') {
+                return static_cast<int>(v);
+            }
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
     }
-    out.resize(outFrames);
-    for (size_t i = 0; i < outFrames; ++i) {
-        double srcIdx = static_cast<double>(i) / ratio;
-        size_t i0 = static_cast<size_t>(srcIdx);
-        size_t i1 = std::min(i0 + 1, numFrames - 1);
-        double frac = srcIdx - static_cast<double>(i0);
-        out[i] = static_cast<float>(mono[i0] * (1.0 - frac) + mono[i1] * frac);
-    }
-    return true;
+    return defaultVal;
 }
 
 bool sendAll(int fd, const char* data, size_t len) {
@@ -259,41 +343,59 @@ bool sendAll(int fd, const char* data, size_t len) {
     return true;
 }
 
-void sendResponse(int fd, int status, const char* reason, const std::string& contentType, const std::string& body) {
+void sendResponse(int fd, int status, const char* reason, const std::string& contentType,
+                  const std::string& body, bool keepAlive) {
     std::ostringstream oss;
-    oss << "HTTP/1.1 " << status << " " << reason << "\r\n"
-        << "Content-Type: " << contentType << "\r\n"
-        << "Content-Length: " << body.size() << "\r\n"
-        << "Connection: close\r\n\r\n"
-        << body;
+    oss << "HTTP/1.1 " << status << " " << reason << "\r\n";
+    if (status != 204 && !contentType.empty()) {
+        oss << "Content-Type: " << contentType << "\r\n";
+    }
+    if (status != 204) {
+        oss << "Content-Length: " << body.size() << "\r\n";
+    }
+    if (keepAlive) {
+        oss << "Connection: keep-alive\r\n"
+            << "Keep-Alive: timeout=" << kKeepAliveTimeoutSec << "\r\n\r\n";
+    } else {
+        oss << "Connection: close\r\n\r\n";
+    }
+    if (status != 204) {
+        oss << body;
+    }
     std::string resp = oss.str();
     sendAll(fd, resp.data(), resp.size());
 }
 
-void sendJsonError(int fd, int status, const char* reason, const std::string& message) {
+void sendJsonError(int fd, int status, const char* reason, const std::string& message, bool keepAlive) {
     std::string body = std::string("{\"error\":{\"message\":\"") + jsonEscape(message) + "\"}}";
-    sendResponse(fd, status, reason, "application/json", body);
+    sendResponse(fd, status, reason, "application/json", body, keepAlive);
 }
 
-bool readHttpRequest(int fd, std::string& method, std::string& target,
-                     std::string& contentType, std::string& body, std::string& err) {
-    std::string buf;
-    buf.reserve(64 * 1024);
+enum class ReadStatus { Ok, EOFIdle, Error };
+
+ReadStatus readHttpRequest(int fd, std::string& leftover, std::string& method, std::string& target,
+                           std::string& contentType, std::string& body, bool& keepAlive, std::string& err) {
+    std::string buf = std::move(leftover);
+    leftover.clear();
+    if (buf.capacity() < 64 * 1024) buf.reserve(64 * 1024);
     char tmp[16384];
-    size_t headerEnd = std::string::npos;
+    size_t headerEnd = buf.find("\r\n\r\n");
 
     while (headerEnd == std::string::npos) {
         ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
+            if (buf.empty()) {
+                return ReadStatus::EOFIdle;
+            }
             err = "connection closed before headers";
-            return false;
+            return ReadStatus::Error;
         }
         buf.append(tmp, static_cast<size_t>(n));
         headerEnd = buf.find("\r\n\r\n");
         if (headerEnd == std::string::npos && buf.size() > kMaxHeaderBytes) {
             err = "request headers too large";
-            return false;
+            return ReadStatus::Error;
         }
     }
 
@@ -304,18 +406,19 @@ bool readHttpRequest(int fd, std::string& method, std::string& target,
     std::string reqLine;
     if (!std::getline(hs, reqLine)) {
         err = "missing request line";
-        return false;
+        return ReadStatus::Error;
     }
     if (!reqLine.empty() && reqLine.back() == '\r') reqLine.pop_back();
+    std::string version;
     {
         std::istringstream rs(reqLine);
-        std::string version;
         if (!(rs >> method >> target >> version)) {
             err = "malformed request line";
-            return false;
+            return ReadStatus::Error;
         }
     }
 
+    keepAlive = (toLower(version) == "http/1.1");
     size_t contentLength = 0;
     bool hasContentLength = false;
     bool isChunked = false;
@@ -332,7 +435,7 @@ bool readHttpRequest(int fd, std::string& method, std::string& target,
             unsigned long long cl = std::strtoull(v.c_str(), &endp, 10);
             if (endp == v.c_str() || cl > kMaxRequestBytes) {
                 err = "invalid or oversized content-length";
-                return false;
+                return ReadStatus::Error;
             }
             contentLength = static_cast<size_t>(cl);
             hasContentLength = true;
@@ -342,6 +445,13 @@ bool readHttpRequest(int fd, std::string& method, std::string& target,
             isChunked = true;
         } else if (k == "expect" && toLower(v).find("100-continue") != std::string::npos) {
             expectContinue = true;
+        } else if (k == "connection") {
+            std::string lv = toLower(v);
+            if (lv.find("close") != std::string::npos) {
+                keepAlive = false;
+            } else if (lv.find("keep-alive") != std::string::npos) {
+                keepAlive = true;
+            }
         }
     }
 
@@ -352,15 +462,19 @@ bool readHttpRequest(int fd, std::string& method, std::string& target,
 
     if (hasContentLength) {
         while (body.size() < contentLength) {
-            ssize_t n = ::recv(fd, tmp, std::min(sizeof(tmp), contentLength - body.size()), 0);
+            size_t need = contentLength - body.size();
+            ssize_t n = ::recv(fd, tmp, std::min(sizeof(tmp), need), 0);
             if (n <= 0) {
                 if (n < 0 && errno == EINTR) continue;
                 err = "connection closed before body complete";
-                return false;
+                return ReadStatus::Error;
             }
             body.append(tmp, static_cast<size_t>(n));
         }
-        if (body.size() > contentLength) body.resize(contentLength);
+        if (body.size() > contentLength) {
+            leftover = body.substr(contentLength);
+            body.resize(contentLength);
+        }
     } else if (isChunked) {
         std::string raw = std::move(body);
         body.clear();
@@ -372,12 +486,12 @@ bool readHttpRequest(int fd, std::string& method, std::string& target,
                 if (n <= 0) {
                     if (n < 0 && errno == EINTR) continue;
                     err = "truncated chunked encoding";
-                    return false;
+                    return ReadStatus::Error;
                 }
                 raw.append(tmp, static_cast<size_t>(n));
                 if (raw.size() > kMaxRequestBytes) {
                     err = "chunked body too large";
-                    return false;
+                    return ReadStatus::Error;
                 }
                 lineEnd = raw.find("\r\n", pos);
             }
@@ -386,17 +500,28 @@ bool readHttpRequest(int fd, std::string& method, std::string& target,
             if (semi != std::string::npos) sizeStr.resize(semi);
             unsigned long chunkLen = std::strtoul(sizeStr.c_str(), nullptr, 16);
             pos = lineEnd + 2;
-            if (chunkLen == 0) break;
+            if (chunkLen == 0) {
+                // Consume trailing CRLF after 0-length chunk if present.
+                while (raw.size() < pos + 2) {
+                    ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+                    if (n <= 0) break;
+                    raw.append(tmp, static_cast<size_t>(n));
+                }
+                if (raw.size() > pos + 2) {
+                    leftover = raw.substr(pos + 2);
+                }
+                break;
+            }
             if (body.size() + chunkLen > kMaxRequestBytes) {
                 err = "chunked body too large";
-                return false;
+                return ReadStatus::Error;
             }
             while (raw.size() < pos + chunkLen + 2) {
                 ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
                 if (n <= 0) {
                     if (n < 0 && errno == EINTR) continue;
                     err = "truncated chunk data";
-                    return false;
+                    return ReadStatus::Error;
                 }
                 raw.append(tmp, static_cast<size_t>(n));
             }
@@ -404,7 +529,7 @@ bool readHttpRequest(int fd, std::string& method, std::string& target,
             pos += chunkLen + 2;
         }
     }
-    return true;
+    return ReadStatus::Ok;
 }
 
 bool extractMultipartFile(const std::string& contentType, const std::string& body,
@@ -461,12 +586,12 @@ bool extractMultipartFile(const std::string& contentType, const std::string& bod
 }
 
 struct ServerConfig {
-    std::string host = "0.0.0.0";
+    std::string host = "127.0.0.1";
     int port = 18090;
     std::string modelConfig;
     std::string cacheDir;
     std::string warmupWav;
-    int maxNewTokens = 128;
+    int maxNewTokens = 64;
     bool runTuning = true;
 };
 
@@ -537,6 +662,40 @@ public:
         return true;
     }
 
+    // Non-blocking GPU clock wake-up: skips immediately if busy or recently active (< 400ms).
+    bool warmup(double& wallMs) {
+        wallMs = 0.0;
+        std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            return false;
+        }
+        auto now = std::chrono::steady_clock::now();
+        if (hasActivity_) {
+            auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastActive_).count();
+            if (elapsedMs < kWarmupCooldownMs) {
+                return false;
+            }
+        }
+        MNN::Express::ExecutorScope scope(llm_->getExecutor());
+        auto t0 = std::chrono::steady_clock::now();
+        static const std::vector<float> kDummySilence(2560, 0.0f); // 160ms @ 16kHz
+        llm_->reset();
+        auto waveVar = MNN::Express::_Const(
+            kDummySilence.data(), {static_cast<int>(kDummySilence.size())}, MNN::Express::NCHW, halide_type_of<float>());
+        MultimodalPrompt mp;
+        mp.prompt_template = "<audio>utt</audio>";
+        PromptAudioPart part;
+        part.waveform = waveVar;
+        mp.audios["utt"] = std::move(part);
+        std::ostringstream sink;
+        llm_->response(mp, &sink, nullptr, 1);
+        auto t1 = std::chrono::steady_clock::now();
+        lastActive_ = t1;
+        hasActivity_ = true;
+        wallMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return true;
+    }
+
     InferenceResult transcribe(const std::vector<float>& pcm, double audioDurMs) {
         InferenceResult res;
         res.audioDurMs = audioDurMs;
@@ -563,6 +722,9 @@ public:
         llm_->response(mp, &out, nullptr, cfg_.maxNewTokens);
 
         auto t1 = std::chrono::steady_clock::now();
+        lastActive_ = t1;
+        hasActivity_ = true;
+
         const LlmContext* ctx = llm_->getContext();
         res.wallMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
         res.audioMs = static_cast<double>(ctx->audio_us) / 1000.0;
@@ -588,15 +750,17 @@ private:
     std::unique_ptr<Llm> llm_;
     std::shared_ptr<MNN::Express::Executor::Activation> activation_;
     std::mutex mu_;
+    std::chrono::steady_clock::time_point lastActive_{};
+    bool hasActivity_ = false;
 };
 
 void printUsage(const char* prog) {
     std::cout << "Usage: " << prog << " --config <config.json> [options]\n"
-              << "  --host <addr>         Listen host (default: 0.0.0.0)\n"
+              << "  --host <addr>         Listen host (default: 127.0.0.1)\n"
               << "  --port <port>         Listen port (default: 18090)\n"
               << "  --cache-dir <dir>     Persistent MNN OpenCL/QNN cache directory\n"
               << "  --warmup-wav <path>   Optional WAV file to run once on startup\n"
-              << "  --max-tokens <n>      Max new tokens per utterance (default: 128)\n"
+              << "  --max-tokens <n>      Max new tokens per utterance (default: 64)\n"
               << "  --no-tuning           Skip OP_ENCODER_NUMBER tuning\n";
 }
 
@@ -639,79 +803,113 @@ bool parseArgs(int argc, char* argv[], ServerConfig& cfg) {
     return true;
 }
 
+void sendTranscribeResponse(int fd, const InferenceResult& res, const char* routeTag, bool keepAlive) {
+    if (!res.ok) {
+        sendJsonError(fd, 500, "Internal Server Error", res.err, keepAlive);
+        return;
+    }
+    double rtf = (res.audioDurMs > 0.0) ? (res.wallMs / res.audioDurMs) : 0.0;
+    std::ostringstream js;
+    js << std::fixed << std::setprecision(3)
+       << "{\"text\":\"" << jsonEscape(res.text) << "\","
+       << "\"timing\":{"
+       << "\"wall_ms\":" << res.wallMs << ","
+       << "\"audio_duration_ms\":" << res.audioDurMs << ","
+       << "\"rtf\":" << rtf << ","
+       << "\"audio_ms\":" << res.audioMs << ","
+       << "\"prefill_ms\":" << res.prefillMs << ","
+       << "\"decode_ms\":" << res.decodeMs << ","
+       << "\"prompt_tokens\":" << res.promptTokens << ","
+       << "\"decode_tokens\":" << res.decodeTokens
+       << "}}";
+    std::cout << "[mnn-asr] [" << routeTag << "] " << std::fixed << std::setprecision(1)
+              << res.audioDurMs << "ms -> " << res.wallMs << "ms"
+              << " (audio=" << res.audioMs << " prefill=" << res.prefillMs
+              << " decode=" << res.decodeMs << " rtf=" << std::setprecision(3) << rtf
+              << " tok=" << res.promptTokens << "+" << res.decodeTokens
+              << ") \"" << res.text << "\"" << std::endl;
+    sendResponse(fd, 200, "OK", "application/json", js.str(), keepAlive);
+}
+
 void handleClient(int fd, AsrEngine& engine) {
     timeval tv{};
-    tv.tv_sec = 30;
+    tv.tv_sec = kKeepAliveTimeoutSec;
     tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
-    std::string method, target, contentType, body, err;
-    if (!readHttpRequest(fd, method, target, contentType, body, err)) {
-        sendJsonError(fd, 400, "Bad Request", err);
-        ::close(fd);
-        return;
-    }
-
-    std::string path = target;
-    size_t qpos = path.find('?');
-    if (qpos != std::string::npos) path.resize(qpos);
-
-    if (method == "GET" && (path == "/health" || path == "/healthz")) {
-        sendResponse(fd, 200, "OK", "application/json",
-                     "{\"status\":\"ok\",\"engine\":\"mnn-qwen3-asr\",\"loaded\":true}");
-        ::close(fd);
-        return;
-    }
-
-    if (method == "POST" && path == "/v1/audio/transcriptions") {
-        std::string wavBytes;
-        if (!extractMultipartFile(contentType, body, wavBytes, err)) {
-            sendJsonError(fd, 400, "Bad Request", err);
-            ::close(fd);
-            return;
+    std::string leftover;
+    while (!g_stop) {
+        std::string method, target, contentType, body, err;
+        bool keepAlive = false;
+        ReadStatus rs = readHttpRequest(fd, leftover, method, target, contentType, body, keepAlive, err);
+        if (rs == ReadStatus::EOFIdle) {
+            break;
         }
-        std::vector<float> pcm;
-        double durMs = 0.0;
-        if (!decodeWavTo16kMono(wavBytes, pcm, durMs, err)) {
-            sendJsonError(fd, 400, "Bad Request", err);
-            ::close(fd);
-            return;
+        if (rs == ReadStatus::Error) {
+            sendJsonError(fd, 400, "Bad Request", err, false);
+            break;
         }
-        InferenceResult res = engine.transcribe(pcm, durMs);
-        if (!res.ok) {
-            sendJsonError(fd, 500, "Internal Server Error", res.err);
-            ::close(fd);
-            return;
+        if (g_stop) {
+            keepAlive = false;
         }
-        double rtf = (res.audioDurMs > 0.0) ? (res.wallMs / res.audioDurMs) : 0.0;
-        std::ostringstream js;
-        js << std::fixed << std::setprecision(3)
-           << "{\"text\":\"" << jsonEscape(res.text) << "\","
-           << "\"timing\":{"
-           << "\"wall_ms\":" << res.wallMs << ","
-           << "\"audio_duration_ms\":" << res.audioDurMs << ","
-           << "\"rtf\":" << rtf << ","
-           << "\"audio_ms\":" << res.audioMs << ","
-           << "\"prefill_ms\":" << res.prefillMs << ","
-           << "\"decode_ms\":" << res.decodeMs << ","
-           << "\"prompt_tokens\":" << res.promptTokens << ","
-           << "\"decode_tokens\":" << res.decodeTokens
-           << "}}";
-        std::cout << "[mnn-asr] " << std::fixed << std::setprecision(1)
-                  << res.audioDurMs << "ms -> " << res.wallMs << "ms"
-                  << " (audio=" << res.audioMs << " prefill=" << res.prefillMs
-                  << " decode=" << res.decodeMs << " rtf=" << std::setprecision(3) << rtf
-                  << " tok=" << res.promptTokens << "+" << res.decodeTokens
-                  << ") \"" << res.text << "\"" << std::endl;
-        sendResponse(fd, 200, "OK", "application/json", js.str());
-        ::close(fd);
-        return;
-    }
 
-    sendJsonError(fd, 404, "Not Found", "unsupported endpoint");
+        std::string path = target;
+        std::string query;
+        size_t qpos = path.find('?');
+        if (qpos != std::string::npos) {
+            query = path.substr(qpos + 1);
+            path.resize(qpos);
+        }
+
+        if (method == "GET" && (path == "/health" || path == "/healthz")) {
+            sendResponse(fd, 200, "OK", "application/json",
+                         "{\"status\":\"ok\",\"engine\":\"mnn-qwen3-asr\",\"loaded\":true}", keepAlive);
+        } else if (method == "POST" && path == "/warmup") {
+            double wms = 0.0;
+            if (engine.warmup(wms)) {
+                std::ostringstream js;
+                js << std::fixed << std::setprecision(3) << "{\"warmed\":true,\"wall_ms\":" << wms << "}";
+                sendResponse(fd, 200, "OK", "application/json", js.str(), keepAlive);
+            } else {
+                sendResponse(fd, 204, "No Content", "", "", keepAlive);
+            }
+        } else if (method == "POST" && path == "/v1/audio/pcm16") {
+            int sr = parseQueryInt(query, "sr", kTargetSampleRate);
+            if (body.size() < 2 || (body.size() % 2) != 0) {
+                sendJsonError(fd, 400, "Bad Request", "pcm16 body must be non-empty and even length", keepAlive);
+            } else {
+                std::vector<float> pcm;
+                double durMs = 0.0;
+                if (!decodePcm16MonoTo16k(body, static_cast<uint32_t>(sr), pcm, durMs, err)) {
+                    sendJsonError(fd, 400, "Bad Request", err, keepAlive);
+                } else {
+                    sendTranscribeResponse(fd, engine.transcribe(pcm, durMs), "pcm16", keepAlive);
+                }
+            }
+        } else if (method == "POST" && path == "/v1/audio/transcriptions") {
+            std::string wavBytes;
+            if (!extractMultipartFile(contentType, body, wavBytes, err)) {
+                sendJsonError(fd, 400, "Bad Request", err, keepAlive);
+            } else {
+                std::vector<float> pcm;
+                double durMs = 0.0;
+                if (!decodeWavTo16kMono(wavBytes, pcm, durMs, err)) {
+                    sendJsonError(fd, 400, "Bad Request", err, keepAlive);
+                } else {
+                    sendTranscribeResponse(fd, engine.transcribe(pcm, durMs), "wav", keepAlive);
+                }
+            }
+        } else {
+            sendJsonError(fd, 404, "Not Found", "unsupported endpoint", keepAlive);
+        }
+
+        if (!keepAlive) {
+            break;
+        }
+    }
     ::close(fd);
 }
 
@@ -781,7 +979,6 @@ int main(int argc, char* argv[]) {
             if (errno == EINTR) continue;
             break;
         }
-        // Handle sequentially or detach; inference is mutex-serialized so a short thread handles I/O cleanly.
         std::thread(handleClient, fd, std::ref(engine)).detach();
     }
 

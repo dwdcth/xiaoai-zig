@@ -143,12 +143,18 @@ type ASRSkill struct {
 	wakeUntil       time.Time
 	lastSess        *device.Session
 	suppressUntil   time.Time // wall-clock guard after wake prompt / KWS transition
+	lastWarmupAt    time.Time
 
 	jobs   chan asrJob
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
+
+const (
+	warmupMinInterval = 1500 * time.Millisecond
+	warmupHTTPTimeout = 2 * time.Second
+)
 
 // NewASRSkill creates an ASRSkill. Pass a nil client to construct one with proxy and ResponseHeaderTimeout.
 func NewASRSkill(cfg gateway.ASRConfig, proxy string, client *http.Client) *ASRSkill {
@@ -478,12 +484,12 @@ func (s *ASRSkill) resetVAD() {
 }
 
 func (s *ASRSkill) maybeFinishUtteranceLocked(cfg gateway.ASRConfig, rms float64, now time.Time) finishResult {
-	// Two-stage dynamic tail silence: cut cleanly after speech drops below 12% of peak RMS.
+	// Two-stage dynamic tail silence: cut cleanly after speech drops below 10% of peak RMS.
 	effectiveSilenceMs := cfg.SilenceMs
-	if s.speechMs >= 600 && s.peakRMS >= cfg.RMSThreshold*2.5 && rms < math.Max(0.006, s.peakRMS*0.12) {
+	if s.speechMs >= 500 && s.peakRMS >= cfg.RMSThreshold*2.5 && rms < math.Max(0.006, s.peakRMS*0.10) {
 		fast := (cfg.SilenceMs * 3) / 5
-		if fast < 480 {
-			fast = 480
+		if fast < 340 {
+			fast = 340
 		}
 		if fast < effectiveSilenceMs {
 			effectiveSilenceMs = fast
@@ -538,6 +544,39 @@ func (s *ASRSkill) enqueueJob(job asrJob) {
 	}
 }
 
+func (s *ASRSkill) triggerWarmupAsync(cfg gateway.ASRConfig) {
+	if cfg.BaseURL == "" {
+		return
+	}
+	s.mu.RLock()
+	client := s.httpClient
+	baseCtx := s.ctx
+	s.mu.RUnlock()
+	if client == nil {
+		return
+	}
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(baseCtx, warmupHTTPTimeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.BaseURL+"/warmup", nil)
+		if err != nil {
+			return
+		}
+		if cfg.APIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+		_ = resp.Body.Close()
+	}()
+}
+
 // OnStream feeds an incoming 16kHz mono S16LE "record" PCM chunk through the energy VAD.
 func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gateway.Stream) error {
 	s.mu.RLock()
@@ -570,6 +609,7 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 			return nil
 		}
 		var triggerBargeIn bool
+		var triggerWarmup bool
 		var res finishResult
 		s.vadMu.Lock()
 		s.lastSess = sess
@@ -604,6 +644,10 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 					s.bargeInActive = true
 					s.lastBargeIn = now
 					s.inSpeech = true
+					if s.lastWarmupAt.IsZero() || now.Sub(s.lastWarmupAt) >= warmupMinInterval {
+						s.lastWarmupAt = now
+						triggerWarmup = true
+					}
 					s.uttBuf = s.preRoll.dumpTo(s.uttBuf[:0])
 					s.uttBuf = append(s.uttBuf, pcm...)
 					s.preRoll.reset()
@@ -625,6 +669,9 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 			}
 		}
 		s.vadMu.Unlock()
+		if triggerWarmup {
+			s.triggerWarmupAsync(cfg)
+		}
 		if triggerBargeIn {
 			log.Printf("⚡ [asr] barge-in triggered (rms=%.3f)", rms)
 			if onBargeIn != nil {
@@ -651,6 +698,7 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 	}
 
 	var res finishResult
+	var triggerWarmup bool
 
 	s.vadMu.Lock()
 	s.lastSess = sess
@@ -684,6 +732,10 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 		}
 		if onsetActive {
 			s.inSpeech = true
+			if s.lastWarmupAt.IsZero() || now.Sub(s.lastWarmupAt) >= warmupMinInterval {
+				s.lastWarmupAt = now
+				triggerWarmup = true
+			}
 			s.uttBuf = s.preRoll.dumpTo(s.uttBuf[:0])
 			s.uttBuf = append(s.uttBuf, pcm...)
 			s.preRoll.reset()
@@ -709,6 +761,10 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 		res = s.maybeFinishUtteranceLocked(cfg, rms, now)
 	}
 	s.vadMu.Unlock()
+
+	if triggerWarmup {
+		s.triggerWarmupAsync(cfg)
+	}
 
 	if len(res.emit) > 0 {
 		s.enqueueJob(asrJob{sess: sess, pcm: res.emit, cfg: cfg, speakerID: res.speakerID, peakRMS: res.peakRMS})
@@ -761,6 +817,39 @@ func (s *ASRSkill) transcribe(ctx context.Context, cfg gateway.ASRConfig, pcm []
 		return "", fmt.Errorf("asr http client is nil")
 	}
 
+	// Fast path: raw S16LE mono PCM over HTTP Keep-Alive (zero WAV/multipart copy).
+	if text, supported, err := s.transcribePCM16(ctx, client, cfg, pcm); supported {
+		return text, err
+	}
+	// Seamless fallback for OpenAI-only servers (e.g. audio.cpp) that return 404/405 on /v1/audio/pcm16.
+	return s.transcribeMultipartWAV(ctx, client, cfg, pcm)
+}
+
+func (s *ASRSkill) transcribePCM16(ctx context.Context, client *http.Client, cfg gateway.ASRConfig, pcm []byte) (string, bool, error) {
+	endpoint := fmt.Sprintf("%s/v1/audio/pcm16?sr=%d", cfg.BaseURL, cfg.SampleRate)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(pcm))
+	if err != nil {
+		return "", true, fmt.Errorf("build asr pcm16 request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	if cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", true, fmt.Errorf("asr pcm16 request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return "", false, nil
+	}
+	text, err := decodeASRHTTPResponse(resp)
+	return text, true, err
+}
+
+func (s *ASRSkill) transcribeMultipartWAV(ctx context.Context, client *http.Client, cfg gateway.ASRConfig, pcm []byte) (string, error) {
 	body := asrMultipartPool.Get().(*bytes.Buffer)
 	body.Reset()
 	defer func() {
@@ -808,6 +897,10 @@ func (s *ASRSkill) transcribe(ctx context.Context, cfg gateway.ASRConfig, pcm []
 	}
 	defer resp.Body.Close()
 
+	return decodeASRHTTPResponse(resp)
+}
+
+func decodeASRHTTPResponse(resp *http.Response) (string, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxASRResponseBytes+1))
 	if err != nil {
 		return "", fmt.Errorf("read asr response: %w", err)

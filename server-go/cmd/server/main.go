@@ -274,52 +274,87 @@ func buildLLMProvider(cfg *gateway.Config, memStore *memory.Store, musicSkill *s
 		return echo, providerInfoFrom(echo.Name(), echo), nil
 	}
 
+	primaryTimeout := 0
+	var fallbackLLM provider.LLMProvider
+	if fbURL := strings.TrimSpace(cfg.Agent.FallbackBaseURL); fbURL != "" {
+		primaryTimeout = cfg.Agent.FallbackTimeoutSec
+		if primaryTimeout <= 0 {
+			primaryTimeout = 12
+		}
+		fbModel := strings.TrimSpace(cfg.Agent.FallbackModel)
+		if fbModel == "" {
+			fbModel = "local-npu"
+		}
+		fb, ferr := provider.NewOpenAIProvider(provider.OpenAIConfig{
+			Provider:   "local-npu",
+			BaseURL:    fbURL,
+			APIKey:     cfg.Agent.FallbackAPIKey,
+			Model:      fbModel,
+			TimeoutSec: 30,
+		})
+		if ferr != nil {
+			log.Printf("⚠️ init fallback LLM failed (%s): %v", fbURL, ferr)
+		} else {
+			fallbackLLM = fb
+		}
+	}
+
 	oa, err := provider.NewOpenAIProvider(provider.OpenAIConfig{
-		Provider: cfg.LLM.Provider,
-		BaseURL:  cfg.LLM.BaseURL,
-		APIKey:   cfg.LLM.APIKey,
-		Model:    cfg.LLM.Model,
-		Proxy:    cfg.Proxy,
+		Provider:   cfg.LLM.Provider,
+		BaseURL:    cfg.LLM.BaseURL,
+		APIKey:     cfg.LLM.APIKey,
+		Model:      cfg.LLM.Model,
+		Proxy:      cfg.Proxy,
+		TimeoutSec: primaryTimeout,
 	})
 	if err != nil {
+		if c, ok := fallbackLLM.(provider.LLMCloser); ok {
+			_ = c.Close()
+		}
 		return nil, admin.ProviderInfo{}, err
 	}
 
 	var coreLLM provider.LLMProvider = oa
-	if cfg.Agent.Enabled {
+	if cfg.Agent.Enabled || fallbackLLM != nil {
 		reg := agent.NewRegistry()
-		if cfg.Agent.EnableMusicTool && musicSkill != nil {
-			reg.Register(agent.NewMusicTool(musicSkill))
-		}
-		if cfg.Agent.EnableMemoryTool && memStore != nil {
-			reg.Register(agent.NewRememberFactTool(memStore))
-			reg.Register(agent.NewSearchMemoryTool(memStore))
-		}
-		if cfg.Agent.EnableReminderTool && memStore != nil {
-			reg.Register(agent.NewReminderTool(memStore))
-		}
-		if cfg.Agent.EnableWebTool {
-			wcfg := agent.WebToolConfig{
-				SearchProvider: cfg.Agent.SearchProvider,
-				SearchAPIKey:   cfg.Agent.SearchAPIKey,
-				SearxngURL:     cfg.Agent.SearxngURL,
-				Proxy:          cfg.Proxy,
+		if cfg.Agent.Enabled {
+			if cfg.Agent.EnableMusicTool && musicSkill != nil {
+				reg.Register(agent.NewMusicTool(musicSkill))
 			}
-			reg.Register(agent.NewEncyclopediaTool(wcfg))
-			reg.Register(agent.NewWebSearchTool(wcfg))
-			reg.Register(agent.NewWebFetchTool(wcfg))
+			if cfg.Agent.EnableMemoryTool && memStore != nil {
+				reg.Register(agent.NewRememberFactTool(memStore))
+				reg.Register(agent.NewSearchMemoryTool(memStore))
+			}
+			if cfg.Agent.EnableReminderTool && memStore != nil {
+				reg.Register(agent.NewReminderTool(memStore))
+			}
+			if cfg.Agent.EnableWebTool {
+				wcfg := agent.WebToolConfig{
+					SearchProvider: cfg.Agent.SearchProvider,
+					SearchAPIKey:   cfg.Agent.SearchAPIKey,
+					SearxngURL:     cfg.Agent.SearxngURL,
+					Proxy:          cfg.Proxy,
+				}
+				reg.Register(agent.NewEncyclopediaTool(wcfg))
+				reg.Register(agent.NewWebSearchTool(wcfg))
+				reg.Register(agent.NewWebFetchTool(wcfg))
+			}
 		}
 		ap, aerr := agent.NewAgentProvider(agent.Config{
 			Primary:        oa,
+			Fallback:       fallbackLLM,
 			Registry:       reg,
 			Memory:         memStore,
-			EnableReminder: cfg.Agent.EnableReminderTool,
+			EnableReminder: cfg.Agent.Enabled && cfg.Agent.EnableReminderTool,
 			MaxSteps:       cfg.Agent.MaxSteps,
 			ToolFillerText: cfg.Agent.ToolFillerText,
 			ModelLabel:     oa.Model(),
 		})
 		if aerr != nil {
 			_ = oa.Close()
+			if c, ok := fallbackLLM.(provider.LLMCloser); ok {
+				_ = c.Close()
+			}
 			return nil, admin.ProviderInfo{}, aerr
 		}
 		coreLLM = ap

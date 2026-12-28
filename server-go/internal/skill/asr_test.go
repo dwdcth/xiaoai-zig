@@ -266,6 +266,10 @@ func TestASRSkillWakeWindowGatesIdleChatter(t *testing.T) {
 	var calls int
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/transcriptions" {
+			http.NotFound(w, r)
+			return
+		}
 		mu.Lock()
 		calls++
 		mu.Unlock()
@@ -448,6 +452,10 @@ func TestASRSkillKwsSpeakerPropagationAndDynamicTail(t *testing.T) {
 	var mu sync.Mutex
 	var gotWAV []byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/transcriptions" {
+			http.NotFound(w, r)
+			return
+		}
 		_ = r.ParseMultipartForm(8 << 20)
 		f, _, _ := r.FormFile("file")
 		defer f.Close()
@@ -656,6 +664,10 @@ func TestASRSkillKwsSuppressUsesWallClock(t *testing.T) {
 	var gotBytes int
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/transcriptions" {
+			http.NotFound(w, r)
+			return
+		}
 		_ = r.ParseMultipartForm(8 << 20)
 		f, _, _ := r.FormFile("file")
 		defer f.Close()
@@ -757,6 +769,10 @@ func TestASRSkillHysteresisHoldsWeakMidSyllables(t *testing.T) {
 	var mu sync.Mutex
 	var gotBytes int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/transcriptions" {
+			http.NotFound(w, r)
+			return
+		}
 		_ = r.ParseMultipartForm(8 << 20)
 		f, _, _ := r.FormFile("file")
 		defer f.Close()
@@ -839,6 +855,10 @@ func TestASRSkillTrimsExcessTrailingSilence(t *testing.T) {
 	var mu sync.Mutex
 	var gotBytes int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/transcriptions" {
+			http.NotFound(w, r)
+			return
+		}
 		_ = r.ParseMultipartForm(8 << 20)
 		f, _, _ := r.FormFile("file")
 		defer f.Close()
@@ -1119,5 +1139,153 @@ func TestNormalizeASRPCMBoostsQuietWithoutClippingOrNoiseExplosion(t *testing.T)
 	_, gFloor := normalizeASRPCM(floor)
 	if gFloor != 1.0 {
 		t.Fatalf("expected silence floor untouched, got gain=%.2fx", gFloor)
+	}
+}
+
+func TestASRSkillPCM16FastPathAndWarmupThrottle(t *testing.T) {
+	var mu sync.Mutex
+	var pcmCalls, wavCalls, warmupCalls int
+	var gotPCMBytes []byte
+	var gotSR string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		switch r.URL.Path {
+		case "/warmup":
+			warmupCalls++
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			return
+		case "/v1/audio/pcm16":
+			pcmCalls++
+			gotSR = r.URL.Query().Get("sr")
+			gotPCMBytes, _ = io.ReadAll(r.Body)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"text": "打开空调。"})
+			return
+		case "/v1/audio/transcriptions":
+			wavCalls++
+			mu.Unlock()
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 28, 3, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	adv := func(d time.Duration) { nowMu.Lock(); now = now.Add(d); nowMu.Unlock() }
+
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		Model:          "qwen3-asr",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.02,
+		SilenceMs:      580, // high-SNR >=500ms speech should fast-cut at 348ms (3/5*580, >=340ms)
+		MinSpeechMs:    160,
+		MaxUtteranceMs: 5000,
+		PreRollMs:      0,
+		SampleRate:     16000,
+		SpeakerID:      "dad",
+		KwsSuppressMs:  0,
+	}, "", srv.Client())
+	asr.nowFunc = func() time.Time { nowMu.Lock(); defer nowMu.Unlock(); return now }
+
+	gotText := make(chan string, 4)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		gotText <- device.ParseInstructionEvent(*ev.Data).Text
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	loud := makePCMFrame(1280, 4000) // 80ms
+	silent := makePCMFrame(1280, 0)
+
+	// 7 loud (560ms >= 500ms) + 5 silent (400ms >= 348ms, < 580ms base) -> must emit via fast tail + pcm16.
+	for _, f := range [][]byte{loud, loud, loud, loud, loud, loud, loud, silent, silent, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+		adv(80 * time.Millisecond)
+	}
+
+	select {
+	case txt := <-gotText:
+		if txt != "打开空调。" {
+			t.Fatalf("unexpected transcript: %q", txt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected fast tail cut (348ms) and pcm16 transcription")
+	}
+
+	// Second utterance within 1.5s from first onset must NOT re-trigger /warmup.
+	for _, f := range [][]byte{loud, loud, loud, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+		adv(80 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if pcmCalls != 1 || wavCalls != 0 {
+		t.Fatalf("expected pcm16=1 wav=0, got pcm16=%d wav=%d", pcmCalls, wavCalls)
+	}
+	if gotSR != "16000" || len(gotPCMBytes) == 0 || len(gotPCMBytes)%2 != 0 {
+		t.Fatalf("unexpected pcm16 payload: sr=%q len=%d", gotSR, len(gotPCMBytes))
+	}
+	if warmupCalls != 1 {
+		t.Fatalf("expected exactly 1 throttled warmup call, got %d", warmupCalls)
+	}
+}
+
+func TestASRSkillPCM16FallsBackToMultipartOn404(t *testing.T) {
+	var mu sync.Mutex
+	var pcmCalls, wavCalls int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if r.URL.Path == "/v1/audio/pcm16" {
+			pcmCalls++
+			mu.Unlock()
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Path == "/v1/audio/transcriptions" {
+			wavCalls++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"text": "回退成功。"})
+			return
+		}
+		mu.Unlock()
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:    true,
+		BaseURL:    srv.URL,
+		Model:      "qwen3-asr",
+		Language:   "zh",
+		TimeoutSec: 5,
+		SampleRate: 16000,
+	}, "", srv.Client())
+
+	txt, err := asr.transcribe(context.Background(), asr.cfg, makePCMFrame(1600, 3000))
+	if err != nil {
+		t.Fatalf("transcribe: %v", err)
+	}
+	if txt != "回退成功。" {
+		t.Fatalf("unexpected transcript: %q", txt)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if pcmCalls != 1 || wavCalls != 1 {
+		t.Fatalf("expected pcm16=1 wav=1 fallback, got pcm16=%d wav=%d", pcmCalls, wavCalls)
 	}
 }
