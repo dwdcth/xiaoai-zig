@@ -1545,6 +1545,27 @@ func TestASRSkillTieredVADAndWakePromptEchoHandling(t *testing.T) {
 	if got := stripLeadingWakeOrPrompt("《神奇校车》第一集，《气候大挑战》。"); got != "《神奇校车》第一集，《气候大挑战》。" {
 		t.Fatalf("expected leading '《' preserved when no prefix matches, got %q", got)
 	}
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"小车，小车，播放《神奇校车》。", "播放《神奇校车》。"},
+		{"小车, 小车, 播放《神奇校车》。", "播放《神奇校车》。"},
+		{"小车小车播放神奇校车", "播放神奇校车"},
+		{"小治小治，暂停", "暂停"},
+		{"小志小志，下一首", "下一首"},
+		{"小知，播放晴天", "播放晴天"},
+		{"小爱小爱，继续播放", "继续播放"},
+		{"小智，小智，播放神奇校车第二集", "播放神奇校车第二集"},
+		{"小车，小车", "小车，小车"},
+		{"小车开走了", "小车开走了"},
+		{"小车，真好看", "小车，真好看"},
+		{"小车，小车真好看", "小车，小车真好看"},
+	} {
+		if got := stripLeadingWakeOrPrompt(tc.in); got != tc.want {
+			t.Fatalf("stripLeadingWakeOrPrompt(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
 	if !isWakeOrPromptEcho("我在。") || !isWakeOrPromptEcho("小智小智。") {
 		t.Fatal("expected bare '我在。' and '小智小智。' detected as wake/prompt echo")
 	}

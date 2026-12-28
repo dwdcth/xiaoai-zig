@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // Status summarizes the runtime state of the music module for admin/observability endpoints.
@@ -736,6 +737,14 @@ func (m *Module) classifyInstruction(text, normalized string) func() {
 			m.handlePlay(keyword)
 		}
 	}
+	if stripped, ok := stripLeadingShortCallPrefix(text); ok {
+		if keyword := m.extractPlayKeyword(stripped); keyword != "" {
+			return func() {
+				log.Printf("🎯 [music] 句首呼唤容错(%q -> %q) 命中 play_keywords: 提取关键词=%q", text, stripped, keyword)
+				m.handlePlay(keyword)
+			}
+		}
+	}
 	if keyword, ok := ExtractEpisodeSelectKeyword(text); ok {
 		return func() {
 			log.Printf("🎯 [music] 命中切集/选集动词指令: 关键词=%q", keyword)
@@ -832,6 +841,65 @@ func (m *Module) matchExact(normalized string, keywords []string) bool {
 		}
 	}
 	return false
+}
+
+var shortCallPlayLeadRe = regexp.MustCompile(`^(?:播放|放|听|来一首|来个|我想听|帮我播)`)
+
+const (
+	shortCallMaxPrefixRunes = 6
+	shortCallNarrativeRunes = "说在了的就很也都还看去想给让把跟和听为因所以但如"
+)
+
+func isShortCallSepRune(r rune) bool {
+	return r == '，' || r == ',' || r == '、' || unicode.IsSpace(r)
+}
+
+func isShortCallCommaRune(r rune) bool {
+	return r == '，' || r == ',' || r == '、'
+}
+
+// stripLeadingShortCallPrefix handles far-field misrecognized vocative prefixes such as
+// "小车，小车，播放《神奇校车》。" or "小智，播放神奇校车第二集".
+// Strictly requires a comma/pause separator, prefix length <= 6 non-separator runes,
+// no narrative clause words in the prefix, and a play verb immediately following the separator.
+func stripLeadingShortCallPrefix(text string) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return "", false
+	}
+	prefixRunes := 0
+	sawComma := false
+	inSep := false
+	var lastRest string
+	for i, r := range trimmed {
+		if isShortCallSepRune(r) {
+			if isShortCallCommaRune(r) {
+				sawComma = true
+			}
+			inSep = true
+			continue
+		}
+		if inSep {
+			inSep = false
+			if sawComma && prefixRunes >= 1 && prefixRunes <= shortCallMaxPrefixRunes {
+				rest := trimmed[i:]
+				if shortCallPlayLeadRe.MatchString(rest) {
+					lastRest = rest
+				}
+			}
+		}
+		if strings.ContainsRune(shortCallNarrativeRunes, r) {
+			break
+		}
+		prefixRunes++
+		if prefixRunes > shortCallMaxPrefixRunes {
+			break
+		}
+	}
+	if lastRest == "" {
+		return "", false
+	}
+	return lastRest, true
 }
 
 func (m *Module) extractPlayKeyword(text string) string {

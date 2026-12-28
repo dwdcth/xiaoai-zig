@@ -1088,7 +1088,8 @@ var wakePromptEchoSet = map[string]struct{}{
 }
 
 var wakePrefixTokens = []string{"小智小智", "小子小子", "小智"}
-var promptVerbPrefixes = []string{"播放", "放", "暂停", "继续", "停止", "打开", "关闭", "查", "讲"}
+var nearWakePrefixUnits = []string{"小智", "小子", "小车", "小治", "小志", "小知", "小爱"}
+var promptVerbPrefixes = []string{"播放", "放", "暂停", "继续", "停止", "打开", "关闭", "查", "讲", "听", "来一首", "来个", "我想听", "帮我播", "帮我放", "下一首", "上一首"}
 
 func isWakeOrPromptEcho(text string) bool {
 	_, hit := wakePromptEchoSet[stripPunctAndSpace(text)]
@@ -1099,12 +1100,50 @@ func isWakeTrimRune(r rune) bool {
 	return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
 }
 
-// stripLeadingWakeOrPrompt trims glued wake words ("小智，播放...") unconditionally,
-// and trims prompt echoes ("我在"/"在呢") only when immediately followed by a control verb
-// so legitimate sentences like "我在家" or "我在看书" are never modified.
+func hasWakeFollowVerb(rest string) bool {
+	for _, verb := range promptVerbPrefixes {
+		if strings.HasPrefix(rest, verb) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLeadingWakeSep(s string) bool {
+	if s == "" {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(s)
+	return isWakeTrimRune(r)
+}
+
+// stripLeadingWakeOrPrompt trims glued wake words ("小智，播放..."), repeated near-homophone
+// wake prefixes ("小车，小车，播放..." / "小治小治，暂停"), and prompt echoes ("我在"/"在呢")
+// only when followed by a separator or a known control/query verb so ordinary dialogue is untouched.
 // When no wake/prompt prefix matches, text is returned verbatim (preserving e.g. leading "《").
 func stripLeadingWakeOrPrompt(text string) string {
 	trimmed := strings.TrimLeftFunc(text, isWakeTrimRune)
+	for _, u := range nearWakePrefixUnits {
+		if !strings.HasPrefix(trimmed, u) {
+			continue
+		}
+		after1 := trimmed[len(u):]
+		hadSep1 := hasLeadingWakeSep(after1)
+		sep1 := strings.TrimLeftFunc(after1, isWakeTrimRune)
+		// Repeated wake unit: e.g. "小车，小车，播放《神奇校车》。" or "小治小治暂停"
+		if strings.HasPrefix(sep1, u) {
+			after2 := sep1[len(u):]
+			hadSep2 := hasLeadingWakeSep(after2)
+			rest := strings.TrimLeftFunc(after2, isWakeTrimRune)
+			if rest != "" && (hadSep2 || hasWakeFollowVerb(rest)) {
+				return rest
+			}
+		}
+		// Single near-homophone wake unit: require separator AND explicit control/query verb.
+		if hadSep1 && sep1 != "" && hasWakeFollowVerb(sep1) {
+			return sep1
+		}
+	}
 	for _, p := range wakePrefixTokens {
 		if strings.HasPrefix(trimmed, p) {
 			rest := strings.TrimLeftFunc(trimmed[len(p):], isWakeTrimRune)
@@ -1117,10 +1156,8 @@ func stripLeadingWakeOrPrompt(text string) string {
 	for _, p := range []string{"我在", "在呢"} {
 		if strings.HasPrefix(trimmed, p) {
 			rest := strings.TrimLeftFunc(trimmed[len(p):], isWakeTrimRune)
-			for _, verb := range promptVerbPrefixes {
-				if strings.HasPrefix(rest, verb) {
-					return rest
-				}
+			if hasWakeFollowVerb(rest) {
+				return rest
 			}
 		}
 	}

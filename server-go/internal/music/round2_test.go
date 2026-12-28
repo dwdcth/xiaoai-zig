@@ -392,3 +392,64 @@ func TestDirWatchMtimeAndTenThousandSongSearch(t *testing.T) {
 		t.Fatalf("10k search too slow: %v", elapsed)
 	}
 }
+
+func TestShortCallPrefixFallbackAndNegativeGuards(t *testing.T) {
+	dir := t.TempDir()
+	writeTinyWAV(t, filepath.Join(dir, "神奇校车（1）.wav"), 16000, 16000)
+	writeTinyWAV(t, filepath.Join(dir, "神奇校车（2）.wav"), 16000, 16000)
+	cfg := &MusicConfig{
+		Enabled: true,
+		Dirs:    []string{dir},
+		HTTP:    HTTPConfig{Port: 18992, BaseURL: "http://127.0.0.1:18992"},
+		Search:  SearchConfig{MaxResults: 10},
+	}
+	cfg.ApplyDefaults()
+	m := New(cfg)
+	if err := m.indexer.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) "小车，小车，播放《神奇校车》。" -> strips short call prefix, extracts keyword "神奇校车".
+	raw1 := "小车，小车，播放《神奇校车》。"
+	stripped1, ok1 := stripLeadingShortCallPrefix(raw1)
+	if !ok1 || stripped1 != "播放《神奇校车》。" {
+		t.Fatalf("stripLeadingShortCallPrefix(%q) = (%q, %v), want (\"播放《神奇校车》。\", true)", raw1, stripped1, ok1)
+	}
+	if kw := m.extractPlayKeyword(stripped1); kw != "神奇校车" {
+		t.Fatalf("extractPlayKeyword(%q) = %q, want \"神奇校车\"", stripped1, kw)
+	}
+	if job := m.classifyInstruction(raw1, NormalizedForMatch(raw1)); job == nil {
+		t.Fatalf("expected classifyInstruction to match %q", raw1)
+	}
+
+	// 2) "小智，播放神奇校车第二集" -> matches and parses series="神奇校车", episode=2.
+	raw2 := "小智，播放神奇校车第二集"
+	stripped2, ok2 := stripLeadingShortCallPrefix(raw2)
+	if !ok2 || stripped2 != "播放神奇校车第二集" {
+		t.Fatalf("stripLeadingShortCallPrefix(%q) = (%q, %v)", raw2, stripped2, ok2)
+	}
+	kw2 := m.extractPlayKeyword(stripped2)
+	intent := ParsePlayIntent(kw2)
+	if intent.SeriesName != "神奇校车" || intent.Episode != 2 {
+		t.Fatalf("ParsePlayIntent(%q) = %+v, want series=\"神奇校车\" episode=2", kw2, intent)
+	}
+	if job := m.classifyInstruction(raw2, NormalizedForMatch(raw2)); job == nil {
+		t.Fatalf("expected classifyInstruction to match %q", raw2)
+	}
+
+	// 3) Negative guardrails: narrative/chat sentences must NOT trigger music playback.
+	for _, chatter := range []string{
+		"我刚才在车上播放了音乐",
+		"小朋友喜欢听神奇校车的故事",
+		"刚才小爱说播放音乐很方便",
+		"刚才小爱说，播放音乐很方便",
+		"今天天气真不错，播放音乐吧",
+	} {
+		if got, matched := stripLeadingShortCallPrefix(chatter); matched {
+			t.Fatalf("expected chatter %q rejected, got (%q, true)", chatter, got)
+		}
+		if job := m.classifyInstruction(chatter, NormalizedForMatch(chatter)); job != nil {
+			t.Fatalf("expected chatter %q NOT to trigger music command", chatter)
+		}
+	}
+}
