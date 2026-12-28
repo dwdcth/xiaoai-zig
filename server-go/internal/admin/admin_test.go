@@ -281,3 +281,54 @@ func TestAdminProtectedByGatewayAuth(t *testing.T) {
 		t.Fatalf("expected 200 with valid auth, got %d", authResp.StatusCode)
 	}
 }
+
+func TestAdminSameOriginCSRFGuard(t *testing.T) {
+	cfg := gateway.DefaultConfig()
+	cfgMgr := gateway.NewConfigManager("", cfg)
+	store, err := memory.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	adm := NewServer(Dependencies{ConfigManager: cfgMgr, Memory: store})
+	ts := httptest.NewServer(adm)
+	defer ts.Close()
+
+	body := bytes.NewBufferString(`{"content":"server:\n  port: 4399\ngreeting: csrf-test\n"}`)
+	badReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/admin/api/config", body)
+	badReq.Header.Set("Origin", "http://evil.example")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin PUT, got %d", badResp.StatusCode)
+	}
+
+	// Same-origin Origin header succeeds.
+	sameBody := bytes.NewBufferString(`{"content":"server:\n  port: 4399\ngreeting: same-origin\n"}`)
+	sameReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/admin/api/config", sameBody)
+	sameReq.Header.Set("Origin", ts.URL)
+	sameResp, err := http.DefaultClient.Do(sameReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sameResp.Body.Close()
+	if sameResp.StatusCode != http.StatusOK || cfgMgr.Config().Greeting != "same-origin" {
+		t.Fatalf("expected 200 for same-origin PUT, got %d greeting=%q", sameResp.StatusCode, cfgMgr.Config().Greeting)
+	}
+
+	// Missing Origin header (curl/CLI) succeeds.
+	cliBody := bytes.NewBufferString(`{"content":"server:\n  port: 4399\ngreeting: cli-ok\n"}`)
+	cliReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/admin/api/config", cliBody)
+	cliResp, err := http.DefaultClient.Do(cliReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cliResp.Body.Close()
+	if cliResp.StatusCode != http.StatusOK || cfgMgr.Config().Greeting != "cli-ok" {
+		t.Fatalf("expected 200 for Origin-less PUT, got %d greeting=%q", cliResp.StatusCode, cfgMgr.Config().Greeting)
+	}
+}

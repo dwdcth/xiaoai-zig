@@ -352,15 +352,19 @@ pub fn SubbandAecBank(comptime M: usize) type {
                 while (i > 0) : (i -= 1) h[i] = h[i - 1];
                 h[0] = self.x_bins[b];
 
+                var bin_echo_e: f32 = 0;
+                var bin_err_e: f32 = 0;
                 for (0..M) |m| {
                     var echo = C32{};
                     const flt = self.filter[(m * AEC_BINS + b) * AEC_TAPS ..][0..AEC_TAPS];
                     for (0..AEC_TAPS) |ti| echo = echo.add(flt[ti].mul(h[ti]));
                     const err_b = self.y_bins[m][b].sub(echo);
                     self.err_bins[m][b] = err_b;
-                    echo_e_sum += @as(f64, echo.re) * @as(f64, echo.re) + @as(f64, echo.im) * @as(f64, echo.im);
-                    err_e_sum += @as(f64, err_b.re) * @as(f64, err_b.re) + @as(f64, err_b.im) * @as(f64, err_b.im);
+                    bin_echo_e += echo.re * echo.re + echo.im * echo.im;
+                    bin_err_e += err_b.re * err_b.re + err_b.im * err_b.im;
                 }
+                echo_e_sum += @as(f64, bin_echo_e);
+                err_e_sum += @as(f64, bin_err_e);
             }
             const inv_m: f64 = 1.0 / @as(f64, @floatFromInt(M));
             const echo_e = echo_e_sum * inv_m;
@@ -416,7 +420,12 @@ pub fn SubbandAecBank(comptime M: usize) type {
                 0.96
             else
                 self.lam;
-            const solve_step: u64 = if (self.frames < 64 or self.reconverge_hold > 0) 2 else AEC_SOLVE_EVERY;
+            const solve_step: u64 = if (self.frames < 64 or self.reconverge_hold > 0)
+                2
+            else if (self.frames < 96)
+                AEC_SOLVE_EVERY
+            else
+                8;
             const do_solve = allow_adapt and self.frames >= 16 and (self.frames % solve_step == 0);
             const one_minus_lam: f32 = 1.0 - eff_lam;
 
@@ -448,13 +457,13 @@ pub fn SubbandAecBank(comptime M: usize) type {
                 }
                 // 组级频点防放大保护：若某频点消后多麦总能量反而大于原始总能量，整体回退原谱，
                 // 既 100% 保持 6 麦相位一致性供波束成形使用，又杜绝瞬态/窄带回声被放大压死 AGC。
-                var bin_y_p: f64 = 0;
-                var bin_e_p: f64 = 0;
+                var bin_y_p: f32 = 0;
+                var bin_e_p: f32 = 0;
                 for (0..M) |m| {
                     const yb = self.y_bins[m][b];
                     const eb = self.err_bins[m][b];
-                    bin_y_p += @as(f64, yb.re) * @as(f64, yb.re) + @as(f64, yb.im) * @as(f64, yb.im);
-                    bin_e_p += @as(f64, eb.re) * @as(f64, eb.re) + @as(f64, eb.im) * @as(f64, eb.im);
+                    bin_y_p += yb.re * yb.re + yb.im * yb.im;
+                    bin_e_p += eb.re * eb.re + eb.im * eb.im;
                 }
                 if (bin_e_p <= bin_y_p) {
                     for (0..M) |m| {

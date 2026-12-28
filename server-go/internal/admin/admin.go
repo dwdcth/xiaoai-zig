@@ -3,6 +3,7 @@ package admin
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -56,8 +57,33 @@ func NewServer(deps Dependencies) *Server {
 	return s
 }
 
+// checkSameOrigin allows requests without an Origin header (curl/scripts),
+// and otherwise requires Origin's hostname to match r.Host's hostname (case-insensitive).
+func checkSameOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	reqHost := r.Host
+	if h, _, splitErr := net.SplitHostPort(reqHost); splitErr == nil {
+		reqHost = h
+	}
+	return strings.EqualFold(u.Hostname(), reqHost)
+}
+
 // ServeHTTP dispatches requests to the internal admin ServeMux.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+		if !checkSameOrigin(r) {
+			writeError(w, http.StatusForbidden, "跨站请求被拒绝")
+			return
+		}
+	}
 	s.mux.ServeHTTP(w, r)
 }
 

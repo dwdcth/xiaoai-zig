@@ -161,7 +161,7 @@ function addKw(line){const b=$('kwBox');const cur=b.value.split(/\n|;/).map(x=>x
 function clrKw(){$('kwBox').value=''}
 async function saveCfg(ev){ev.preventDefault();const f=$('cf');const d={};
 for(const el of f.elements){if(!el.name)continue;d[el.name]=el.type==='checkbox'?(el.checked?'true':'false'):el.value}
-try{const r=await api('/api/config',d);msg('m2',r.ok?('已保存至 '+r.saved_to+' 并热生效'):('保存失败：'+r.error),r.ok);if(r.ok&&d.web_password!==undefined){tok=d.web_password;localStorage.setItem('x_tok',tok)}}catch(e){msg('m2','请求失败',false)}}
+try{const r=await api('/api/config',d);msg('m2',r.ok?('已保存至 '+r.saved_to+' 并热生效'):('保存失败：'+r.error),r.ok);if(r.ok&&d.web_password!==undefined&&d.web_password!=='***'){tok=d.web_password;localStorage.setItem('x_tok',tok)}}catch(e){msg('m2','请求失败',false)}}
 async function loadVp(){try{const r=await api('/api/voiceprints');const tb=$('vpList');tb.innerHTML='';
 if(!r.profiles.length){tb.innerHTML='<tr><td colspan="6" style="color:var(--mut)">尚未录入家庭声纹（仍可自动零样本识别老人/小孩）</td></tr>';return}
 for(const p of r.profiles){const tr=document.createElement('tr');

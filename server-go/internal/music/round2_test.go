@@ -453,3 +453,107 @@ func TestShortCallPrefixFallbackAndNegativeGuards(t *testing.T) {
 		}
 	}
 }
+
+type pollResetDevice struct {
+	scripts []string
+}
+
+func (d *pollResetDevice) RunShell(script string, _ uint64) (string, string, int, error) {
+	d.scripts = append(d.scripts, script)
+	return "", "", 0, nil
+}
+func (d *pollResetDevice) StopTTS() error     { return nil }
+func (d *pollResetDevice) AbortXiaoAI() error { return nil }
+
+func TestTakeoverResetsMediaPlayerWhenQueueEmptyAndNormalEndDoesNot(t *testing.T) {
+	dev := &pollResetDevice{}
+	p := NewPlayer(nil, nil, WithWatchdog(false), WithDevice(dev))
+	p.playURL = func(string) error { return nil }
+	countResets := func() int {
+		n := 0
+		for _, s := range dev.scripts {
+			if strings.Contains(s, "player_reset") {
+				n++
+			}
+		}
+		return n
+	}
+
+	// 1) Takeover via duration mismatch with empty queue -> MUST call ResetMediaPlayer().
+	p.currentSong = &SongItem{Path: "/m/ep1.mp3", DurationMs: 600000}
+	p.state = StatePlaying
+	p.lastPlayURLAt = time.Now().Add(-20 * time.Second)
+	p.deviceDurMs = 600000
+	p.queryStatus = func() (deviceStatus, error) {
+		return deviceStatus{Status: 1, PositionMs: 10000, DurationMs: 60000}, nil
+	}
+	p.pollDeviceOnce()
+	if got := countResets(); got != 1 {
+		t.Fatalf("expected 1 player_reset on empty-queue takeover, got %d (scripts=%v)", got, dev.scripts)
+	}
+	if p.state != StateIdle || p.currentSong != nil {
+		t.Fatalf("expected idle/nil after takeover brake, got state=%d song=%v", p.state, p.currentSong)
+	}
+
+	// 2) Normal near-end ("即将播完") with empty queue -> must NOT call ResetMediaPlayer().
+	p.currentSong = &SongItem{Path: "/m/ep2.mp3", DurationMs: 100000}
+	p.state = StatePlaying
+	p.lastPlayURLAt = time.Now().Add(-99 * time.Second)
+	p.deviceDurMs = 100000
+	p.queryStatus = func() (deviceStatus, error) {
+		return deviceStatus{Status: 1, PositionMs: 99000, DurationMs: 100000}, nil
+	}
+	p.pollDeviceOnce()
+	if got := countResets(); got != 1 {
+		t.Fatalf("expected normal near-end NOT to call player_reset, got %d", got)
+	}
+	if p.state != StateIdle || p.currentSong != nil {
+		t.Fatalf("expected idle/nil after near-end, got state=%d song=%v", p.state, p.currentSong)
+	}
+
+	// 3) Normal idle twice ("设备空闲") with empty queue -> must NOT call ResetMediaPlayer().
+	p.currentSong = &SongItem{Path: "/m/ep3.mp3", DurationMs: 100000}
+	p.state = StatePlaying
+	p.lastPlayURLAt = time.Now().Add(-95 * time.Second)
+	p.deviceDurMs = 100000
+	p.pollIdle = 1
+	p.queryStatus = func() (deviceStatus, error) {
+		return deviceStatus{Status: 0, PositionMs: 95000, DurationMs: 100000}, nil
+	}
+	p.pollDeviceOnce()
+	if got := countResets(); got != 1 {
+		t.Fatalf("expected normal idle NOT to call player_reset, got %d", got)
+	}
+}
+
+func TestConsecutiveResolveFailuresCappedAtFive(t *testing.T) {
+	resolveCalls := 0
+	playCalled := false
+	p := NewPlayer(nil, nil, WithWatchdog(false))
+	p.playURL = func(string) error {
+		playCalled = true
+		return nil
+	}
+	items := make([]SongItem, 7)
+	for i := range items {
+		items[i] = SongItem{
+			Path: fmt.Sprintf("lx:bad-%d", i),
+			Resolve: func() (string, error) {
+				resolveCalls++
+				return "", errors.New("expired")
+			},
+		}
+	}
+	if ok := p.SetQueue(items); ok {
+		t.Fatal("expected SetQueue to return false when consecutive resolves fail")
+	}
+	if resolveCalls != maxConsecutiveResolveSkips {
+		t.Fatalf("expected resolveCalls=%d (capped), got %d", maxConsecutiveResolveSkips, resolveCalls)
+	}
+	if playCalled {
+		t.Fatal("expected PlayURL never called when all resolves fail")
+	}
+	if p.HasSession() {
+		t.Fatal("expected no active session after capped resolve failures")
+	}
+}

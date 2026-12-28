@@ -139,8 +139,8 @@ func (p *Player) pollDeviceOnce() {
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.currentSong == nil || !p.lastPlayURLAt.Equal(stamp) || p.aiSpeakingSuppressedLocked(time.Now()) {
+		p.mu.Unlock()
 		return // 期间已切歌/停止/进入 AI 对话播报
 	}
 	song := p.currentSong
@@ -163,6 +163,7 @@ func (p *Player) pollDeviceOnce() {
 			p.state = StatePaused
 			p.pausedAt = now
 		}
+		p.mu.Unlock()
 		return
 	case 1:
 		p.pollIdle = 0
@@ -173,12 +174,20 @@ func (p *Player) pollDeviceOnce() {
 		if p.deviceDurMs > 0 && st.DurationMs > 0 && absDur(st.DurationMs-p.deviceDurMs) >= devicePollDurTolerance.Milliseconds() {
 			log.Printf("🚨 [music/player] 轮询: 设备在播的内容时长=%ds 与当前曲 %s (%ds) 不符，判定被设备/云端接管，抢回队列",
 				st.DurationMs/1000, song.Path, p.deviceDurMs/1000)
-			p.advanceLocked("被接管")
+			advanced := p.advanceLocked("被接管")
+			p.mu.Unlock()
+			if !advanced {
+				_ = p.ResetMediaPlayer()
+			}
 			return
 		}
 		if st.DurationMs <= 0 {
 			// 固件（如 OH2P）不返回 position/duration：用已知时长 + 已播时间估算。
-			p.checkEstimatedEndLocked(now)
+			needReset := p.checkEstimatedEndLocked(now)
+			p.mu.Unlock()
+			if needReset {
+				_ = p.ResetMediaPlayer()
+			}
 			return
 		}
 		if st.DurationMs > 0 && st.PositionMs > 0 {
@@ -194,8 +203,10 @@ func (p *Player) pollDeviceOnce() {
 				p.advanceLocked("即将播完")
 			}
 		}
+		p.mu.Unlock()
 	default: // 0: 空闲
 		if p.state != StatePlaying {
+			p.mu.Unlock()
 			return
 		}
 		p.pollIdle++
@@ -220,17 +231,19 @@ func (p *Player) pollDeviceOnce() {
 					if posMs > 0 {
 						p.currentOffset = time.Duration(posMs) * time.Millisecond
 					}
+					p.mu.Unlock()
 					return
 				}
 			}
 			log.Printf("⏭️ [music/player] 轮询: 设备已空闲 (连续 %d 次)，切下一首", p.pollIdle)
 			p.advanceLocked("设备空闲")
 		}
+		p.mu.Unlock()
 	}
 }
 
-// advanceLocked 按播放模式推进到下一首（调用方持锁）。
-func (p *Player) advanceLocked(reason string) {
+// advanceLocked 按播放模式推进到下一首（调用方持锁）。返回 true 表示成功切到下一首，false 表示队列已空。
+func (p *Player) advanceLocked(reason string) bool {
 	p.pollIdle = 0
 	var ok bool
 	if p.mode == PlaybackModeRepeatOne {
@@ -240,11 +253,12 @@ func (p *Player) advanceLocked(reason string) {
 	}
 	if ok {
 		p.state = StatePlaying
-		return
+		return true
 	}
 	log.Printf("⏹️ [music/player] 队列已播完 (%s)", reason)
 	p.state = StateIdle
 	p.currentSong = nil
+	return false
 }
 
 func absDur(d int64) int64 {
@@ -260,11 +274,11 @@ const devicePollOverrun = 3 * time.Second
 
 // checkEstimatedEndLocked 设备不报进度时的兜底：按 DurationMs（索引时从 mp3 帧头算出）
 // 和已播时间（扣除暂停、含断点偏移）判断。快播完时提前切；超时仍在播判定被接管。
-// 时长未知（非 mp3/在线歌）时无法判断，只能依赖 Idle。
-func (p *Player) checkEstimatedEndLocked(now time.Time) {
+// 返回 true 表示因“被接管”且队列已空，调用方在释放 p.mu 后需执行 ResetMediaPlayer 刹停云端续播。
+func (p *Player) checkEstimatedEndLocked(now time.Time) bool {
 	song := p.currentSong
 	if song == nil || song.DurationMs <= 0 {
-		return
+		return false
 	}
 	dur := time.Duration(song.DurationMs) * time.Millisecond
 	elapsed := p.currentOffset + now.Sub(p.lastPlayURLAt)
@@ -279,10 +293,11 @@ func (p *Player) checkEstimatedEndLocked(now time.Time) {
 	case elapsed >= dur+devicePollOverrun:
 		log.Printf("🚨 [music/player] 轮询(估算): %s 应在 %v 播完，已过 %v 设备仍在播放，判定被设备续播接管，抢回队列",
 			song.Path, dur.Round(time.Second), elapsed.Round(time.Second))
-		p.advanceLocked("被接管")
+		return !p.advanceLocked("被接管")
 	case elapsed >= dur-margin:
 		log.Printf("⏭️ [music/player] 轮询(估算): %s 即将播完 (%v/%v)，提前切下一首",
 			song.Path, elapsed.Round(time.Second), dur.Round(time.Second))
 		p.advanceLocked("即将播完")
 	}
+	return false
 }

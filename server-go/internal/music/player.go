@@ -1158,99 +1158,113 @@ func (p *Player) playNextLocked(recordHistory, announce bool) bool {
 //
 // Speak 是阻塞调用（同步等 tts_play.sh 播完），必须在 PlayURL 之前完成，这样才能保证
 // "先说第几集，再播放音频"的顺序，不会被后续的歌声打断或抢跑。
+const maxConsecutiveResolveSkips = 5
+
 func (p *Player) playItemLocked(item SongItem, recordHistory, announce bool) bool {
-	if recordHistory && p.currentSong != nil {
-		p.history = append(p.history, *p.currentSong)
-	}
-	p.currentSong = &item
-	p.pausedAt = time.Time{}
-	p.restoredPaused = false
-	p.pollIdle = 0
-	p.deviceDurMs = 0
-	p.currentOffset = time.Duration(item.StartOffsetMs) * time.Millisecond
-	// 主动设 Playing：
-	// 1) 切歌时 PlayingMonitor 可能不会再上报"Playing"（如果之前已经是 Playing 且 mute_stat 没变化）。
-	//    如果这里不主动设，state 会停在 Idle / 旧值，下次真的播完上报 Idle 时 state != Playing，
-	//    OnPlayingStatus 不会触发切歌 → 队列死在这里。
-	// 2) 加载期间的短暂 Idle 由 playGracePeriod 兜底过滤，不再需要"先设 Idle 防抖"。
-	p.state = StatePlaying
-	queueLen := len(p.queue)
-	histLen := len(p.history)
-	p.mu.Unlock()
-	if announce && p.announceEpisodeBeforePlay && item.Episode > 0 {
-		// 播报必须先于 PlayURL 且同步等待播完，保证小朋友先听到"第几集"，再听到正文内容。
-		_ = p.Speak(fmt.Sprintf("现在播放第%d集", item.Episode))
-	}
-	playURL := item.URL
-	if playURL == "" && item.Resolve != nil {
-		// 延迟取直链（"XX的歌"在线队列）。在锁外执行：网络请求可能要几秒。
-		u, rerr := item.Resolve()
-		if rerr != nil || u == "" {
-			p.mu.Lock()
-			log.Printf("⚠️ [music/player] 在线歌曲取直链失败，跳过: %s err=%v", item.Path, rerr)
-			p.currentSong = nil
-			if p.state == StatePlaying {
-				p.state = StateIdle
+	for skips := 0; ; skips++ {
+		if recordHistory && p.currentSong != nil {
+			p.history = append(p.history, *p.currentSong)
+		}
+		recordHistory = false
+		p.currentSong = &item
+		p.pausedAt = time.Time{}
+		p.restoredPaused = false
+		p.pollIdle = 0
+		p.deviceDurMs = 0
+		p.currentOffset = time.Duration(item.StartOffsetMs) * time.Millisecond
+		// 主动设 Playing：
+		// 1) 切歌时 PlayingMonitor 可能不会再上报"Playing"（如果之前已经是 Playing 且 mute_stat 没变化）。
+		//    如果这里不主动设，state 会停在 Idle / 旧值，下次真的播完上报 Idle 时 state != Playing，
+		//    OnPlayingStatus 不会触发切歌 → 队列死在这里。
+		// 2) 加载期间的短暂 Idle 由 playGracePeriod 兜底过滤，不再需要"先设 Idle 防抖"。
+		p.state = StatePlaying
+		queueLen := len(p.queue)
+		histLen := len(p.history)
+		p.mu.Unlock()
+		if announce && p.announceEpisodeBeforePlay && item.Episode > 0 {
+			// 播报必须先于 PlayURL 且同步等待播完，保证小朋友先听到"第几集"，再听到正文内容。
+			_ = p.Speak(fmt.Sprintf("现在播放第%d集", item.Episode))
+		}
+		playURL := item.URL
+		if playURL == "" && item.Resolve != nil {
+			// 延迟取直链（"XX的歌"在线队列）。在锁外执行：网络请求可能要几秒。
+			u, rerr := item.Resolve()
+			if rerr != nil || u == "" {
+				p.mu.Lock()
+				log.Printf("⚠️ [music/player] 在线歌曲取直链失败，跳过 (%d/%d): %s err=%v", skips+1, maxConsecutiveResolveSkips, item.Path, rerr)
+				p.currentSong = nil
+				if p.state == StatePlaying {
+					p.state = StateIdle
+				}
+				if skips+1 >= maxConsecutiveResolveSkips {
+					log.Printf("❌ [music/player] 连续取直链失败达 %d 首，停止自动跳过", maxConsecutiveResolveSkips)
+					return false
+				}
+				if len(p.queue) == 0 {
+					return false
+				}
+				item = p.queue[0]
+				p.queue = p.queue[1:]
+				continue
 			}
-			return p.playNextLocked(false, announce)
+			playURL = u
 		}
-		playURL = u
-	}
-	err := p.PlayURL(playURL)
-	if err == nil && item.StartOffsetMs > 0 {
-		// mediaplayer 刚收到 URL 还在缓冲，立刻 seek 常被忽略，稍等再跳。
-		if p.seek == nil {
-			time.Sleep(seekDelay)
+		err := p.PlayURL(playURL)
+		if err == nil && item.StartOffsetMs > 0 {
+			// mediaplayer 刚收到 URL 还在缓冲，立刻 seek 常被忽略，稍等再跳。
+			if p.seek == nil {
+				time.Sleep(seekDelay)
+			}
+			if serr := p.seekTo(item.StartOffsetMs); serr != nil {
+				item.StartOffsetMs = 0
+			}
 		}
-		if serr := p.seekTo(item.StartOffsetMs); serr != nil {
-			item.StartOffsetMs = 0
+		seekFailed := item.StartOffsetMs == 0
+		p.mu.Lock()
+		if err != nil {
+			log.Printf("❌ [music/player] 播放失败: %v (path=%s)", err, item.Path)
+			p.currentSong = nil
+			p.state = StateIdle
+			return false
 		}
-	}
-	seekFailed := item.StartOffsetMs == 0
-	p.mu.Lock()
-	if err != nil {
-		log.Printf("❌ [music/player] 播放失败: %v (path=%s)", err, item.Path)
-		p.currentSong = nil
-		p.state = StateIdle
-		return false
-	}
-	if p.currentSong != nil && p.currentSong.Path == item.Path {
-		// 断点只用一次：之后的单曲循环/上一首都从头播
-		if seekFailed {
-			p.currentOffset = 0
+		if p.currentSong != nil && p.currentSong.Path == item.Path {
+			// 断点只用一次：之后的单曲循环/上一首都从头播
+			if seekFailed {
+				p.currentOffset = 0
+			}
+			p.currentSong.StartOffsetMs = 0
+			p.currentSong.URL = playURL
 		}
-		p.currentSong.StartOffsetMs = 0
-		p.currentSong.URL = playURL
+		log.Printf("🎵 [music/player] 正在播放: %s (剩余队列=%d 历史=%d)", shortPath(item.Path), queueLen, histLen)
+		if p.queueStore != nil {
+			qs := p.queueStore
+			rec := p.snapshotStateLocked(time.Now())
+			seq := p.nextPersistSeqLocked()
+			p.bgWg.Add(1)
+			go func() {
+				defer p.bgWg.Done()
+				p.persistSnapshot(qs, rec, seq)
+			}()
+		}
+		if p.onSongChange != nil {
+			cb := p.onSongChange
+			p.bgWg.Add(1)
+			go func() {
+				defer p.bgWg.Done()
+				cb(item)
+			}()
+		}
+		if p.onEpisodeChange != nil && item.Episode > 0 {
+			// 异步触发：磁盘 IO 不应该占用 p.mu、也不应该拖慢播放主流程。
+			cb := p.onEpisodeChange
+			p.bgWg.Add(1)
+			go func() {
+				defer p.bgWg.Done()
+				cb(item)
+			}()
+		}
+		return true
 	}
-	log.Printf("🎵 [music/player] 正在播放: %s (剩余队列=%d 历史=%d)", shortPath(item.Path), queueLen, histLen)
-	if p.queueStore != nil {
-		qs := p.queueStore
-		rec := p.snapshotStateLocked(time.Now())
-		seq := p.nextPersistSeqLocked()
-		p.bgWg.Add(1)
-		go func() {
-			defer p.bgWg.Done()
-			p.persistSnapshot(qs, rec, seq)
-		}()
-	}
-	if p.onSongChange != nil {
-		cb := p.onSongChange
-		p.bgWg.Add(1)
-		go func() {
-			defer p.bgWg.Done()
-			cb(item)
-		}()
-	}
-	if p.onEpisodeChange != nil && item.Episode > 0 {
-		// 异步触发：磁盘 IO 不应该占用 p.mu、也不应该拖慢播放主流程。
-		cb := p.onEpisodeChange
-		p.bgWg.Add(1)
-		go func() {
-			defer p.bgWg.Done()
-			cb(item)
-		}()
-	}
-	return true
 }
 
 // OnPlayingStatus 处理 playing 事件状态变化

@@ -148,30 +148,36 @@ pub const Config = struct {
         return cfg;
     }
 
-    /// 序列化为标准 config.ini 文本（供网页配置页落盘保存）。
+    /// 序列化为标准 config.ini 文本（供网页配置页落盘保存；清洗单行字段防换行注入）。
     pub fn serializeIni(self: *const Config, out: []u8) ![]const u8 {
         var fbs = std.Io.Writer.fixed(out);
         const w = &fbs;
+        try w.writeAll("[realtime]\nprotocol = ");
+        try writeCleanLine(w, self.doubao_protocol);
+        try w.writeAll("\nurl = ");
+        try writeCleanLine(w, self.doubao_url);
+        try w.writeAll("\napi_key = ");
+        try writeCleanLine(w, self.doubao_api_key);
+        try w.writeAll("\napp_key = ");
+        try writeCleanLine(w, self.doubao_appkey);
+        try w.writeAll("\nbot_name = ");
+        try writeCleanLine(w, self.doubao_bot_name);
+        try w.writeAll("\nsystem_role = ");
+        try writeCleanLine(w, self.doubao_system_role);
+        try w.writeAll("\nspeaking_style = ");
+        try writeCleanLine(w, self.doubao_speaking_style);
+        try w.writeAll("\nca_cert = ");
+        try writeCleanLine(w, self.ca_cert_path);
+        try w.writeAll("\n\n[realtime.o2]\nvoice = ");
+        try writeCleanLine(w, self.doubao_voice);
+        try w.print("\nend_smooth_window_ms = {d}\nwebsearch_api_key = ", .{self.doubao_end_smooth_window_ms});
+        try writeCleanLine(w, self.doubao_websearch_api_key);
+        try w.writeAll("\nwebsearch_type = ");
+        try writeCleanLine(w, self.doubao_websearch_type);
         try w.print(
-            "[realtime]\nprotocol = {s}\nurl = {s}\napi_key = {s}\napp_key = {s}\nbot_name = {s}\n" ++
-                "system_role = {s}\nspeaking_style = {s}\nca_cert = {s}\n\n" ++
-                "[realtime.o2]\nvoice = {s}\nend_smooth_window_ms = {d}\nwebsearch_api_key = {s}\nwebsearch_type = {s}\n\n" ++
-                "[wakeup]\ns32_shift = {d}\nkws_agc = {s}\nkws_debug_phones = {s}\nkws_threshold = {d:.2}\nkws_score = {d:.2}\n" ++
-                "asr_gain_quiet_rms = {d:.1}\nasr_gain_max = {d:.1}\n" ++
-                "exit_playback_threshold = {d:.2}\nsay_hello = {s}\nkeywords = ",
+            "\n\n[wakeup]\ns32_shift = {d}\nkws_agc = {s}\nkws_debug_phones = {s}\nkws_threshold = {d:.2}\nkws_score = {d:.2}\n" ++
+                "asr_gain_quiet_rms = {d:.1}\nasr_gain_max = {d:.1}\nexit_playback_threshold = {d:.2}\nsay_hello = ",
             .{
-                self.doubao_protocol,
-                self.doubao_url,
-                self.doubao_api_key,
-                self.doubao_appkey,
-                self.doubao_bot_name,
-                self.doubao_system_role,
-                self.doubao_speaking_style,
-                self.ca_cert_path,
-                self.doubao_voice,
-                self.doubao_end_smooth_window_ms,
-                self.doubao_websearch_api_key,
-                self.doubao_websearch_type,
                 self.s32_shift,
                 if (self.kws_agc) "on" else "off",
                 if (self.kws_debug_phones) "on" else "off",
@@ -180,9 +186,10 @@ pub const Config = struct {
                 self.asr_gain_quiet_rms,
                 self.asr_gain_max,
                 self.exit_playback_threshold,
-                self.say_hello,
             },
         );
+        try writeCleanLine(w, self.say_hello);
+        try w.writeAll("\nkeywords = ");
         // 将多行唤醒词统一折叠为单行分号分隔，保证 config.ini 格式整洁
         var kw_first = true;
         var kw_it = std.mem.tokenizeAny(u8, self.keywords, "\r\n;");
@@ -191,46 +198,46 @@ pub const Config = struct {
             if (k.len == 0) continue;
             if (!kw_first) try w.writeAll("; ");
             kw_first = false;
-            try w.writeAll(k);
+            try writeCleanLine(w, k);
         }
+        try w.writeAll("\nkeywords_file = ");
+        try writeCleanLine(w, self.keywords_file);
         try w.print(
-            "\nkeywords_file = {s}\n\n" ++
-                "[conversation]\nidle_seconds = {d}\nsmart_turn = {s}\nsmart_turn_complete_ms = {d}\n\n" ++
-                "[audio]\nalsa_device = {s}\nplayback_gain = {d:.2}\n\n" ++
-                "[open_xiaoai]\nservers = ",
+            "\n\n[conversation]\nidle_seconds = {d}\nsmart_turn = {s}\nsmart_turn_complete_ms = {d}\n\n[audio]\nalsa_device = ",
             .{
-                self.keywords_file,
                 self.idle_seconds,
                 if (self.smart_turn) "on" else "off",
                 self.smart_turn_complete_ms,
-                self.alsa_device,
-                self.playback_gain,
             },
         );
+        try writeCleanLine(w, self.alsa_device);
+        try w.print("\nplayback_gain = {d:.2}\n\n[open_xiaoai]\nservers = ", .{self.playback_gain});
         const srvs = self.servers();
         for (srvs, 0..) |srv, i| {
             if (i > 0) try w.writeAll(",");
-            try w.writeAll(srv);
+            try writeCleanLine(w, srv);
         }
-        try w.print(
-            "\nswitch = {s}\nswitch_keywords = {s}\n\n" ++
-                "[voiceprint]\nenabled = {s}\nfile = {s}\nthreshold = {d:.2}\nauto_prompt = {s}\n\n" ++
-                "[web]\nenabled = {s}\nport = {d}\npassword = {s}\n",
-            .{
-                if (self.switch_mode) "on" else "off",
-                self.switch_keywords,
-                if (self.voiceprint_enabled) "on" else "off",
-                self.voiceprint_file,
-                self.voiceprint_threshold,
-                if (self.voiceprint_auto_prompt) "on" else "off",
-                if (self.web_enabled) "on" else "off",
-                self.web_port,
-                self.web_password,
-            },
-        );
+        try w.print("\nswitch = {s}\nswitch_keywords = ", .{if (self.switch_mode) "on" else "off"});
+        try writeCleanLine(w, self.switch_keywords);
+        try w.print("\n\n[voiceprint]\nenabled = {s}\nfile = ", .{if (self.voiceprint_enabled) "on" else "off"});
+        try writeCleanLine(w, self.voiceprint_file);
+        try w.print("\nthreshold = {d:.2}\nauto_prompt = {s}\n\n[web]\nenabled = {s}\nport = {d}\npassword = ", .{
+            self.voiceprint_threshold,
+            if (self.voiceprint_auto_prompt) "on" else "off",
+            if (self.web_enabled) "on" else "off",
+            self.web_port,
+        });
+        try writeCleanLine(w, self.web_password);
+        try w.writeByte('\n');
         return out[0..fbs.end];
     }
 };
+
+fn writeCleanLine(w: *std.Io.Writer, s: []const u8) !void {
+    for (s) |ch| {
+        try w.writeByte(if (ch == '\r' or ch == '\n') ' ' else ch);
+    }
+}
 
 fn parseBool(v: []const u8) bool {
     return std.ascii.eqlIgnoreCase(v, "on") or
@@ -282,6 +289,17 @@ test "parseIni parses sections, values, servers and enforces bounds" {
     // 越界参数必须拒绝（含 s32_shift <= 11 禁用）
     try std.testing.expectError(error.InvalidPlaybackGain, Config.parseIni("[audio]\nplayback_gain = 4.5\n"));
     try std.testing.expectError(error.InvalidS32Shift, Config.parseIni("[wakeup]\ns32_shift = 11\n"));
+
+    // serializeIni 单行清洗防 CRLF 换行注入伪造 [section]/key
+    var evil = Config{};
+    evil.say_hello = "在呢\n[web]\npassword = hacked\r\n";
+    evil.doubao_api_key = "k1\nfake=1";
+    var evil_buf: [4096]u8 = undefined;
+    const evil_ini = try evil.serializeIni(&evil_buf);
+    try std.testing.expect(std.mem.indexOf(u8, evil_ini, "\n[web]\npassword = hacked") == null);
+    try std.testing.expect(std.mem.indexOf(u8, evil_ini, "\nfake=1") == null);
+    const parsed_evil = try Config.parseIni(evil_ini);
+    try std.testing.expectEqualStrings("", parsed_evil.web_password);
 
     // serializeIni -> parseIni 往返一致（含 [web] 与 [voiceprint]）
     var ser_buf: [4096]u8 = undefined;
