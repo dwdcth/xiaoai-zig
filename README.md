@@ -1,23 +1,59 @@
-# xiaoai-zig
+# xiaoai-zig + server-go（CloudWeGo Eino）
 
-**小米小爱音箱 Pro（LX06）纯 Zig 零依赖融合客户端**：单二进制 **`332 KB`**，在 **115 MiB 内存 / 13.4 MiB `/data` 闪存 / Linux 4.9.61** 的嵌入式音箱上，零外部运行时库（无 ONNX Runtime、无 sherpa-onnx、无 OpenSSL、无 Python、无 Node.js）完整实现：
+面向**小米小爱音箱 Pro（LX06）**的端侧融合语音客户端 + 局域网智能体服务端方案：
 
-- **与原厂「小爱同学」无损共存**：通过 ALSA `dsnoop` 共享 6 麦采集 + 30ms 日志监听主动让路，米家控制与原厂能力丝毫不损；
-- **LX06 专属 6 麦 DSP 流水线**：48k/8ch 跨通道 8-lane NEON 31-tap Kaiser FIR 降采样 + 12 向分数延迟波束成形 + 抗电视心形零点 + 1024 点双实数合并 FFT 混合精度 `SubbandAec`（真回采 `ch7`）+ 首字零削波因果 `KwsAgc`；
-- **纯 Zig 离线 Zipformer KWS 唤醒引擎**：静态 Shape 折叠（`1,679` 运行时节点）+ `.ReleaseFast` 热内核（L1 面板打包 `6×8` NEON FMA + `4×16` `smlal` + 行级 im2col），实测 **`132.5 ms / 320 ms`**（单核负载仅 ~41%，**`overruns = 0`**），支持**网页自定义中英文唤醒词**（自动拼音转 263 音素 + 热重载）；
-- **零额外权重家庭声纹 + 老人/小孩零样本识别**：唤醒瞬间 `< 2 ms` 识别家庭成员与老人/小孩/成年男女，并自动把说话人身份与沟通风格注入豆包大模型 `system_role`；
-- **双云端协议支持**：豆包 O2 实时语音大模型（纯 Zig `std.crypto.tls.Client` 直连 `wss`）+ `open-xiaoai` 多服务端 WebSocket/RPC（兼容小智等服务端）；
-- **内置局域网网页控制台（`:8080`）**：手机/电脑浏览器直接录声纹、改唤醒词、调增益、填 API Key 并持久化写入 `/data/xiaoai-zig/config.ini`，保存即热生效。
+- **端侧 `xiaoai-zig`（LX06 · 纯 Zig 零依赖）**：单二进制 **`431,576 B (421.5 KiB)`**（门禁 `< 512,000 B`），在 **115 MiB 内存 / 13.4 MiB `/data` 闪存 / Linux 4.9.61** 上零外部运行时库运行：
+  - **与原厂「小爱同学」无损共存**：ALSA `dsnoop` 共享 6 麦采集 + 30ms 日志监听主动让路，米家控制与原厂能力丝毫不损；
+  - **LX06 专属 6 麦 DSP 流水线**：48k/8ch 跨通道 8-lane NEON 31-tap Kaiser FIR 降采样 + 12 向分数延迟波束成形 + 抗电视心形零点 + 1024 点混合精度 `SubbandAec`（真回采 `ch7`）+ `s32_shift` 感知因果 `KwsAgc`；
+  - **纯 Zig 离线 Zipformer KWS 唤醒引擎**：静态 Shape 折叠（`1,679` 运行时节点）+ `.ReleaseFast` 热内核，支持 RNN-T Beam 剪枝前 `ContextGraph` 偏置、常驻热跑无冷启动硬重置、以及网页自定义中英文唤醒词；
+  - **零额外权重家庭声纹 + 老人/小孩零样本识别**：唤醒瞬间 `< 2 ms` 识别家庭成员与人群属性；
+  - **双协议支持**：`open-xiaoai` WebSocket/RPC（对接本仓 `server-go`）+ 豆包 O2 实时语音直连（纯 Zig `std.crypto.tls.Client`）；
+  - **内置局域网网页控制台（`:8080`）**：实时监控、录声纹、远场参数（`s32_shift` / `kws_threshold` / `asr_gain_*` / 音素调试开关 / 唤醒词）热更新与持久化；
+  - **纯内存日志轮转**：`/tmp/xiaoai-zig/xiaoai-zig.log` 写 `tmpfs`（零闪存写入），按 1 MiB / 10 分钟分片并保留最近 30 分钟。
+- **服务端 `server-go`（Fold6 Debian 13 · CloudWeGo Eino 内核）**：统一网关、本地语音流水线、智能体编排、在线音乐与 `/admin/` 热配置控制台，配合 Fold6 异构本地服务（全绑 `127.0.0.1`）构成低延迟、可离线兜底的完整家庭语音助手。
 
 ---
 
-## 一、实机实测指标（LX06 · Amlogic A113X 4×Cortex-A53 · 固件 1.94.41 · `v0.7.0`）
+## 一、整体架构（`xiaoai-zig` + `server-go` + Fold6 异构推理）
 
-| 指标 | 实测数据 (`v0.7.0`) | 硬件/预算红线 |
+```text
+LX06 小爱音箱 Pro (192.168.5.13)
+  xiaoai-zig (421.5 KiB, 6麦AEC/波束/Zipformer KWS/96维声纹/Web :8080)
+        │  WebSocket (raw_stream=1) + RPC
+        ▼
+Fold6 Debian 13 · server-go (*:18094 网关与 /admin/, *:18080 音乐 HTTP)
+  ├─ Layer 0 零延迟反射 (internal/skill/music.go)
+  │    精准物理口令直达：暂停/继续/停止/上一首/下一首/换一首(换一个/换个版本/不是这首)/音量微调
+  ├─ Layer 1 CloudWeGo Eino 智能体 (internal/einoagent/)
+  │    ├─ SkillPlugin：music / weather / reminder / memory / web
+  │    ├─ soul.md + users/<speaker>.md 明文人设热加载 + CompactMessages 压缩
+  │    ├─ SkillSelector 动态工具裁剪（离线 3B NPU 回退时仅暴露记忆 + Top-3 技能）
+  │    └─ 流式护栏：ReasoningContent 剥离、CoT/虚假播放承诺拦截、[SILENT_OK] 静默退下
+  ├─ Layer 2 热插拔外部技能 (server-go/skills/<name>/{skill.json,SKILL.md,run.py})
+  │    JSON-Lines 子进程调用（示例：device_health），无需重新编译
+  └─ 本机异构服务（均仅监听 127.0.0.1）
+       ├─ 127.0.0.1:18090  mnn-asr      (Qwen3-ASR 0.6B KleidiAI)
+       ├─ 127.0.0.1:18091  audiocpp-tts (Kokoro，默认 offline_only，日常优先原生 tts_play.sh)
+       ├─ 127.0.0.1:18092  lxgo-server  (在线多平台搜歌 / 直链 / 下载缓存)
+       └─ 127.0.0.1:18093  llama-npu    (Hexagon V75 NPU 离线回退)
+```
+
+### 近期核心能力
+- **「换一首」多候选切换**：搜歌（`EinoPlaySong` / `handleLXPlayOpts`）保留最多 20 条排序候选；说「换一首 / 换一个 / 换个版本 / 不是这首 / 不是这个」时自动跨平台去重（同歌名+歌手且时长差 ≤5s）并跳过坏链，本地单曲或重启恢复时支持按歌名懒加载在线候选，歌手歌单与故事剧集仍按队列推进。
+- **网络等待提示与本地秒切**：所有需要加载网络资源的播放/切歌路径（在线点歌、在线歌手、在线选集、在线「换一首」及未解析直链的「下一首」）均并发播放音箱预缓存 `/data/xiaoai-zig/tts_cache/wait_music.mp3`，严格等提示音播完再推送网络音频；Fold6 本地已有文件零提示秒切，且与 `ChatSkill` 1.2s 慢查询提示互斥防叠播。
+- **VAD 防抢切与未说完短句合并**：`fast_cut_silence_ms` 可配置/禁用，`hold_rms_ratio` 自适应低底噪防止句中弱音节被截断，`speechMs < min_speech_ms` 短毛刺 400ms 快过期防回声桥接；对悬空短句（如「播放这个」「帮我放」「我想听」）暂挂 `incomplete_hold_ms` 并与后续语音自动合并（说话中自动顺延）。
+- **追问窗防偷听护栏**：`kwsUtteranceCount` 按每次真实 `kws` 唤醒归零，第 2 句起（含 AI 播报中被 barge-in 打断的录音）若未显式喊「小智」均强制标为 `IsFollowUp = true`；追问窗触顶 `follow_up_max_utterance_drop_ms` 直接丢弃并关窗熄灯，每次唤醒最多允许 `max_clarify_extends` 次反问/兜底续窗，Eino 追问轮检测到旁白杂音直接返回 `[SILENT_OK]` 安静退下。
+- **`/admin/` 网页实时热配置**：`http://<Fold6-IP>:18094/admin/` 支持在线可视化热调全部 VAD/防抢切/防偷听参数（`silence_ms`、`fast_cut_silence_ms`、`hold_rms_ratio`、`incomplete_hold_ms`、`incomplete_phrases`、`rms_threshold`、`min_speech_ms`、`max_utterance_ms`、`pre_roll_ms`、`wake_window_sec`、`kws_suppress_ms`、`barge_in_*`、`follow_up_max_utterance_drop_ms`、`max_clarify_extends`）以及唤醒/近音容错词表，原子写回 `config.yaml` 无需重启。
+
+---
+
+## 二、端侧实机指标（LX06 · Amlogic A113X 4×Cortex-A53 · 固件 1.94.41 · `v0.7.0`）
+
+| 指标 | 实测数据 | 硬件/预算红线 |
 |---|---:|---:|
-| `xiaoai-zig` 单二进制（`aarch64-linux-musl`, strip） | **332,200 B (324.4 KiB)** | ≤ 500 KiB |
+| `xiaoai-zig` 单二进制（`aarch64-linux-musl`, strip） | **431,576 B (421.5 KiB)** | < 512,000 B |
 | `arm32` 回退二进制（`arm-linux-musleabihf`） | **380,100 B (371.2 KiB)** | 构建绿灯 |
-| `/data` 持久化总占用（二进制 + 双 `.xz` 模型 + 脚本 + 配置） | **3.37 MiB** | ≤ 4.00 MiB |
+| `/data` 持久化总占用（二进制 + 双 `.xz` 模型 + 脚本 + 配置） | **~3.47 MiB** | ≤ 4.00 MiB |
 | 真机运行常驻内存 (`VmRSS`) | **11.7 MiB**（3 线程） | 可用内存 ~51 MiB |
 | `/tmp` 运行时解压模型（`tmpfs` 物理内存） | **4.10 MiB** | 零丢包低占 |
 | 6 麦 DSP 延迟（90 ms / 块） | **1.67 ms** | 90 ms |
@@ -27,7 +63,7 @@
 
 ---
 
-## 二、快速上手（怎么用）
+## 三、快速上手（怎么用）
 
 ### 第 1 步：开启音箱 SSH 与共享 6 麦补丁
 
@@ -75,7 +111,17 @@ http://<音箱IP>:8080/
    - **自定义唤醒词**：支持一键快捷词，或直接写 `词名=带数字声调拼音`（如 `小智小智=xiao3 zhi4 xiao3 zhi4`、`你好小美=ni3 hao3 xiao3 mei3`），也支持英文 CMU 音素（如 `HH EY1 S IH1 R IY0 :2.2 #0.15 @HEY_SIRI`），自动生成儿童/老人轻声变体并保留 6 条退出指令；
    - **豆包 O2 实时语音**：填入火山 `X-Api-Key`、音色、基础人设与联网搜索 Key；
    - **open-xiaoai**：填入服务端 `ws://...` 地址与多服务切换词；
-   - **6 麦增益与安全**：调整 `s32_shift`（`14`=原厂、`13`=儿童/远场推荐、`12`=极高）、`playback_gain`、唤醒/声纹阈值及可选网页访问口令。
+   - **6 麦增益与远场调参**：实时调整 `s32_shift`（`14`=原厂、`13`=常规、`12`=远场实测推荐）、`kws_threshold`、`kws_score`、`asr_gain_quiet_rms`、`asr_gain_max`、`kws_debug_phones` 音素调试开关、`playback_gain`、声纹阈值及可选网页访问口令。
+
+### 第 4 步（可选）：部署 `server-go` 服务端（Fold6 Debian 13）
+
+```bash
+cd server-go
+go test ./...
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o build/server-go-arm64 ./cmd/server
+```
+
+部署至 `/opt/server-go/`（`config.yaml` 保持 `0600`），通过 `systemd` 运行后访问 `http://<Fold6-IP>:18094/admin/` 即可热更新配置、查看记忆与会话记录、调节 VAD/防抢切/防偷听参数及唤醒容错词表。Fold6 端 OpenCL / Hexagon V75 NPU / KleidiAI 部署与本机服务配置见独立仓库 `fold6-headless-server`。
 
 ### 常用运维与一键恢复原厂
 
@@ -88,7 +134,7 @@ ssh root@<音箱IP> /data/xiaoai-zig/init_lx06.sh restore   # 一键停用并恢
 
 ---
 
-## 三、为啥这么设计（架构决策拆解）
+## 四、为啥这么设计（架构决策拆解）
 
 ### 1. 为什么用纯 Zig 零依赖重写，而不是沿用 C++/Python/Go？
 LX06 硬件资源非常紧凑：**115 MiB 内存（原生小爱占用后仅余 ~51 MiB）+ 13.4 MiB `/data` UBIFS 闪存（仅余 ~9 MiB）**，且系统是 **64 位 aarch64 内核 + 32 位 ARMv7 glibc 2.25 老旧用户态**。
@@ -128,15 +174,17 @@ LX06 硬件资源非常紧凑：**115 MiB 内存（原生小爱占用后仅余 ~
 
 ---
 
-## 四、从源码构建（开发者）
+## 五、从源码构建（开发者）
+
+### 端侧 `xiaoai-zig`
 
 需要 **Zig `0.17.1`**（模型权重导出可选 Python 3 + `onnx`/`onnxruntime`）：
 
 ```bash
-# 运行全部 60 项宿主机单元测试（含黄金向量、WAV 端到端唤醒、DSP、声纹与网页测试）
+# 运行全部宿主机单元测试（含黄金向量、WAV 端到端唤醒、DSP、声纹与网页测试）
 zig build test
 
-# 构建主力目标（aarch64-linux-musl + cortex_a53, ReleaseSmall + strip）并审计 <= 500 KB 红线
+# 构建主力目标（aarch64-linux-musl + cortex_a53, ReleaseSmall + strip）并审计 < 512,000 B 红线
 zig build && zig build size-check
 
 # 构建 32 位回退目标
@@ -146,34 +194,60 @@ zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a53 -p zig-out-arm32
 ./scripts/build_release.sh
 ```
 
+### 服务端 `server-go`
+
+需要 **Go**（见 [server-go/go.mod](server-go/go.mod)）：
+
+```bash
+cd server-go
+go test ./...
+go vet ./...
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o build/server-go-arm64 ./cmd/server
+```
+
 ### 仓库目录结构
 
 ```text
-├── build.zig / build.zig.zon      # Zig 0.17.1 双目标构建与 500KB size-check 门禁
-├── config.ini.example             # 完整配置模板（豆包 O2 / open-xiaoai / 声纹 / 网页 / 唤醒词）
+├── build.zig / build.zig.zon      # Zig 0.17.1 双目标构建与 size-check 门禁
+├── config.ini.example             # LX06 配置模板（open-xiaoai / 豆包 O2 / 声纹 / 网页 / 唤醒词）
 ├── docs/
 │   ├── FIRMWARE_PATCH.md          # LX06 1.94.41 安全打补丁与刷机全流程指南
 │   └── audit/                     # 协议、DSP 与 Zipformer ONNX 图逐节点审计文档
 ├── scripts/
 │   ├── build_release.sh           # 发布构建与双体积门禁脚本
-│   ├── init_lx06.sh               # BusyBox ash 三级探测与看护脚本（start/stop/status/restore）
+│   ├── init_lx06.sh               # BusyBox ash 看护与 tmpfs 30 分钟日志轮转（start/stop/status/restore）
 │   └── patch_lx06_firmware.sh     # LX06 原厂 SquashFS 最小化打补丁与重打包脚本
+├── server-go/
+│   ├── cmd/server/                # 服务端入口与模块装配
+│   ├── internal/
+│   │   ├── admin/                 # /admin/ 嵌入式网页台（VAD/防抢切/容错词热配置、记忆、会话、TTS 测试）
+│   │   ├── agent/                 # 流式清洗（StreamSanitizer / CoT 与虚假承诺拦截）、提醒调度、联网搜索
+│   │   ├── device/                # 设备会话、RPC、AISpeaking 引用计数、wait cue 预缓存播放
+│   │   ├── einoagent/             # CloudWeGo Eino 智能体内核、SkillPlugin、soul.md、压缩与外部技能加载
+│   │   ├── gateway/               # WebSocket 网关、鉴权、ConfigManager 热重载
+│   │   ├── httpx/                 # HTTP 客户端封装
+│   │   ├── memory/                # SQLite + FTS5 说话人记忆与历史存储
+│   │   ├── music/                 # 本地索引、LX 在线搜索、多候选「换一首」、断点续播、HTTP 文件服务
+│   │   ├── provider/              # LLM / PCM TTS 抽象与 OpenAI 兼容实现
+│   │   └── skill/                 # ASR VAD（未说完合并/防偷听）、Layer-0 音乐反射、ChatSkill 编排
+│   └── skills/device_health/      # 热插拔外部 JSON-Lines 技能示例
 ├── src/
 │   ├── audio/                     # 6 麦采集、Kaiser 降采样、12 向波束/抗电视、SubbandAec/KwsAgc
 │   ├── kws/                       # FFT、Fbank、XZW1/XGF1 解释器、Zipformer、RNN-T/AC、96 维声纹
 │   ├── client/                    # 豆包 O2 (纯 Zig TLS 1.3)、open-xiaoai WS/RPC、共存路由器
 │   ├── system/lx06.zig            # aplay 队列、ubus LED、/tmp/log/messages 30ms 监听、Linux 4.9 兼容
-│   ├── web.zig                    # 内置局域网 HTTP/1.1 控制台（实时监控/声纹录制/配置热重载）
+│   ├── web.zig                    # 内置局域网 HTTP/1.1 控制台（实时监控/声纹录制/远场调参/热重载）
 │   ├── config.zig                 # 零分配 INI 解析、校验与序列化
 │   └── main.zig                   # 主循环与内置 --unxz 入口
-└── tools/                         # 离线 ONNX 图审计、XZW1 权重导出、XGF1 平坦图与黄金向量脚本
+└── tools/                         # MNN OpenCL ASR 服务、离线 ONNX 审计与模型导出脚本
 ```
 
 ---
 
-## 五、致谢与协议
+## 六、致谢与协议
 
 本项目融合与参考了以下优秀开源项目的协议逆向与声学工程实践，特此致谢：
+- [CloudWeGo Eino](https://github.com/cloudwego/eino)（`server-go` 流式 ReAct 智能体内核）
 - [idootop/open-xiaoai](https://github.com/idootop/open-xiaoai) & `cxjava/open-xiaoai`（LX06 补丁思路与多服务端 WebSocket/RPC 协议）
 - `dudulabubu/lx06-xiaomi-doubao` & `rolazd/xiaoai-doubao`（LX06 6 麦阵列坐标、`ch7` 真回采与豆包 O2 实时语音协议）
 - [k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) & [csukuangfj/kaldi-native-fbank](https://github.com/csukuangfj/kaldi-native-fbank)（Zipformer KWS 模型与 Kaldi Fbank 前端）
