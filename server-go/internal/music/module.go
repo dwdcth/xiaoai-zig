@@ -545,6 +545,13 @@ func playbackModeName(mode PlaybackMode) string {
 	}
 }
 
+// SetAISpeakingChecker 注入 AI 对话播报状态检测函数（透传给 Player 抑制误切歌）。
+func (m *Module) SetAISpeakingChecker(fn func() bool) {
+	if p := m.getPlayer(); p != nil {
+		p.SetAISpeakingChecker(fn)
+	}
+}
+
 // OnEvent 处理事件，返回 true 表示已处理（父模块可跳过 AI）
 func (m *Module) OnEvent(eventName string, data *json.RawMessage) bool {
 	if m == nil || !m.config.Enabled || m.getPlayer() == nil {
@@ -705,6 +712,16 @@ func (m *Module) classifyInstruction(text, normalized string) func() {
 		return func() {
 			log.Printf("🎯 [music] 命中 play_keywords: 提取关键词=%q", keyword)
 			m.handlePlay(keyword)
+		}
+	}
+	// 省略"播放"前缀的选集指令（如「神奇校车，第一集」）：仅在本地曲库确有对应系列与集数时拦截。
+	if m.indexer != nil {
+		intent := ParsePlayIntent(text)
+		if intent.SeriesName != "" && intent.Episode > 0 && len(m.indexer.SearchEpisode(intent.SeriesName, intent.Episode, 1)) > 0 {
+			return func() {
+				log.Printf("🎯 [music] 命中无前缀选集指令: series=%q episode=%d", intent.SeriesName, intent.Episode)
+				m.playIntent(intent, false)
+			}
 		}
 	}
 	return nil

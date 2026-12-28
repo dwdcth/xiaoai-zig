@@ -130,9 +130,16 @@ type ASRConfig struct {
 	SpeakerID           string  `yaml:"speaker_id,omitempty" json:"speaker_id,omitempty"`
 	WakeWindowSec       int     `yaml:"wake_window_sec" json:"wake_window_sec"`
 	KwsSuppressMs       int     `yaml:"kws_suppress_ms" json:"kws_suppress_ms"`
-	BargeInEnabled      bool    `yaml:"barge_in_enabled" json:"barge_in_enabled"`
-	BargeInRMSThreshold float64 `yaml:"barge_in_rms_threshold" json:"barge_in_rms_threshold"`
-	BargeInMinSpeechMs  int     `yaml:"barge_in_min_speech_ms" json:"barge_in_min_speech_ms"`
+	BargeInEnabled             bool    `yaml:"barge_in_enabled" json:"barge_in_enabled"`
+	BargeInRMSThreshold        float64 `yaml:"barge_in_rms_threshold" json:"barge_in_rms_threshold"`
+	BargeInMinSpeechMs         int     `yaml:"barge_in_min_speech_ms" json:"barge_in_min_speech_ms"`
+	IgnoreFirmwareInstructions *bool   `yaml:"ignore_firmware_instructions,omitempty" json:"ignore_firmware_instructions,omitempty"`
+}
+
+// ShouldIgnoreFirmwareInstructions reports whether non-"asr" firmware instruction.log events
+// should be dropped when ASR is enabled (defaults to true).
+func (c ASRConfig) ShouldIgnoreFirmwareInstructions() bool {
+	return c.IgnoreFirmwareInstructions == nil || *c.IgnoreFirmwareInstructions
 }
 
 // WeatherConfig configures the demo Weather plugin skill.
@@ -171,8 +178,12 @@ type AgentConfig struct {
 }
 
 // TTSConfig configures an OpenAI-compatible streaming 24kHz mono PCM TTS endpoint (e.g. Fold6 GPU Kokoro).
+// Mode:
+//   - "local" (or empty default): prefer local PCM TTS, falling back to native tts_play.sh on error;
+//   - "offline_only": use native XiaoAI tts_play.sh normally, switching to local PCM TTS only when offline or native TTS fails.
 type TTSConfig struct {
 	Enabled    bool   `yaml:"enabled" json:"enabled"`
+	Mode       string `yaml:"mode,omitempty" json:"mode,omitempty"`
 	Endpoint   string `yaml:"endpoint" json:"endpoint"`
 	Model      string `yaml:"model" json:"model"`
 	Voice      string `yaml:"voice" json:"voice"`
@@ -257,6 +268,7 @@ func DefaultConfig() *Config {
 		},
 		TTS: TTSConfig{
 			Enabled:    false,
+			Mode:       "local",
 			Endpoint:   "http://127.0.0.1:18091/v1/audio/speech",
 			Model:      "kokoro",
 			Voice:      "zf_xiaobei",

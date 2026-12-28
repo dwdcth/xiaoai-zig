@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 type preparedPart struct {
@@ -80,6 +81,21 @@ func (i *Indexer) Search(keyword string, maxResults int) []IndexedSong {
 			matched = append(matched, scoredIdx{idx: int32(idx), score: int32(best)})
 		}
 	}
+	if len(matched) == 0 {
+		// 容错回退：>=3 个汉字时允许顺序字符重叠匹配（如「神奇校生」->「神奇校车」），避免白等外部 LX。
+		for pi := range prepared {
+			pq := &prepared[pi]
+			if !hasAtLeastNHan(pq.compact, 3) {
+				continue
+			}
+			for idx := range i.songs {
+				s := &i.songs[idx]
+				if sc := orderedHanOverlapScore(*s, pq.compact); sc > 0 {
+					matched = append(matched, scoredIdx{idx: int32(idx), score: int32(sc)})
+				}
+			}
+		}
+	}
 	sort.SliceStable(matched, func(a, b int) bool {
 		if matched[a].score != matched[b].score {
 			return matched[a].score > matched[b].score
@@ -140,6 +156,21 @@ func (i *Indexer) SearchSimilar(keyword string, maxResults int) []IndexedSong {
 		}
 		if best > 0 {
 			matched = append(matched, scoredIdx{idx: int32(idx), score: int32(best)})
+		}
+	}
+	if len(matched) == 0 {
+		// 容错回退：>=3 个汉字时允许顺序字符重叠匹配（如「神奇校生」->「神奇校车」），避免白等外部 LX。
+		for pi := range prepared {
+			pq := &prepared[pi]
+			if !hasAtLeastNHan(pq.compact, 3) {
+				continue
+			}
+			for idx := range i.songs {
+				s := &i.songs[idx]
+				if sc := orderedHanOverlapScore(*s, pq.compact); sc > 0 {
+					matched = append(matched, scoredIdx{idx: int32(idx), score: int32(sc)})
+				}
+			}
 		}
 	}
 	sort.SliceStable(matched, func(a, b int) bool {
@@ -472,6 +503,73 @@ func similarScorePrepared(s IndexedSong, q *preparedQuery) int {
 	return best
 }
 
+func extractHanRunes(s string) []rune {
+	var out []rune
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func hasAtLeastNHan(s string, n int) bool {
+	c := 0
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			c++
+			if c >= n {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// orderedHanSubseqCount returns the maximum number of runes from query that appear in order in target.
+func orderedHanSubseqCount(query, target []rune) int {
+	if len(query) == 0 || len(target) == 0 {
+		return 0
+	}
+	// Longest common subsequence length (small Han titles only; O(len(q)*len(t))).
+	dp := make([]int, len(target)+1)
+	for _, qr := range query {
+		prev := 0
+		for j, tr := range target {
+			cur := dp[j+1]
+			if qr == tr {
+				dp[j+1] = prev + 1
+			} else if dp[j] > dp[j+1] {
+				dp[j+1] = dp[j]
+			}
+			prev = cur
+		}
+	}
+	return dp[len(target)]
+}
+
+func orderedHanOverlapScore(s IndexedSong, queryCompact string) int {
+	qh := extractHanRunes(queryCompact)
+	if len(qh) < 3 {
+		return 0
+	}
+	need := len(qh) - 1
+	best := 0
+	for _, cand := range []string{s.TitleLower, s.NameLower} {
+		th := extractHanRunes(cand)
+		if len(th) < need {
+			continue
+		}
+		lcs := orderedHanSubseqCount(qh, th)
+		if lcs >= need {
+			if sc := 120 + lcs*10; sc > best {
+				best = sc
+			}
+		}
+	}
+	return best
+}
+
 func allPreparedPartsMatch(parts []preparedPart, fields []string) bool {
 	if len(parts) == 0 {
 		return false
@@ -602,6 +700,13 @@ func (i *Indexer) SearchEpisode(seriesName string, episode int, maxResults int) 
 		for _, s := range songs {
 			if containsAny(s, resolvedName) {
 				matched = append(matched, s)
+			}
+		}
+		if len(matched) == 0 && hasAtLeastNHan(resolvedName, 3) {
+			for _, s := range songs {
+				if orderedHanOverlapScore(s, resolvedName) > 0 {
+					matched = append(matched, s)
+				}
 			}
 		}
 	}

@@ -46,9 +46,10 @@ type AgentProvider struct {
 	modelLabel     string
 	nowFunc        func() time.Time
 
-	coolMu       sync.Mutex
-	primaryCool  time.Time
-	failoverCool time.Duration
+	coolMu           sync.Mutex
+	primaryCool      time.Time
+	failoverCool     time.Duration
+	lastUsedFallback bool
 }
 
 // NewAgentProvider constructs an in-process AgentProvider implementing provider.LLMProvider.
@@ -129,13 +130,29 @@ func (a *AgentProvider) isPrimaryCooling() bool {
 func (a *AgentProvider) markPrimaryFailure() {
 	a.coolMu.Lock()
 	a.primaryCool = a.nowFunc().Add(a.failoverCool)
+	a.lastUsedFallback = true
 	a.coolMu.Unlock()
 }
 
 func (a *AgentProvider) clearPrimaryCooldown() {
 	a.coolMu.Lock()
 	a.primaryCool = time.Time{}
+	a.lastUsedFallback = false
 	a.coolMu.Unlock()
+}
+
+// IsOfflineFallback reports whether primary is cooling down or the most recent request
+// routed through the local fallback LLM (e.g. Hexagon NPU :18093).
+func (a *AgentProvider) IsOfflineFallback() bool {
+	if a == nil || a.fallback == nil {
+		return false
+	}
+	a.coolMu.Lock()
+	defer a.coolMu.Unlock()
+	if !a.primaryCool.IsZero() && a.nowFunc().Before(a.primaryCool) {
+		return true
+	}
+	return a.lastUsedFallback
 }
 
 // StreamChat runs the fast-path reminder check, then drives the streaming ReAct loop in a background goroutine.

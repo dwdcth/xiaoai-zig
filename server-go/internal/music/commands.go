@@ -139,7 +139,8 @@ var clearDefaultStoryKeywords = []string{"清除默认故事", "取消默认故�
 // 这里有意去掉了"裸数字"的兼容。之前的正则把 `集|回` 设成可选，会把"播放周杰伦88"
 // 解析为 series="周杰伦" episode=88，触发 SearchEpisode 走故事检索分支，普通歌手名带
 // 数字的关键词全部失配。如果用户明确想播某集，加上"集"/"回"即可。
-var episodeRegex = regexp.MustCompile(`(?:第)?([0-9零〇一二三四五六七八九十百千两]+)[集回]`)
+// episodeRegex 兼容显式集数标记：集/回/首/讲/章（如 第11集、第一集、神奇校车，第一讲）。
+var episodeRegex = regexp.MustCompile(`(?:第)?([0-9零〇一二三四五六七八九十百千两]+)[集回首讲章]`)
 
 // artistIntentRegex 识别"XX的歌"：周杰伦的歌、周杰伦的歌曲、歌手周杰伦的音乐、一些周杰伦的歌吧。
 // 只认"歌/歌曲/音乐"，"XX的故事"之类不会误命中。

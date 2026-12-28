@@ -914,3 +914,171 @@ func TestChatSkillPCMTTSStreamAndFallback(t *testing.T) {
 		t.Fatalf("expected sentBytes re-anchored to 1920 after underrun, got %d", p.sentBytes)
 	}
 }
+
+type fakeOfflineLLM struct {
+	fakeLLM
+	offline bool
+}
+
+func (f *fakeOfflineLLM) IsOfflineFallback() bool { return f.offline }
+
+func TestChatSkillOfflineOnlyModeFailoverAndRecovery(t *testing.T) {
+	cfg := gateway.DefaultConfig()
+	cfg.CallAIKeywords = []string{}
+	cfg.ReplyPrefix = ""
+	cfg.TTS.Enabled = true
+	cfg.TTS.Mode = "offline_only"
+
+	// Mock WS session so local PCM StartPlay/SendPlayStream/StopPlay AND run_shell responses are controllable.
+	var mu sync.Mutex
+	var wsCmds []string
+	var wsSpoken []string
+	var wsBinBytes int
+	failNative := false
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			typ, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if typ == websocket.MessageBinary {
+				mu.Lock()
+				wsBinBytes += len(data)
+				mu.Unlock()
+				continue
+			}
+			msg, err := gateway.ParseTextMessage(data)
+			if err != nil || msg.Request == nil {
+				continue
+			}
+			mu.Lock()
+			wsCmds = append(wsCmds, msg.Request.Command)
+			fn := failNative
+			if msg.Request.Command == "run_shell" && msg.Request.Payload != nil {
+				var script string
+				_ = json.Unmarshal(*msg.Request.Payload, &script)
+				wsSpoken = append(wsSpoken, script)
+			}
+			mu.Unlock()
+
+			var resp gateway.Response
+			if msg.Request.Command == "run_shell" {
+				if fn {
+					// Simulate real LX06 offline tts_play.sh exiting 0 without /tmp/ path!
+					raw := json.RawMessage(`{"stdout":"","stderr":"Failed to parse message data\nmiplayer: option requires an argument -- 'f'","exit_code":0}`)
+					resp = gateway.Response{ID: msg.Request.ID, Data: &raw}
+				} else {
+					raw := json.RawMessage(`{"stdout":"/tmp/tts/tts_1.mp3","stderr":"event(EndReached) is posted","exit_code":1}`)
+					resp = gateway.Response{ID: msg.Request.ID, Data: &raw}
+				}
+			} else {
+				resp = gateway.SuccessResponse()
+				resp.ID = msg.Request.ID
+			}
+			raw, _ := gateway.MarshalResponse(resp)
+			_ = conn.Write(r.Context(), websocket.MessageText, raw)
+		}
+	}))
+	defer wsSrv.Close()
+
+	clientConn, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(wsSrv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	defer clientConn.CloseNow()
+	rpc := gateway.NewRPC()
+	handlers := gateway.NewMessageHandlers(rpc)
+	defer handlers.Close()
+	mgr := gateway.NewMessageManager(rpc, handlers)
+	mgr.Init(clientConn)
+	go func() { _ = mgr.ProcessMessages() }()
+	sess := device.NewSession(mgr)
+	sess.Attach()
+
+	now := time.Date(2026, 12, 28, 12, 30, 0, 0, time.UTC)
+	var synthTexts []string
+	llm := &fakeOfflineLLM{fakeLLM: fakeLLM{chunks: []string{"今天天气真不错，", "适合出门散步。"}}, offline: false}
+	chat := NewChatSkill(cfg, llm, "m")
+	chat.nowFunc = func() time.Time { return now }
+	chat.SetPCMTTS(&fakePCMTTS{
+		fn: func(ctx context.Context, text string, onPCM func([]byte) error) error {
+			synthTexts = append(synthTexts, text)
+			return onPCM(make([]byte, 1920))
+		},
+	})
+
+	// 1) Online: uses native tts_play.sh as a FULL sentence (no comma split), 0 local PCM calls.
+	if err := chat.HandleText(context.Background(), sess, "天气怎样"); err != nil {
+		t.Fatalf("online turn: %v", err)
+	}
+	mu.Lock()
+	if len(wsSpoken) != 1 || wsSpoken[0] != "/usr/sbin/tts_play.sh '今天天气真不错，适合出门散步。'" || len(synthTexts) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected single native tts_play.sh in online mode, spoken=%v pcm=%v", wsSpoken, synthTexts)
+	}
+	wsSpoken = nil
+	wsBinBytes = 0
+	failNative = true
+	mu.Unlock()
+
+	// 2) Native fails offline (exit=0, no /tmp/) -> replays exact sentence via local PCM (0 dropped sentence) + cools 45s.
+	if err := chat.HandleText(context.Background(), sess, "再说一遍"); err != nil {
+		t.Fatalf("native-fail turn: %v", err)
+	}
+	mu.Lock()
+	if len(synthTexts) != 1 || synthTexts[0] != "今天天气真不错，适合出门散步。" || wsBinBytes == 0 {
+		mu.Unlock()
+		t.Fatalf("expected zero-drop local PCM replay on native failure, pcm=%v bin=%d", synthTexts, wsBinBytes)
+	}
+	if !chat.isNativeTTSCooling() {
+		mu.Unlock()
+		t.Fatal("expected native TTS cooldown active after failure")
+	}
+	wsSpoken = nil
+	synthTexts = nil
+	mu.Unlock()
+
+	// 3) During 45s cooldown -> skips native tts_play.sh completely and uses local PCM.
+	if err := chat.HandleText(context.Background(), sess, "冷却期测试"); err != nil {
+		t.Fatalf("cooldown turn: %v", err)
+	}
+	mu.Lock()
+	if len(wsSpoken) != 0 || len(synthTexts) == 0 {
+		mu.Unlock()
+		t.Fatalf("expected local PCM only during cooldown, spoken=%v pcm=%v", wsSpoken, synthTexts)
+	}
+	failNative = false
+	synthTexts = nil
+	mu.Unlock()
+
+	// 4) After cooldown expires -> automatically recovers back to native tts_play.sh!
+	now = now.Add(46 * time.Second)
+	if err := chat.HandleText(context.Background(), sess, "恢复测试"); err != nil {
+		t.Fatalf("recovery turn: %v", err)
+	}
+	mu.Lock()
+	if len(wsSpoken) != 1 || len(synthTexts) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected automatic recovery to native tts_play.sh, spoken=%v pcm=%v", wsSpoken, synthTexts)
+	}
+	wsSpoken = nil
+	mu.Unlock()
+
+	// 5) When AgentProvider is in offline fallback -> 0-wait straight to local PCM (0 native calls).
+	llm.offline = true
+	if err := chat.HandleText(context.Background(), sess, "离线兜底"); err != nil {
+		t.Fatalf("offline llm turn: %v", err)
+	}
+	mu.Lock()
+	if len(wsSpoken) != 0 || len(synthTexts) == 0 {
+		mu.Unlock()
+		t.Fatalf("expected instant local PCM when LLM is in offline fallback, spoken=%v pcm=%v", wsSpoken, synthTexts)
+	}
+	mu.Unlock()
+}

@@ -88,6 +88,9 @@ pub const OxRuntime = struct {
     backoff_cap_ms: u32 = 30_000,
     /// watcher/playing 轮询节律（测试可调小）
     watcher_poll_ms: u64 = WATCHER_POLL_MS,
+    /// 日志监听路径（真机默认 /tmp/mico_aivs_lab/instruction.log 与 /tmp/open-xiaoai/kws.log）
+    instr_log_path: []const u8 = "/tmp/mico_aivs_lab/instruction.log",
+    kws_log_path: []const u8 = "/tmp/open-xiaoai/kws.log",
 
     // ---- 命令（主循环 → ox 线程；原子标志）----
     connect_requested: std.atomic.Value(bool) = .init(false),
@@ -320,11 +323,11 @@ pub const OxRuntime = struct {
         // watcher 三件套（kws.log 唤醒 / instruction.log 最终识别 / playing 边沿）
         const kws_mon = self.gpa.create(ox_watcher.KwsLogMonitor) catch return;
         defer self.gpa.destroy(kws_mon);
-        kws_mon.* = ox_watcher.KwsLogMonitor.init("/tmp/open-xiaoai/kws.log");
+        kws_mon.* = ox_watcher.KwsLogMonitor.init(self.kws_log_path);
 
         const instr_mon = self.gpa.create(ox_watcher.InstructionMonitor) catch return;
         defer self.gpa.destroy(instr_mon);
-        instr_mon.initInPlace("/tmp/mico_aivs_lab/instruction.log", self.gpa);
+        instr_mon.initInPlace(self.instr_log_path, self.gpa);
 
         const playing_mon = self.gpa.create(ox_media.PlayingMonitor) catch return;
         defer self.gpa.destroy(playing_mon);
@@ -404,6 +407,11 @@ pub const OxRuntime = struct {
 
             // ---- D) 未连接：拨号（退避重连）或空转等待 ----
             if (!conn.connected()) {
+                // 断连期持续按 watcher_poll_ms 排空原生小爱历史日志，避免唤醒建连瞬间回放串台
+                if (t_now -| last_watcher_ms >= self.watcher_poll_ms) {
+                    last_watcher_ms = t_now;
+                    drainLogMonitors(io, kws_mon, instr_mon);
+                }
                 if (!auto_reconnect or url_n == 0) {
                     sleepBreakable(self, 20);
                     continue;
@@ -417,6 +425,8 @@ pub const OxRuntime = struct {
                     continue;
                 };
                 driver.markConnected();
+                // 建连瞬间再次排空，杜绝最后一次空转轮询与建连之间的残留行被回放
+                drainLogMonitors(io, kws_mon, instr_mon);
                 self.bump(io, .reconnect, 1);
                 self.setViewConnected(io, true);
                 self.setViewUrl(io, url);
@@ -446,8 +456,6 @@ pub const OxRuntime = struct {
             if (ev) |e| {
                 switch (e) {
                     .stream => |s| {
-                        log.print("[ox] <- Stream tag={s} {d}B\n", .{ s.tag, s.bytes.len });
-
                         if (std.mem.eql(u8, s.tag, "play")) {
                             const n = self.play_ring.write(s.bytes);
                             if (n < s.bytes.len) self.bump(io, .play_drop, s.bytes.len - n);
@@ -590,17 +598,14 @@ pub const OxRuntime = struct {
                 // audit §4.3「每 200ms 跑 mphelper mute_stat，只在变化时上报」）；
                 // 持续走 Bridge 异步探测，不阻塞 ox 线程；宿主机无 mphelper
                 // （exit_code=127）时退避 30s 避免空转 fork（Echo P2-2）
-                const pl = self.playing_local.load(.acquire);
+                // playing 变化边沿：playing_mon 仅跟踪系统 mediaplayer 的 mute_stat 与唤醒暂停，
+                // 不再将 AI 本地 aplay（playing_local）伪装为系统 Playing/Idle，避免冲毁 MusicPlayer 暂停队列。
                 var probe_buf: [64]u8 = undefined;
                 var obs_in: ?[]const u8 = null;
                 if (self.local_pause_pending.swap(false, .acq_rel)) {
                     bridge.system_pause_pending = false;
                     last_mute_poll_ms = t_now;
                     if (playing_mon.state() == .Playing) obs_in = "2";
-                } else if (pl) {
-                    obs_in = "1";
-                    mute_poll_backoff_ms = self.watcher_poll_ms;
-                    bridge.system_pause_pending = false;
                 } else if (self.exec_shell and conn.connected()) {
                     if (bridge.takeMuteStatResult(&probe_buf)) |mr| {
                         mute_poll_backoff_ms = if (mr.exit_code == 127) 30_000 else self.watcher_poll_ms;
@@ -777,6 +782,11 @@ fn sleepBreakable(rt: *OxRuntime, total_ms: u32) void {
 /// ox 线程读会与 readPlayPcm 竞争 head），且主循环每 tick 无条件排空该环
 /// （play_active=false 后 writePcmS16 因代际失效自然丢弃），旧数据在一个
 /// 主循环周期内自然消亡。
+fn drainLogMonitors(io: std.Io, kws_mon: *ox_watcher.KwsLogMonitor, instr_mon: *ox_watcher.InstructionMonitor) void {
+    while (kws_mon.poll(io)) |_| {}
+    while (instr_mon.poll(io)) |_| {}
+}
+
 fn resetSessionState(
     rt: *OxRuntime,
     bridge: *ox_rpc.Bridge,
@@ -1257,4 +1267,39 @@ test "notifyLocalKws 建连后立即向服务端发送 kws 事件" {
 
     try std_testing.expect(m.fail == null);
     try std_testing.expect(m.got_kws_event);
+}
+
+test "drainLogMonitors 断连期排空历史 instruction.log 不回放且保留后续新行" {
+    const io = std_testing.io;
+    const gpa = std_testing.allocator;
+    const instr_path = "/tmp/ox_rt_drain_instr_test.log";
+    const kws_path = "/tmp/ox_rt_drain_kws_test.log";
+    defer std.Io.Dir.cwd().deleteFile(io, instr_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, kws_path) catch {};
+
+    const stale_line = "{\"header\":{\"namespace\":\"SpeechRecognizer\",\"name\":\"RecognizeResult\"},\"payload\":{\"is_final\":true,\"results\":[{\"text\":\"几点了\"}]}}\n";
+    const fresh_line = "{\"header\":{\"namespace\":\"SpeechRecognizer\",\"name\":\"RecognizeResult\"},\"payload\":{\"is_final\":true,\"results\":[{\"text\":\"讲个笑话\"}]}}\n";
+
+    {
+        var f = try std.Io.Dir.cwd().createFile(io, instr_path, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, stale_line);
+    }
+    var kws_mon = ox_watcher.KwsLogMonitor.init(kws_path);
+    const instr_mon = try gpa.create(ox_watcher.InstructionMonitor);
+    defer gpa.destroy(instr_mon);
+    instr_mon.initInPlace(instr_path, gpa);
+
+    // 模拟断连期与建连瞬间排空：历史「几点了」必须全部丢弃
+    drainLogMonitors(io, &kws_mon, instr_mon);
+    try std_testing.expect(instr_mon.poll(io) == null);
+
+    // 建连后新写入的「讲个笑话」应正常投递
+    {
+        var f = try std.Io.Dir.cwd().openFile(io, instr_path, .{ .mode = .write_only });
+        defer f.close(io);
+        try f.writePositionalAll(io, fresh_line, stale_line.len);
+    }
+    const next_line = instr_mon.poll(io) orelse return error.ExpectedFreshInstruction;
+    try std_testing.expect(std.mem.indexOf(u8, next_line, "讲个笑话") != null);
 }

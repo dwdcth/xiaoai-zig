@@ -89,6 +89,20 @@ func main() {
 	asrSkill := skill.NewASRSkill(cfg.ASR, cfg.Proxy, nil)
 
 	router := skill.NewRouter(asrSkill, musicSkill, weatherSkill, chatSkill)
+	router.SetConfigGetter(cfgMgr.Config)
+	asrSkill.SetControlChecker(func(text string) bool {
+		c := cfgMgr.Config()
+		dec, _ := c.DecideInstruction(text)
+		if dec == gateway.InstructionDecisionInterruptOnly || dec == gateway.InstructionDecisionExit {
+			return true
+		}
+		if strings.Contains(text, "播放") || strings.Contains(text, "声音") || strings.Contains(text, "音量") ||
+			strings.Contains(text, "暂停") || strings.Contains(text, "继续") || strings.Contains(text, "下一首") ||
+			strings.Contains(text, "上一首") || strings.Contains(text, "停止") {
+			return true
+		}
+		return false
+	})
 	asrSkill.SetDispatcher(router.DispatchEvent)
 	asrSkill.SetBargeInHandler(chatSkill.InterruptAsync)
 	chatSkill.SetOnReplyFinished(asrSkill.ExtendWakeWindow)

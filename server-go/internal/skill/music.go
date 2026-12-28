@@ -71,6 +71,7 @@ func NewMusicSkill(cfg music.MusicConfig, sess *device.Session) *MusicSkill {
 		mod := music.New(&cfg)
 		if sess != nil {
 			mod.SetDevice(sessionDeviceAdapter{sess: sess})
+			mod.SetAISpeakingChecker(sess.AISpeaking)
 		}
 		s.mod = mod
 	}
@@ -194,6 +195,7 @@ func (s *MusicSkill) ReloadMusicConfig(cfg music.MusicConfig) error {
 		nextMod = music.New(&cfg)
 		if sess != nil {
 			nextMod.SetDevice(sessionDeviceAdapter{sess: sess})
+			nextMod.SetAISpeakingChecker(sess.AISpeaking)
 		}
 		if host != "" {
 			nextMod.SetBaseURLForConnection(host)
@@ -266,6 +268,7 @@ func (s *MusicSkill) OnEvent(_ context.Context, sess *device.Session, event gate
 		s.sess = sess
 		if s.mod != nil {
 			s.mod.SetDevice(sessionDeviceAdapter{sess: sess})
+			s.mod.SetAISpeakingChecker(sess.AISpeaking)
 		}
 	}
 	mod := s.mod

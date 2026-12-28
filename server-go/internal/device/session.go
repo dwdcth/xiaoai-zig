@@ -386,10 +386,43 @@ func (s *Session) PlayTTSWithTimeout(text string, timeoutMs uint64) error {
 }
 
 // PlayTTSContext speaks text synchronously, cancelling the wait if ctx is cancelled.
+// Validates /usr/sbin/tts_play.sh output because LX06 firmware ignores missing audio path
+// (e.g. offline mibrain failure) and exits 0 after printing "miplayer: option requires an argument".
 func (s *Session) PlayTTSContext(ctx context.Context, text string, timeoutMs uint64) error {
 	script := fmt.Sprintf("/usr/sbin/tts_play.sh '%s'", shellEscapeSingle(text))
-	_, err := s.RunShellContext(ctx, script, timeoutMs)
-	return err
+	res, err := s.RunShellContext(ctx, script, timeoutMs)
+	if err != nil {
+		return err
+	}
+	if res == nil || (res.Stdout == "" && res.Stderr == "" && res.ExitCode == 0) {
+		return nil
+	}
+	if strings.Contains(res.Stderr, "Failed to parse message data") ||
+		strings.Contains(res.Stderr, "option requires an argument") {
+		return fmt.Errorf("native tts unavailable: %s", firstMeaningfulTTSErr(res.Stderr))
+	}
+	if !strings.Contains(res.Stdout, "/tmp/") && !strings.Contains(res.Stderr, "EndReached") {
+		msg := firstMeaningfulTTSErr(res.Stderr)
+		if msg == "" {
+			msg = fmt.Sprintf("exit=%d stdout=%q", res.ExitCode, strings.TrimSpace(res.Stdout))
+		}
+		return fmt.Errorf("native tts failed: %s", msg)
+	}
+	return nil
+}
+
+func firstMeaningfulTTSErr(stderr string) string {
+	for _, line := range strings.Split(stderr, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.Contains(line, "my_log: not found") || strings.HasPrefix(line, "libmiplayerlite") {
+			continue
+		}
+		if len(line) > 120 {
+			line = line[:120]
+		}
+		return line
+	}
+	return ""
 }
 
 // PlayURL plays an audio URL via miplayer (blocking) or mediaplayer ubus (non-blocking).
@@ -423,11 +456,12 @@ func checkResponseError(resp gateway.Response) error {
 	return nil
 }
 
-// InstructionEvent holds the parsed SpeechRecognizer utterance and optional speaker metadata.
+// InstructionEvent holds the parsed SpeechRecognizer utterance and optional speaker/source metadata.
 type InstructionEvent struct {
 	Text        string
 	SpeakerID   string
 	SpeakerName string
+	Source      string // "asr" for server-side ASRSkill events; empty for firmware instruction.log events
 }
 
 // ParseInstructionText extracts the final SpeechRecognizer text from an instruction event payload.
@@ -446,6 +480,7 @@ func ParseInstructionEvent(data []byte) InstructionEvent {
 		NewLine     string `json:"NewLine"`
 		SpeakerID   string `json:"speaker_id"`
 		SpeakerName string `json:"speaker_name"`
+		Source      string `json:"source"`
 	}
 	if err := json.Unmarshal(data, &wrapper); err != nil {
 		return InstructionEvent{}
@@ -461,6 +496,7 @@ func ParseInstructionEvent(data []byte) InstructionEvent {
 	var msg struct {
 		SpeakerID   string `json:"speaker_id"`
 		SpeakerName string `json:"speaker_name"`
+		Source      string `json:"source"`
 		Header      struct {
 			Namespace string `json:"namespace"`
 			Name      string `json:"name"`
@@ -469,6 +505,7 @@ func ParseInstructionEvent(data []byte) InstructionEvent {
 			IsFinal     bool   `json:"is_final"`
 			SpeakerID   string `json:"speaker_id"`
 			SpeakerName string `json:"speaker_name"`
+			Source      string `json:"source"`
 			Results     []struct {
 				Text string `json:"text"`
 			} `json:"results"`
@@ -493,10 +530,12 @@ func ParseInstructionEvent(data []byte) InstructionEvent {
 		speakerID = "default"
 	}
 	speakerName := firstNonEmptyTrim(wrapper.SpeakerName, msg.Payload.SpeakerName, msg.SpeakerName)
+	source := firstNonEmptyTrim(msg.Payload.Source, msg.Source, wrapper.Source)
 	return InstructionEvent{
 		Text:        text,
 		SpeakerID:   speakerID,
 		SpeakerName: speakerName,
+		Source:      source,
 	}
 }
 

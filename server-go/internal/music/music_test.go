@@ -212,6 +212,47 @@ func TestPlayerDeviceRPCAndFileServer(t *testing.T) {
 	}
 }
 
+func TestFuzzyHanOverlapNoPrefixEpisodeAndAISpeakingSuppress(t *testing.T) {
+	dir := t.TempDir()
+	ep1 := filepath.Join(dir, "神奇校车_第01集.wav")
+	writeTinyWAV(t, ep1, 16000, 3200)
+	cfg := &MusicConfig{Enabled: true, Dirs: []string{dir}}
+	cfg.ApplyDefaults()
+	idx := NewIndexer(cfg)
+	idx.Refresh()
+
+	// 1) Fuzzy ordered Han overlap: "神奇校生" matches "神奇校车" locally (3/4 ordered Han runes).
+	hits := idx.Search("神奇校生", 5)
+	if len(hits) == 0 || !strings.Contains(hits[0].Path, "神奇校车") {
+		t.Fatalf("expected fuzzy match for 神奇校生 -> 神奇校车, got %+v", hits)
+	}
+
+	// 2) Omitted "播放" prefix episode command: "神奇校车，第一集" routes straight to music.
+	m := New(cfg)
+	m.indexer = idx
+	if m.classifyInstruction("神奇校车，第一集", NormalizedForMatch("神奇校车，第一集")) == nil {
+		t.Fatal("expected '神奇校车，第一集' without 播放 prefix to classify as music intent")
+	}
+	if m.classifyInstruction("今天第一集很好看", NormalizedForMatch("今天第一集很好看")) != nil {
+		t.Fatal("expected unrelated sentence containing 第一集 not to be claimed by music")
+	}
+
+	// 3) AI speaking suppresses playing transitions so paused story queue is not cleared.
+	p := NewPlayer(nil, idx, WithDevice(&fakeDevice{}), WithWatchdog(false))
+	p.SetQueue([]SongItem{{Path: ep1, URL: "http://127.0.0.1/1.wav", Episode: 1}})
+	if !p.Pause() || !p.IsPaused() {
+		t.Fatal("expected paused state")
+	}
+	speaking := true
+	p.SetAISpeakingChecker(func() bool { return speaking })
+	p.OnPlayingStatus("Playing")
+	p.OnPlayingStatus("Idle")
+	p.OnPlayingStatus("Idle")
+	if !p.IsPaused() {
+		t.Fatalf("expected paused state preserved during AI speaking, got %v", p.CurrentState())
+	}
+}
+
 func writeTinyWAV(t *testing.T, path string, sampleRate uint32, dataLen uint32) {
 	t.Helper()
 	var buf []byte

@@ -2,6 +2,7 @@ package device
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -28,6 +29,9 @@ func TestSessionRPCProxies(t *testing.T) {
 		switch req.Command {
 		case "run_shell":
 			raw := json.RawMessage(`{"stdout":"hello\n","stderr":"","exit_code":0}`)
+			if req.Payload != nil && strings.Contains(string(*req.Payload), "tts_play.sh") {
+				raw = json.RawMessage(`{"stdout":"/tmp/tts/tts_mock.mp3","stderr":"","exit_code":0}`)
+			}
 			rpc.OnResponse(gateway.Response{ID: req.ID, Data: &raw})
 		default:
 			resp := gateway.SuccessResponse()
@@ -168,7 +172,45 @@ func TestParseInstructionTextBothFormats(t *testing.T) {
 	}
 
 	evDefault := ParseInstructionEvent(rawNewLine)
-	if evDefault.SpeakerID != "default" {
-		t.Fatalf("expected default speaker_id, got %+v", evDefault)
+	if evDefault.SpeakerID != "default" || evDefault.Source != "" {
+		t.Fatalf("expected default speaker_id and empty source, got %+v", evDefault)
+	}
+
+	innerASR := `{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"is_final":true,"source":"asr","results":[{"text":"你好"}]}}`
+	rawASR, _ := json.Marshal(map[string]string{"NewLine": innerASR})
+	if evASR := ParseInstructionEvent(rawASR); evASR.Source != "asr" {
+		t.Fatalf("expected source=asr, got %+v", evASR)
+	}
+}
+
+func TestPlayTTSContextValidatesFirmwareOutput(t *testing.T) {
+	rpc := gateway.NewRPC()
+	handlers := gateway.NewMessageHandlers(rpc)
+	defer handlers.Close()
+	mgr := gateway.NewMessageManager(rpc, handlers)
+	sess := NewSession(mgr)
+
+	var nextResult json.RawMessage
+	rpc.Init(func(req gateway.Request) error {
+		rpc.OnResponse(gateway.Response{ID: req.ID, Data: &nextResult})
+		return nil
+	})
+
+	// Empty stdout/stderr with exit_code=0 (unit test mocks) succeeds.
+	nextResult = json.RawMessage(`{"stdout":"","stderr":"","exit_code":0}`)
+	if err := sess.PlayTTSContext(context.Background(), "测试", 5000); err != nil {
+		t.Fatalf("empty mock should succeed, got %v", err)
+	}
+
+	// Real LX06 offline bug: exit_code=0 with missing audio path MUST return error.
+	nextResult = json.RawMessage(`{"stdout":"","stderr":"Failed to parse message data\nmiplayer: option requires an argument -- 'f'","exit_code":0}`)
+	if err := sess.PlayTTSContext(context.Background(), "测试", 5000); err == nil {
+		t.Fatal("expected error when tts_play.sh prints offline mibrain error even with exit_code=0")
+	}
+
+	// Real LX06 success: exit_code=1 (my_log not found) with /tmp/ path MUST succeed.
+	nextResult = json.RawMessage(`{"stdout":"/tmp/tts/tts_abc.mp3","stderr":"line 1: my_log: not found","exit_code":1}`)
+	if err := sess.PlayTTSContext(context.Background(), "测试", 5000); err != nil {
+		t.Fatalf("real LX06 /tmp/ output should succeed despite exit_code=1, got %v", err)
 	}
 }

@@ -975,7 +975,7 @@ func TestASRSkillExtendWakeWindowSuppressesPostTTSTail(t *testing.T) {
 	loud := makePCMFrame(1280, 4000) // 80ms
 	silent := makePCMFrame(1280, 0)
 
-	// Immediately after AI reply finishes, post-TTS tail frames within 350ms must be dropped.
+	// Immediately after AI reply finishes, post-TTS tail frames within 900ms must be dropped.
 	asr.ExtendWakeWindow()
 	for _, f := range [][]byte{loud, loud, loud, silent, silent, silent} {
 		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
@@ -983,13 +983,13 @@ func TestASRSkillExtendWakeWindowSuppressesPostTTSTail(t *testing.T) {
 	mu.Lock()
 	if asr.inSpeech || len(asr.uttBuf) != 0 {
 		mu.Unlock()
-		t.Fatal("expected loud frames within 350ms of ExtendWakeWindow to be suppressed")
+		t.Fatal("expected loud frames within 900ms of ExtendWakeWindow to be suppressed")
 	}
-	now = now.Add(400 * time.Millisecond)
+	now = now.Add(950 * time.Millisecond)
 	mu.Unlock()
 
-	// After 400ms (> 350ms post-TTS tail window), normal speech must emit.
-	for _, f := range [][]byte{loud, loud, loud, silent, silent, silent} {
+	// After 950ms (> 900ms post-TTS tail window), normal speech (>=280ms follow-up min) must emit.
+	for _, f := range [][]byte{loud, loud, loud, loud, silent, silent, silent} {
 		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
 	}
 	select {
@@ -1098,23 +1098,23 @@ func TestASRSkillCloseWakeWindowStopsListeningUntilNextKws(t *testing.T) {
 }
 
 func TestNormalizeASRPCMBoostsQuietWithoutClippingOrNoiseExplosion(t *testing.T) {
-	// 1. Quiet speech (~0.022 RMS, peak ~0.044) is boosted near 0.14 RMS, capped at 6x.
-	quiet := makePCMFrame(1600, 720) // peak=0.022, rms=0.022
+	// 1. Quiet speech (~0.0275 RMS) is boosted near 0.14 RMS, capped at 3.8x.
+	quiet := makePCMFrame(1600, 900)
 	norm, gain := normalizeASRPCM(quiet)
-	if gain < 5.9 || gain > 6.01 {
-		t.Fatalf("expected gain capped at ~6x for very quiet speech, got %.2fx", gain)
+	if gain < 3.7 || gain > 3.81 {
+		t.Fatalf("expected gain capped at ~3.8x for quiet speech, got %.2fx", gain)
 	}
-	if gotRMS := pcmRMS(norm); gotRMS < 0.12 || gotRMS > 0.15 {
-		t.Fatalf("expected boosted rms ~0.132, got %.4f", gotRMS)
+	if gotRMS := pcmRMS(norm); gotRMS < 0.095 || gotRMS > 0.12 {
+		t.Fatalf("expected boosted rms ~0.104, got %.4f", gotRMS)
 	}
 
-	// 2. High-crest quiet audio (low RMS 0.02, peak 0.25) is capped by peak headroom (0.85/0.25 = 3.4x).
+	// 2. High-crest quiet audio (RMS ~0.019, peak 0.25) is capped by peak headroom (0.85/0.25 = 3.4x).
 	cresty := make([]byte, 3200)
 	binary.LittleEndian.PutUint16(cresty[0:], uint16(8192)) // peak=0.25
 	for i := 1; i < 1600; i++ {
-		v := int16(500)
+		v := int16(600)
 		if i%2 == 1 {
-			v = -500
+			v = -600
 		}
 		binary.LittleEndian.PutUint16(cresty[i*2:], uint16(v))
 	}
@@ -1134,11 +1134,11 @@ func TestNormalizeASRPCMBoostsQuietWithoutClippingOrNoiseExplosion(t *testing.T)
 		t.Fatalf("expected loud audio untouched, got gain=%.2fx", gLoud)
 	}
 
-	// 4. Near-silence floor (amp=40, peak ~0.0012) is untouched (gain=1.0).
-	floor := makePCMFrame(1600, 40)
+	// 4. Low-energy room noise (amp=400, rms~0.012 < 0.015) is untouched (gain=1.0).
+	floor := makePCMFrame(1600, 400)
 	_, gFloor := normalizeASRPCM(floor)
 	if gFloor != 1.0 {
-		t.Fatalf("expected silence floor untouched, got gain=%.2fx", gFloor)
+		t.Fatalf("expected low noise floor untouched, got gain=%.2fx", gFloor)
 	}
 }
 
@@ -1383,3 +1383,75 @@ func TestASRSkillKwsGraceIgnoresStalePlayingStatus(t *testing.T) {
 		t.Fatal("expected playing status to suppress speech after KWS grace window expires")
 	}
 }
+
+func TestASRSkillFollowUpHallucinationFilterAndFirmwareInstructionGate(t *testing.T) {
+	if !isFollowUpNoiseHallucination("表示。", 0.05) {
+		t.Fatal("expected short low-RMS '表示。' filtered in follow-up")
+	}
+	if !isFollowUpNoiseHallucination("听明白有。", 0.072) {
+		t.Fatal("expected hallucination phrase '听明白有。' filtered below rms 0.08")
+	}
+	if !isFollowUpNoiseHallucination("嗯。", 0.04) {
+		t.Fatal("expected '嗯。' filtered")
+	}
+	if isFollowUpNoiseHallucination("今天北京天气怎么样？", 0.045) {
+		t.Fatal("expected real full question NOT filtered")
+	}
+	if isFollowUpNoiseHallucination("好的。", 0.09) {
+		t.Fatal("expected loud short reply NOT filtered")
+	}
+	if !isExemptControlText("暂停。", nil) || !isExemptControlText("退出", nil) {
+		t.Fatal("expected control commands exempt from follow-up filter")
+	}
+
+	cfg := gateway.DefaultConfig()
+	cfg.ASR.Enabled = true
+	var seen []string
+	chat := NewChatSkill(cfg, &fakeLLM{chunks: []string{"回复。"}}, "m")
+	router := NewRouter(chat)
+	router.SetConfigGetter(func() *gateway.Config { return cfg })
+
+	fwRaw := json.RawMessage(`{"NewLine":"{\"header\":{\"namespace\":\"SpeechRecognizer\",\"name\":\"RecognizeResult\"},\"payload\":{\"is_final\":true,\"results\":[{\"text\":\"几点了\"}]}}"}`)
+	asrRaw := json.RawMessage(`{"NewLine":"{\"header\":{\"namespace\":\"SpeechRecognizer\",\"name\":\"RecognizeResult\"},\"payload\":{\"is_final\":true,\"source\":\"asr\",\"results\":[{\"text\":\"你好\"}]}}"}`)
+
+	sess, _, _, _ := newMockSession(t)
+	spy := &spySkill{fn: func(ev gateway.Event) {
+		seen = append(seen, device.ParseInstructionEvent(*ev.Data).Text)
+	}}
+	router.Register(spy)
+
+	if err := router.DispatchEvent(context.Background(), sess, gateway.NewEvent("instruction", &fwRaw)); err != nil {
+		t.Fatalf("DispatchEvent fw: %v", err)
+	}
+	if len(seen) != 0 {
+		t.Fatalf("expected firmware instruction ignored when ASR enabled, got %v", seen)
+	}
+	if err := router.DispatchEvent(context.Background(), sess, gateway.NewEvent("instruction", &asrRaw)); err != nil {
+		t.Fatalf("DispatchEvent asr: %v", err)
+	}
+	if len(seen) != 1 || seen[0] != "你好" {
+		t.Fatalf("expected ASR instruction delivered, got %v", seen)
+	}
+
+	cfg.ASR.Enabled = false
+	if err := router.DispatchEvent(context.Background(), sess, gateway.NewEvent("instruction", &fwRaw)); err != nil {
+		t.Fatalf("DispatchEvent fw (asr disabled): %v", err)
+	}
+	if len(seen) != 2 || seen[1] != "几点了" {
+		t.Fatalf("expected firmware instruction allowed when ASR disabled, got %v", seen)
+	}
+}
+
+type spySkill struct {
+	fn func(ev gateway.Event)
+}
+
+func (s *spySkill) Name() string  { return "spy" }
+func (s *spySkill) Priority() int { return 1 }
+func (s *spySkill) OnEvent(_ context.Context, _ *device.Session, ev gateway.Event) (bool, error) {
+	if ev.Event == "instruction" && s.fn != nil {
+		s.fn(ev)
+	}
+	return true, nil
+}
+func (s *spySkill) Stop() {}

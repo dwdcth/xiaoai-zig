@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"yinxiang/server-go/internal/device"
 	"yinxiang/server-go/internal/gateway"
@@ -99,17 +100,19 @@ type EventDispatcher func(ctx context.Context, sess *device.Session, event gatew
 type BargeInHandler func(sess *device.Session)
 
 type asrJob struct {
-	sess      *device.Session
-	pcm       []byte
-	cfg       gateway.ASRConfig
-	speakerID string
-	peakRMS   float64
+	sess       *device.Session
+	pcm        []byte
+	cfg        gateway.ASRConfig
+	speakerID  string
+	peakRMS    float64
+	inFollowUp bool
 }
 
 type finishResult struct {
 	emit            []byte
 	speakerID       string
 	peakRMS         float64
+	inFollowUp      bool
 	droppedSpeechMs int
 	droppedTotalMs  int
 }
@@ -124,12 +127,14 @@ type ASRSkill struct {
 	proxy      string
 	httpClient *http.Client
 	ownClient  bool
-	dispatch   EventDispatcher
-	onBargeIn  BargeInHandler
-	nowFunc    func() time.Time
+	dispatch     EventDispatcher
+	onBargeIn    BargeInHandler
+	isControlCmd func(string) bool
+	nowFunc      func() time.Time
 
 	vadMu           sync.Mutex
 	inSpeech        bool
+	inFollowUp      bool
 	preRoll         pcmRing
 	uttBuf          []byte
 	speechMs        int
@@ -253,7 +258,15 @@ func (s *ASRSkill) SetBargeInHandler(fn BargeInHandler) {
 	s.mu.Unlock()
 }
 
-const postTTSSuppressDuration = 350 * time.Millisecond
+// SetControlChecker wires a predicate identifying interrupt/exit/music control commands
+// that must never be suppressed by the follow-up low-energy hallucination filter.
+func (s *ASRSkill) SetControlChecker(fn func(string) bool) {
+	s.mu.Lock()
+	s.isControlCmd = fn
+	s.mu.Unlock()
+}
+
+const postTTSSuppressDuration = 900 * time.Millisecond
 
 // ExtendWakeWindow resets buffered VAD state, suppresses post-TTS tail audio briefly,
 // and extends the active conversation wake window after an AI reply finishes.
@@ -268,6 +281,7 @@ func (s *ASRSkill) ExtendWakeWindow() {
 	}
 	s.vadMu.Lock()
 	s.inSpeech = false
+	s.inFollowUp = true
 	s.preRoll.reset()
 	s.uttBuf = s.uttBuf[:0]
 	s.speechMs = 0
@@ -293,6 +307,7 @@ func (s *ASRSkill) CloseWakeWindow() {
 	s.vadMu.Lock()
 	s.wakeUntil = time.Time{}
 	s.inSpeech = false
+	s.inFollowUp = false
 	s.preRoll.reset()
 	s.uttBuf = s.uttBuf[:0]
 	s.speechMs = 0
@@ -424,6 +439,7 @@ func (s *ASRSkill) OnEvent(_ context.Context, _ *device.Session, event gateway.E
 			s.activeSpeakerID = cfg.SpeakerID
 		}
 		s.inSpeech = false
+		s.inFollowUp = false
 		s.preRoll.reset()
 		s.uttBuf = s.uttBuf[:0]
 		s.speechMs = 0
@@ -506,11 +522,15 @@ func (s *ASRSkill) maybeFinishUtteranceLocked(cfg gateway.ASRConfig, rms float64
 		return finishResult{}
 	}
 	minSpeech := cfg.MinSpeechMs
+	if s.inFollowUp && minSpeech < 280 {
+		minSpeech = 280
+	}
 	if s.bargeInActive && cfg.BargeInMinSpeechMs > 0 && cfg.BargeInMinSpeechMs < minSpeech {
 		minSpeech = cfg.BargeInMinSpeechMs
 	}
 	var res finishResult
 	res.peakRMS = s.peakRMS
+	res.inFollowUp = s.inFollowUp
 	if s.speechMs >= minSpeech {
 		payload := s.uttBuf
 		// R3-3: trim excess trailing silence beyond 160ms when SilenceMs >= 320 to save ~35% SenseVoice frames.
@@ -740,7 +760,11 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 			}
 			return nil
 		}
-		if onsetActive {
+		if s.inFollowUp && rms < cfg.RMSThreshold*1.25 {
+			if preRollBytes > 0 {
+				s.preRoll.write(pcm)
+			}
+		} else if onsetActive {
 			s.inSpeech = true
 			if s.lastWarmupAt.IsZero() || now.Sub(s.lastWarmupAt) >= warmupMinInterval {
 				s.lastWarmupAt = now
@@ -777,7 +801,7 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 	}
 
 	if len(res.emit) > 0 {
-		s.enqueueJob(asrJob{sess: sess, pcm: res.emit, cfg: cfg, speakerID: res.speakerID, peakRMS: res.peakRMS})
+		s.enqueueJob(asrJob{sess: sess, pcm: res.emit, cfg: cfg, speakerID: res.speakerID, peakRMS: res.peakRMS, inFollowUp: res.inFollowUp})
 	} else if res.droppedSpeechMs > 0 {
 		log.Printf("🔇 [asr] dropped short speech (speech=%dms < %dms, total=%dms, peak_rms=%.3f)", res.droppedSpeechMs, cfg.MinSpeechMs, res.droppedTotalMs, res.peakRMS)
 	}
@@ -802,6 +826,13 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 	text := cleanTranscript(rawText)
 	if text == "" {
 		log.Printf("🔇 [asr] empty transcript (%dms audio -> %dms, rms=%.3f, gain=%.1fx, raw=%q)", durMs, elapsedMs, job.peakRMS, gain, rawText)
+		return
+	}
+	s.mu.RLock()
+	ctrlFn := s.isControlCmd
+	s.mu.RUnlock()
+	if job.inFollowUp && !isExemptControlText(text, ctrlFn) && isFollowUpNoiseHallucination(text, job.peakRMS) {
+		log.Printf("🔇 [asr] filtered follow-up noise (%dms audio -> %dms, rms=%.3f, gain=%.1fx) %q", durMs, elapsedMs, job.peakRMS, gain, text)
 		return
 	}
 	log.Printf("🎙️ [asr] (%dms audio -> %dms, rms=%.3f, gain=%.1fx) %q", durMs, elapsedMs, job.peakRMS, gain, text)
@@ -971,12 +1002,61 @@ func pcmRMS(pcm []byte) float64 {
 const (
 	asrTargetRMS = 0.14
 	asrMaxPeak   = 0.85
-	asrMaxGain   = 6.0
+	asrMaxGain   = 3.8
 )
 
+var followUpHallucinationWords = map[string]struct{}{
+	"嗯": {}, "啊": {}, "哦": {}, "呃": {}, "咳": {},
+	"表示": {}, "有的": {}, "有没有": {}, "听明白有": {},
+}
+
+func stripPunctAndSpace(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if unicode.IsPunct(r) || unicode.IsSpace(r) || unicode.IsSymbol(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func isExemptControlText(text string, ctrlFn func(string) bool) bool {
+	if ctrlFn != nil && ctrlFn(text) {
+		return true
+	}
+	core := stripPunctAndSpace(text)
+	switch core {
+	case "停", "停止", "暂停", "继续", "闭嘴", "退出", "关机", "再见", "拜拜", "退下", "下一首", "上一首":
+		return true
+	}
+	return false
+}
+
+func isFollowUpNoiseHallucination(text string, peakRMS float64) bool {
+	core := stripPunctAndSpace(text)
+	if core == "" {
+		return true
+	}
+	if _, hit := followUpHallucinationWords[core]; hit && peakRMS < 0.08 {
+		return true
+	}
+	hanCount := 0
+	for _, r := range core {
+		if unicode.Is(unicode.Han, r) {
+			hanCount++
+		}
+	}
+	if hanCount <= 2 && utf8.RuneCountInString(core) <= 2 && peakRMS < 0.065 {
+		return true
+	}
+	return false
+}
+
 // normalizeASRPCM applies bounded linear gain to quiet utterances before sending them
-// to ASR, keeping peak below 0.85 to avoid clipping and capping gain at 6x so room
-// noise floors are not blown up. Very quiet buffers (silence/hum) are left untouched.
+// to ASR, keeping peak below 0.85 to avoid clipping and capping gain at 3.8x so room
+// noise floors are not blown up. Quiet noise buffers (rms<0.015 or peak<0.025) are untouched.
 func normalizeASRPCM(pcm []byte) ([]byte, float64) {
 	n := len(pcm) / 2
 	if n == 0 {
@@ -992,7 +1072,7 @@ func normalizeASRPCM(pcm []byte) ([]byte, float64) {
 		}
 	}
 	rms := math.Sqrt(sumSq / float64(n))
-	if peak < 0.005 || rms < 0.002 {
+	if peak < 0.025 || rms < 0.015 {
 		return pcm, 1.0
 	}
 	gain := asrTargetRMS / rms

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"yinxiang/server-go/internal/device"
 	"yinxiang/server-go/internal/gateway"
@@ -26,10 +27,11 @@ type ChatSkill struct {
 	llm             provider.LLMProvider
 	model           string
 	memory          *memory.Store
-	pcmTTS          provider.PCMStreamTTS
-	nowFunc         func() time.Time
-	onReplyFinished func()
-	onDialogExit    func()
+	pcmTTS             provider.PCMStreamTTS
+	nativeTTSCoolUntil time.Time
+	nowFunc            func() time.Time
+	onReplyFinished    func()
+	onDialogExit       func()
 
 	turnMu     sync.Mutex
 	turnSeq    uint64
@@ -67,6 +69,72 @@ func (c *ChatSkill) SetPCMTTS(tts provider.PCMStreamTTS) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.pcmTTS = tts
+}
+
+const nativeTTSCooldown = 45 * time.Second
+
+func (c *ChatSkill) now() time.Time {
+	c.mu.RLock()
+	fn := c.nowFunc
+	c.mu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+func (c *ChatSkill) markNativeTTSFailed() {
+	c.mu.Lock()
+	fn := c.nowFunc
+	now := time.Now()
+	if fn != nil {
+		now = fn()
+	}
+	c.nativeTTSCoolUntil = now.Add(nativeTTSCooldown)
+	c.mu.Unlock()
+}
+
+func (c *ChatSkill) isNativeTTSCooling() bool {
+	c.mu.RLock()
+	until := c.nativeTTSCoolUntil
+	fn := c.nowFunc
+	c.mu.RUnlock()
+	if until.IsZero() {
+		return false
+	}
+	now := time.Now()
+	if fn != nil {
+		now = fn()
+	}
+	return now.Before(until)
+}
+
+func (c *ChatSkill) shouldUseLocalPCM(cfg *gateway.Config, llm provider.LLMProvider) bool {
+	if c.pcmTTSSnapshot() == nil {
+		return false
+	}
+	mode := ""
+	if cfg != nil {
+		mode = strings.ToLower(strings.TrimSpace(cfg.TTS.Mode))
+	}
+	if mode != "offline_only" {
+		return true
+	}
+	if c.isNativeTTSCooling() {
+		return true
+	}
+	if off, ok := llm.(interface{ IsOfflineFallback() bool }); ok && off.IsOfflineFallback() {
+		return true
+	}
+	return false
+}
+
+func nativeTTSTimeoutMs(text string) uint64 {
+	ms := uint64(utf8.RuneCountInString(text)*450 + 4000)
+	if ms < 8000 {
+		return 8000
+	}
+	return ms
 }
 
 func (c *ChatSkill) pcmTTSSnapshot() provider.PCMStreamTTS {
@@ -502,7 +570,11 @@ func (c *ChatSkill) streamAndPlay(
 	sentenceCh := make(chan string, 12)
 	errCh := make(chan error, 1)
 
-	if pcmTTS := c.pcmTTSSnapshot(); pcmTTS != nil {
+	pcmTTS := c.pcmTTSSnapshot()
+	startLocalPCM := c.shouldUseLocalPCM(cfg, llm)
+	useClauseSplit := startLocalPCM
+
+	if pcmTTS != nil && startLocalPCM {
 		go func() {
 			defer close(errCh)
 			type pcmItem struct {
@@ -576,7 +648,7 @@ func (c *ChatSkill) streamAndPlay(
 					return
 				}
 				if drain && playCtx.Err() == nil {
-					pacer.drain(playCtx, 750*time.Millisecond)
+					pacer.drain(playCtx, 1500*time.Millisecond)
 				}
 				if sess != nil {
 					_ = sess.StopPlay()
@@ -649,16 +721,43 @@ func (c *ChatSkill) streamAndPlay(
 		go func() {
 			defer close(errCh)
 			firstLogged := false
+			switchedToPCM := false
 			for sentence := range sentenceCh {
 				if err := playCtx.Err(); err != nil {
 					errCh <- err
 					return
+				}
+				if switchedToPCM && pcmTTS != nil {
+					log.Printf("🤖 [chat] ai(pcm-failover): %s", sentence)
+					if err := c.playViaLocalPCM(playCtx, sess, pcmTTS, sentence); err != nil {
+						errCh <- err
+						return
+					}
+					continue
 				}
 				if !firstLogged {
 					firstLogged = true
 					log.Printf("🤖 [chat] ai (ttft=%dms): %s", time.Since(tStart).Milliseconds(), sentence)
 				} else {
 					log.Printf("🤖 [chat] ai: %s", sentence)
+				}
+				if pcmTTS != nil {
+					// offline_only online path: dynamic timeout + 0-dropped-sentence failover to local PCM.
+					err := sess.PlayTTSContext(playCtx, sentence, nativeTTSTimeoutMs(sentence))
+					if err != nil {
+						if playCtx.Err() != nil {
+							errCh <- playCtx.Err()
+							return
+						}
+						log.Printf("⚠️ [chat] native tts failed (%v), switching to local pcm tts for %v", err, nativeTTSCooldown)
+						c.markNativeTTSFailed()
+						switchedToPCM = true
+						if perr := c.playViaLocalPCM(playCtx, sess, pcmTTS, sentence); perr != nil {
+							errCh <- perr
+							return
+						}
+					}
+					continue
 				}
 				if err := playSentence(playCtx, sess, sentence); err != nil {
 					errCh <- err
@@ -744,8 +843,8 @@ func (c *ChatSkill) streamAndPlay(
 		for {
 			var sentence, rest string
 			var ok bool
-			if firstClausePending {
-				sentence, rest, ok = popFirstClause(sentenceBuf.String(), 6)
+			if useClauseSplit && firstClausePending {
+				sentence, rest, ok = popFirstClause(sentenceBuf.String(), 3)
 			}
 			if !ok {
 				sentence, rest, ok = popSentence(sentenceBuf.String())
@@ -873,8 +972,35 @@ func (p *pcmPacer) drain(ctx context.Context, maxDrain time.Duration) {
 	}
 }
 
-// SpeakProactive speaks a proactive notification (e.g. scheduled reminder or exit farewell)
-// through local PCM TTS when enabled, automatically falling back to native device TTS on error.
+// playViaLocalPCM synthesizes and paces a single utterance via local 24kHz PCM TTS.
+func (c *ChatSkill) playViaLocalPCM(ctx context.Context, sess *device.Session, pcmTTS provider.PCMStreamTTS, text string) error {
+	started := false
+	pacer := pcmPacer{bytesPerS: pcmBytesPerSec, prebufB: pcmPrebufferBytes}
+	err := pcmTTS.Synthesize24k(ctx, text, func(chunk []byte) error {
+		if !started {
+			if serr := sess.StartPlay(device.DefaultPlayConfig()); serr != nil {
+				return serr
+			}
+			started = true
+		}
+		return pacer.send(ctx, chunk, sess.SendPlayStream)
+	})
+	if err != nil {
+		if started {
+			_ = sess.StopPlay()
+		}
+		return err
+	}
+	if started {
+		pacer.drain(ctx, 1500*time.Millisecond)
+		_ = sess.StopPlay()
+	}
+	return nil
+}
+
+// SpeakProactive speaks a proactive notification (e.g. scheduled reminder or exit farewell).
+// Respects tts.mode="offline_only": uses native device TTS when online and falls back seamlessly
+// to local PCM TTS on error or while cooling/offline.
 func (c *ChatSkill) SpeakProactive(ctx context.Context, sess *device.Session, text string) error {
 	text = sanitizeForTTS(text)
 	if text == "" {
@@ -886,9 +1012,19 @@ func (c *ChatSkill) SpeakProactive(ctx context.Context, sess *device.Session, te
 	sess.SetAISpeaking(true)
 	defer sess.SetAISpeaking(false)
 
+	cfg, llm, _, _ := c.snapshot()
 	pcmTTS := c.pcmTTSSnapshot()
 	if pcmTTS == nil {
 		return playSentence(ctx, sess, text)
+	}
+	if !c.shouldUseLocalPCM(cfg, llm) {
+		err := sess.PlayTTSContext(ctx, text, nativeTTSTimeoutMs(text))
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		log.Printf("⚠️ [chat] proactive native tts failed (%v), switching to local pcm tts for %v", err, nativeTTSCooldown)
+		c.markNativeTTSFailed()
+		return c.playViaLocalPCM(ctx, sess, pcmTTS, text)
 	}
 	started := false
 	emitted := false
@@ -914,7 +1050,7 @@ func (c *ChatSkill) SpeakProactive(ctx context.Context, sess *device.Session, te
 		return err
 	}
 	if started {
-		pacer.drain(ctx, 750*time.Millisecond)
+		pacer.drain(ctx, 1500*time.Millisecond)
 		_ = sess.StopPlay()
 	}
 	return nil

@@ -188,6 +188,9 @@ type Player struct {
 	lastPlayURLAt time.Time
 	// suppressUntil 显式抑制 OnPlayingStatus 处理的截止时间（Speak 期间会撑开此窗口）
 	suppressUntil time.Time
+	// isAISpeaking 外部注入（如 ChatSkill 驱动的 sess.AISpeaking）：AI 对话播报期及尾 3s 抑制状态机流转
+	isAISpeaking        func() bool
+	aiSpeakingTailUntil time.Time
 
 	// watchdogEnabled：主动续播机制开关；preemptMargin：提前多久切下一首。见 PlayerConfig 注释。
 	watchdogEnabled bool
@@ -1232,6 +1235,21 @@ func (p *Player) playItemLocked(item SongItem, recordHistory, announce bool) boo
 //
 // 正常 case（歌真的播完）：currentSong != nil、过了 grace、不在 suppress 中、state == Playing
 // → 触发 nextLocked（按 mode 走顺序/循环/随机或重播当前）。
+// SetAISpeakingChecker 注入 AI 对话播报状态检测函数（播报期与结束后 3s 内抑制音乐状态机切歌/清空暂停队列）。
+func (p *Player) SetAISpeakingChecker(fn func() bool) {
+	p.mu.Lock()
+	p.isAISpeaking = fn
+	p.mu.Unlock()
+}
+
+func (p *Player) aiSpeakingSuppressedLocked(now time.Time) bool {
+	if p.isAISpeaking != nil && p.isAISpeaking() {
+		p.aiSpeakingTailUntil = now.Add(speakSuppressTail)
+		return true
+	}
+	return !p.aiSpeakingTailUntil.IsZero() && now.Before(p.aiSpeakingTailUntil)
+}
+
 func (p *Player) OnPlayingStatus(status string) {
 	// 收到第一次 playing 事件就算"初始状态可信"，不区分具体值。
 	// 放在锁外避免阻塞 close。
@@ -1243,6 +1261,10 @@ func (p *Player) OnPlayingStatus(status string) {
 	defer p.mu.Unlock()
 
 	now := time.Now()
+	if p.aiSpeakingSuppressedLocked(now) {
+		log.Printf("⏸️ [music/player] 忽略 playing=%s (AI 对话播报抑制中)", status)
+		return
+	}
 	if !p.suppressUntil.IsZero() && now.Before(p.suppressUntil) {
 		log.Printf("⏸️ [music/player] 忽略 playing=%s (suppress 中, 还剩 %v)",
 			status, p.suppressUntil.Sub(now).Round(time.Millisecond))

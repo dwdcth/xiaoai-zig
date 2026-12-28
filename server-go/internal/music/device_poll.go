@@ -122,6 +122,10 @@ func (p *Player) pollDeviceOnce() {
 		return
 	}
 	now := time.Now()
+	if p.aiSpeakingSuppressedLocked(now) {
+		p.mu.Unlock()
+		return
+	}
 	if (!p.suppressUntil.IsZero() && now.Before(p.suppressUntil)) || now.Sub(p.lastPlayURLAt) < devicePollGrace {
 		p.mu.Unlock()
 		return
@@ -136,8 +140,8 @@ func (p *Player) pollDeviceOnce() {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.currentSong == nil || !p.lastPlayURLAt.Equal(stamp) {
-		return // 期间已切歌/停止
+	if p.currentSong == nil || !p.lastPlayURLAt.Equal(stamp) || p.aiSpeakingSuppressedLocked(time.Now()) {
+		return // 期间已切歌/停止/进入 AI 对话播报
 	}
 	song := p.currentSong
 

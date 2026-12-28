@@ -2,6 +2,7 @@ package skill
 
 import (
 	"context"
+	"log"
 	"sort"
 	"sync"
 
@@ -58,6 +59,14 @@ type Router struct {
 	mu            sync.RWMutex
 	skills        []Skill
 	streamEntries []streamEntry
+	cfgFn         func() *gateway.Config
+}
+
+// SetConfigGetter supplies the active gateway.Config snapshot for router-level event guards.
+func (r *Router) SetConfigGetter(fn func() *gateway.Config) {
+	r.mu.Lock()
+	r.cfgFn = fn
+	r.mu.Unlock()
 }
 
 // NewRouter creates a Router with optional initial skills.
@@ -169,7 +178,18 @@ func (r *Router) ReloadConfig(cfg *gateway.Config) error {
 func (r *Router) DispatchEvent(ctx context.Context, sess *device.Session, event gateway.Event) error {
 	r.mu.RLock()
 	skills := append([]Skill(nil), r.skills...)
+	cfgFn := r.cfgFn
 	r.mu.RUnlock()
+
+	if event.Event == "instruction" && event.Data != nil && cfgFn != nil {
+		if cfg := cfgFn(); cfg != nil && cfg.ASR.Enabled && cfg.ASR.ShouldIgnoreFirmwareInstructions() {
+			ev := device.ParseInstructionEvent(*event.Data)
+			if ev.Source != "asr" {
+				log.Printf("🔇 [router] ignored firmware instruction (source=%q): %q", ev.Source, ev.Text)
+				return nil
+			}
+		}
+	}
 
 	var firstErr error
 	for _, s := range skills {
