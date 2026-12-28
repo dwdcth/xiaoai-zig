@@ -962,24 +962,15 @@ func (c *ChatSkill) streamAndPlay(
 	close(sentenceCh)
 
 	playErr := <-errCh
-	notifyTurn := func(interrupted bool) {
+	notifyTurn := func(interrupted bool) bool {
 		if tn, ok := llm.(interface {
-			NotifyTurnFinished(ctx context.Context, speakerID, userText string, interrupted bool)
+			NotifyTurnFinished(ctx context.Context, speakerID, userText string, interrupted bool) bool
 		}); ok {
-			tn.NotifyTurnFinished(context.Background(), speakerID, userText, interrupted)
+			return tn.NotifyTurnFinished(context.Background(), speakerID, userText, interrupted)
 		}
+		return false
 	}
-	if recvErr != nil {
-		notifyTurn(true)
-		return fullReply.String(), recvErr
-	}
-	if playErr != nil {
-		notifyTurn(true)
-		return fullReply.String(), playErr
-	}
-
-	if silentOK && fullReply.Len() == 0 && strings.TrimSpace(sentenceBuf.String()) == "" {
-		log.Printf("🤫 [chat] silent tool completion (ttft=%dms), closing dialog without TTS", time.Since(tStart).Milliseconds())
+	closeDialogNow := func(reason string) {
 		c.mu.RLock()
 		onExit := c.onDialogExit
 		c.mu.RUnlock()
@@ -989,15 +980,32 @@ func (c *ChatSkill) streamAndPlay(
 		if sess != nil {
 			go func(target *device.Session) {
 				if err := target.FinishDialog(); err != nil {
-					log.Printf("⚠️ [chat] finish_dialog failed after SILENT_OK: %v", err)
+					log.Printf("⚠️ [chat] finish_dialog failed (%s): %v", reason, err)
 				}
 			}(sess)
 		}
-		notifyTurn(false)
+	}
+	if recvErr != nil {
+		_ = notifyTurn(true)
+		return fullReply.String(), recvErr
+	}
+	if playErr != nil {
+		_ = notifyTurn(true)
+		return fullReply.String(), playErr
+	}
+
+	if silentOK && fullReply.Len() == 0 && strings.TrimSpace(sentenceBuf.String()) == "" {
+		log.Printf("🤫 [chat] silent tool completion (ttft=%dms), closing dialog without TTS", time.Since(tStart).Milliseconds())
+		closeDialogNow("SILENT_OK")
+		_ = notifyTurn(false)
 		return "", nil
 	}
 
-	notifyTurn(false)
+	if notifyTurn(false) {
+		log.Printf("🔇 [chat] plugin requested dialog close after turn end (e.g. playback resumed)")
+		closeDialogNow("OnTurnEnd")
+		return fullReply.String(), nil
+	}
 
 	c.mu.RLock()
 	onDone := c.onReplyFinished

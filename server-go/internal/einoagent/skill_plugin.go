@@ -26,7 +26,7 @@ type SkillPlugin interface {
 	DirectReturnTools() []string
 	LiveState(ctx context.Context, speakerID string) string
 	PromptGuide() string
-	OnTurnEnd(ctx context.Context, outcome TurnOutcome)
+	OnTurnEnd(ctx context.Context, outcome TurnOutcome) (closeDialog bool)
 }
 
 // MaxFullToolCount caps the number of tools sent unconditionally to the cloud primary model.

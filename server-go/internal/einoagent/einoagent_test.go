@@ -183,7 +183,9 @@ func TestEinoLiveStateAnswersDirectlyAndAutoResumesOnTurnEnd(t *testing.T) {
 	if len(cm.seenIn) != 1 {
 		t.Fatalf("expected single zero-tool LLM step, got %d", len(cm.seenIn))
 	}
-	ea.NotifyTurnFinished(context.Background(), "mom", "播放的什么歌？", false)
+	if closeDialog := ea.NotifyTurnFinished(context.Background(), "mom", "播放的什么歌？", false); !closeDialog {
+		t.Fatal("expected NotifyTurnFinished to return closeDialog=true after auto-resume")
+	}
 	if mc.resumed != 1 {
 		t.Fatalf("expected auto-resume after turn end, got resumed=%d", mc.resumed)
 	}
@@ -242,7 +244,9 @@ func TestEinoDirectReturnSilentOKAndReasoningToolCallChecker(t *testing.T) {
 	if len(mc.playArtist) != 1 || mc.playArtist[0] != "凤凰传奇" {
 		t.Fatalf("expected music_play_artist called with 凤凰传奇, got %v", mc.playArtist)
 	}
-	ea.NotifyTurnFinished(context.Background(), "dad", "播放凤凰传奇的歌", false)
+	if closeDialog := ea.NotifyTurnFinished(context.Background(), "dad", "播放凤凰传奇的歌", false); closeDialog {
+		t.Fatal("expected closeDialog=false when music mutation tool was called")
+	}
 	if mc.resumed != 0 {
 		t.Fatalf("must NOT auto-resume when a music mutation tool was called, got %d", mc.resumed)
 	}

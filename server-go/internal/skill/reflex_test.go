@@ -136,3 +136,70 @@ func TestChatSkillSilentOKClosesDialogWithoutTTS(t *testing.T) {
 		t.Fatalf("expected onDialogExit=true and onReplyFinished=false, got exit=%v reply=%v", exitCalled, replyFinished)
 	}
 }
+
+type closeDialogFakeLLM struct {
+	fakeLLM
+	closeDialog bool
+	notified    int
+}
+
+func (f *closeDialogFakeLLM) NotifyTurnFinished(_ context.Context, _, _ string, _ bool) bool {
+	f.notified++
+	return f.closeDialog
+}
+
+func TestChatSkillCloseDialogWhenOnTurnEndResumesPlayback(t *testing.T) {
+	cfg := gateway.DefaultConfig()
+	cfg.CallAIKeywords = nil
+	cfg.ReplyPrefix = ""
+	var mu sync.Mutex
+	var finishDialogCalls int
+	rpc := gateway.NewRPC()
+	handlers := gateway.NewMessageHandlers(rpc)
+	defer handlers.Close()
+	mgr := gateway.NewMessageManager(rpc, handlers)
+	sess := device.NewSession(mgr)
+	rpc.Init(func(req gateway.Request) error {
+		if req.Command == "finish_dialog" {
+			mu.Lock()
+			finishDialogCalls++
+			mu.Unlock()
+		}
+		go func() {
+			res := json.RawMessage(`{"stdout":"","stderr":"","exit_code":0}`)
+			rpc.OnResponse(gateway.Response{ID: req.ID, Data: &res})
+		}()
+		return nil
+	})
+
+	llm := &closeDialogFakeLLM{
+		fakeLLM:     fakeLLM{chunks: []string{"正在放凤凰传奇的《月亮之上》。"}},
+		closeDialog: true,
+	}
+	chat := NewChatSkill(cfg, llm, "m")
+	exitCalled := false
+	replyFinished := false
+	chat.SetOnDialogExit(func() { exitCalled = true })
+	chat.SetOnReplyFinished(func() { replyFinished = true })
+
+	if err := chat.HandleText(context.Background(), sess, "播放的什么歌？"); err != nil {
+		t.Fatalf("HandleText: %v", err)
+	}
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := finishDialogCalls
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	gotFinish := finishDialogCalls
+	mu.Unlock()
+	if llm.notified != 1 || !exitCalled || replyFinished || gotFinish != 1 {
+		t.Fatalf("expected notified=1 exit=true replyFinished=false finish_dialog=1, got notified=%d exit=%v reply=%v finish=%d",
+			llm.notified, exitCalled, replyFinished, gotFinish)
+	}
+}

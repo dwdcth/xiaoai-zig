@@ -142,7 +142,7 @@ func (p *ExternalSkillPlugin) DirectReturnTools() []string {
 }
 func (p *ExternalSkillPlugin) LiveState(context.Context, string) string { return "" }
 func (p *ExternalSkillPlugin) PromptGuide() string                      { return p.guide }
-func (p *ExternalSkillPlugin) OnTurnEnd(context.Context, TurnOutcome)   {}
+func (p *ExternalSkillPlugin) OnTurnEnd(context.Context, TurnOutcome) bool { return false }
 
 type externalInvokableTool struct {
 	dir  string

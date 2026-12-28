@@ -235,20 +235,22 @@ func (p *MusicPlugin) LiveState(_ context.Context, _ string) string {
 	}
 	return p.ctrl.LiveState(45 * time.Second)
 }
-func (p *MusicPlugin) OnTurnEnd(_ context.Context, outcome TurnOutcome) {
+func (p *MusicPlugin) OnTurnEnd(_ context.Context, outcome TurnOutcome) bool {
 	if p.ctrl == nil || outcome.Interrupted {
-		return
+		return false
 	}
 	for _, name := range musicMutationToolNames {
 		if outcome.ToolsCalled[name] {
-			return
+			return false
 		}
 	}
 	if p.ctrl.WasPausedWithin(45 * time.Second) {
 		if p.ctrl.ResumeIfPaused() {
 			log.Printf("▶️ [eino/music] auto-resumed wake-paused playback after turn end")
+			return true
 		}
 	}
+	return false
 }
 
 // --- 2. WeatherPlugin ---
@@ -310,7 +312,7 @@ func (p *WeatherPlugin) Tools() []tool.BaseTool            { return p.tools }
 func (p *WeatherPlugin) DirectReturnTools() []string       { return nil }
 func (p *WeatherPlugin) LiveState(context.Context, string) string { return "" }
 func (p *WeatherPlugin) PromptGuide() string               { return "" }
-func (p *WeatherPlugin) OnTurnEnd(context.Context, TurnOutcome) {}
+func (p *WeatherPlugin) OnTurnEnd(context.Context, TurnOutcome) bool { return false }
 
 // --- 3. ReminderPlugin ---
 
@@ -422,7 +424,7 @@ func (p *ReminderPlugin) Tools() []tool.BaseTool            { return p.tools }
 func (p *ReminderPlugin) DirectReturnTools() []string       { return nil }
 func (p *ReminderPlugin) LiveState(context.Context, string) string { return "" }
 func (p *ReminderPlugin) PromptGuide() string               { return "" }
-func (p *ReminderPlugin) OnTurnEnd(context.Context, TurnOutcome) {}
+func (p *ReminderPlugin) OnTurnEnd(context.Context, TurnOutcome) bool { return false }
 
 // --- 4. MemoryIdentityPlugin ---
 
@@ -535,7 +537,7 @@ func (p *MemoryIdentityPlugin) Tools() []tool.BaseTool            { return p.too
 func (p *MemoryIdentityPlugin) DirectReturnTools() []string       { return nil }
 func (p *MemoryIdentityPlugin) LiveState(context.Context, string) string { return "" }
 func (p *MemoryIdentityPlugin) PromptGuide() string               { return "" }
-func (p *MemoryIdentityPlugin) OnTurnEnd(context.Context, TurnOutcome) {}
+func (p *MemoryIdentityPlugin) OnTurnEnd(context.Context, TurnOutcome) bool { return false }
 
 // --- 5. WebPlugin ---
 
@@ -586,4 +588,4 @@ func (p *WebPlugin) Tools() []tool.BaseTool            { return p.tools }
 func (p *WebPlugin) DirectReturnTools() []string       { return nil }
 func (p *WebPlugin) LiveState(context.Context, string) string { return "" }
 func (p *WebPlugin) PromptGuide() string               { return "" }
-func (p *WebPlugin) OnTurnEnd(context.Context, TurnOutcome) {}
+func (p *WebPlugin) OnTurnEnd(context.Context, TurnOutcome) bool { return false }

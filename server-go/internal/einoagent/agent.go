@@ -171,20 +171,25 @@ func (a *EinoAgent) SkillNames() []string {
 }
 
 // NotifyTurnFinished invokes OnTurnEnd on every enabled plugin after TTS playback completes
-// (or is interrupted), allowing MusicPlugin to auto-resume wake-paused playback cleanly.
-func (a *EinoAgent) NotifyTurnFinished(ctx context.Context, speakerID, _ string, interrupted bool) {
+// (or is interrupted), returning closeDialog=true if any plugin requests closing the dialog
+// (e.g. MusicPlugin auto-resumed wake-paused playback so follow-up VAD won't pick up speaker audio).
+func (a *EinoAgent) NotifyTurnFinished(ctx context.Context, speakerID, _ string, interrupted bool) bool {
 	key := memory.NormalizeSpeakerID(speakerID)
 	a.outcomeMu.Lock()
 	outcome, ok := a.pendingOutcomes[key]
 	delete(a.pendingOutcomes, key)
 	a.outcomeMu.Unlock()
 	if !ok {
-		return
+		return false
 	}
 	outcome.Interrupted = interrupted
+	closeDialog := false
 	for _, p := range a.allEnabledPlugins(a.activeConfig()) {
-		p.OnTurnEnd(ctx, outcome)
+		if p.OnTurnEnd(ctx, outcome) {
+			closeDialog = true
+		}
 	}
+	return closeDialog
 }
 
 func (a *EinoAgent) activeConfig() *gateway.Config {
