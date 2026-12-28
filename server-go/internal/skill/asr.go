@@ -204,6 +204,7 @@ type ASRSkill struct {
 	lastKwsAt       time.Time
 	peakRMS         float64
 	noiseFloorRMS   float64
+	ambientRMS      float64
 	windowMaxRMS    float64
 	activeSpeakerID   string
 	wakeUntil         time.Time
@@ -234,8 +235,9 @@ const (
 	turn1CarryTTL         = 600 * time.Millisecond
 	turn1CarryMinSpeechMs = 100
 	turn1CarryMinPeakRMS  = 0.016
-	turn1CarryMaxBytes    = 51200 // 1.6s @ 16kHz S16LE
-	shortBlipSilenceMs    = 400
+	turn1CarryMaxBytes        = 51200 // 1.6s @ 16kHz S16LE
+	shortBlipSilenceMs        = 400
+	danglingPrefixExtraHoldMs = 450
 )
 
 // NewASRSkill creates an ASRSkill. Pass a nil client to construct one with proxy and ResponseHeaderTimeout.
@@ -249,6 +251,7 @@ func NewASRSkill(cfg gateway.ASRConfig, proxy string, client *http.Client) *ASRS
 		ownClient:     client == nil,
 		nowFunc:       time.Now,
 		noiseFloorRMS: 0.006,
+		ambientRMS:    0.006,
 		jobs:          make(chan asrJob, asrQueueDepth),
 	}
 	if client == nil {
@@ -734,6 +737,22 @@ func (s *ASRSkill) wakeRulesSnapshot() wakeWordRules {
 }
 
 func (s *ASRSkill) updateNoiseFloorLocked(rms float64) {
+	if s.ambientRMS <= 0 {
+		s.ambientRMS = 0.006
+	}
+	if rms < 0.055 {
+		sample := math.Min(rms, 0.045)
+		ambAlpha := 0.05
+		if sample < s.ambientRMS {
+			ambAlpha = 0.12
+		}
+		s.ambientRMS = s.ambientRMS*(1-ambAlpha) + sample*ambAlpha
+		if s.ambientRMS < 0.0015 {
+			s.ambientRMS = 0.0015
+		} else if s.ambientRMS > 0.045 {
+			s.ambientRMS = 0.045
+		}
+	}
 	if rms >= 0.024 {
 		return
 	}
@@ -752,12 +771,31 @@ func (s *ASRSkill) updateNoiseFloorLocked(rms float64) {
 	}
 }
 
+func (s *ASRSkill) effectiveThresholdsLocked(cfg gateway.ASRConfig) (effOnsetThresh, effSilenceThresh float64) {
+	amb := s.ambientRMS
+	if amb <= 0 {
+		amb = 0.006
+	}
+	effOnsetBase := cfg.RMSThreshold
+	if s.inFollowUp {
+		effOnsetBase = math.Max(0.019, cfg.RMSThreshold*1.45)
+	}
+	effOnsetThresh = math.Max(effOnsetBase, math.Min(0.055, amb*1.65))
+	effSilenceThresh = math.Max(cfg.RMSThreshold, math.Min(0.045, amb*1.45))
+	return effOnsetThresh, effSilenceThresh
+}
+
 func (s *ASRSkill) isHoldActiveLocked(cfg gateway.ASRConfig, rms float64) bool {
 	floor := s.noiseFloorRMS
 	if floor <= 0 {
 		floor = 0.006
 	}
 	holdFloor := math.Max(cfg.RMSThreshold*cfg.EffectiveHoldRMSRatio(), floor*1.85)
+	if amb := s.ambientRMS; amb > 0 {
+		if elev := math.Min(0.045, amb*1.45); elev > cfg.RMSThreshold {
+			holdFloor = math.Max(holdFloor, elev)
+		}
+	}
 	if rms < holdFloor {
 		return false
 	}
@@ -1031,6 +1069,7 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 	}
 	if !s.inSpeech {
 		s.updateNoiseFloorLocked(rms)
+		effOnsetThresh, _ := s.effectiveThresholdsLocked(cfg)
 		if cfg.WakeWindowSec > 0 && now.After(s.wakeUntil) {
 			wakeExpired := !s.wakeUntil.IsZero()
 			expiredMaxRMS := s.windowMaxRMS
@@ -1043,7 +1082,7 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 			}
 			s.vadMu.Unlock()
 			if wakeExpired {
-				log.Printf("😴 [asr] wake window expired (max_rms=%.4f, threshold=%.4f; returning to standby)", expiredMaxRMS, cfg.RMSThreshold)
+				log.Printf("😴 [asr] wake window expired (max_rms=%.4f, threshold=%.4f, eff_onset=%.4f; returning to standby)", expiredMaxRMS, cfg.RMSThreshold, effOnsetThresh)
 				if sess != nil {
 					go func(target *device.Session) {
 						if err := target.FinishDialog(); err != nil {
@@ -1054,7 +1093,7 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 			}
 			return nil
 		}
-		if s.inFollowUp && rms < math.Max(0.019, cfg.RMSThreshold*1.45) {
+		if rms < effOnsetThresh {
 			if preRollBytes > 0 {
 				s.preRoll.write(pcm)
 			}
@@ -1223,11 +1262,15 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 	// hold it briefly so a thinking pause doesn't split the user's command in half.
 	holdMs := job.cfg.EffectiveIncompleteHoldMs()
 	if !merged && holdMs > 0 && !job.hitMaxUtterance && !isExemptControlText(text, ctrlFn) && isIncompleteUtteranceWithRules(text, rules) {
+		effHoldMs := holdMs
+		if utf8.RuneCountInString(stripPunctAndSpace(text)) <= 4 {
+			effHoldMs += danglingPrefixExtraHoldMs
+		}
 		now := s.now()
-		holdDur := time.Duration(holdMs) * time.Millisecond
-		maxWaitMs := holdMs + job.cfg.MaxUtteranceMs + 2000
-		if maxWaitMs < holdMs+4000 {
-			maxWaitMs = holdMs + 4000
+		holdDur := time.Duration(effHoldMs) * time.Millisecond
+		maxWaitMs := effHoldMs + job.cfg.MaxUtteranceMs + 2000
+		if maxWaitMs < effHoldMs+4000 {
+			maxWaitMs = effHoldMs + 4000
 		}
 		s.vadMu.Lock()
 		s.nextPendingSeq++
@@ -1252,7 +1295,7 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 		})
 		s.pendingIncomplete = p
 		s.vadMu.Unlock()
-		log.Printf("⏳ [asr] holding incomplete utterance %q for %dms waiting continuation (follow_up=%v)", text, holdMs, effectiveFollowUp)
+		log.Printf("⏳ [asr] holding incomplete utterance %q for %dms waiting continuation (follow_up=%v)", text, effHoldMs, effectiveFollowUp)
 		return
 	}
 

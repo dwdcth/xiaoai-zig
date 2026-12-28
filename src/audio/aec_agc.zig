@@ -677,24 +677,25 @@ pub const KwsAgc = struct {
     }
 
     /// 远场增强因果 AGC：`aec_active` 时收紧增益上限避免放大残余回声；
-    /// `s32_shift <= 12`（已 +6dB）时安静态提升至 18×/11×（快攻 0.16），播报期保持 10×/7× 防推高回声。
+    /// `s32_shift <= 12` 安静态提升 target_rms=0.085 / max_gain=22.0 / quiet_max=13.0 / attack=0.18，
+    /// 播报期保持 10×/7× 防推高回声。
     pub fn processMode(self: *KwsAgc, samples: []i16, aec_active: bool) void {
         self.processModeShift(samples, aec_active, 13);
     }
 
     pub fn processModeShift(self: *KwsAgc, samples: []i16, aec_active: bool, s32_shift: u5) void {
-        const target_rms: f64 = 0.075; // -22.5 dBFS
         const hi_shift = s32_shift <= 12;
+        const target_rms: f64 = if (hi_shift and !aec_active) 0.085 else 0.075;
         const max_gain: f64 = if (hi_shift)
-            (if (aec_active) 10.0 else 18.0)
+            (if (aec_active) 10.0 else 22.0)
         else
             (if (aec_active) 14.0 else 20.0);
         const quiet_max_gain: f64 = if (hi_shift)
-            (if (aec_active) 7.0 else 11.0)
+            (if (aec_active) 7.0 else 13.0)
         else
             (if (aec_active) 10.0 else 14.0);
         const quiet_env_thresh: f64 = if (hi_shift) 2.0e-6 else 5.0e-7;
-        const attack_alpha: f64 = if (hi_shift and !aec_active) 0.16 else 0.09;
+        const attack_alpha: f64 = if (hi_shift and !aec_active) 0.18 else 0.09;
         const peak_ceiling: f64 = 26000.0;
         const knee: f64 = 26000.0;
         const headroom: f64 = 32767.0 - knee; // 6767.0
@@ -929,7 +930,14 @@ test "KwsAgc far-field fast attack boosts weak voice and caps playback gain" {
     var room12: [32000]i16 = undefined;
     for (&room12, 0..) |*s, i| s.* = if ((i & 1) == 0) 60 else -60;
     agc12.processModeShift(&room12, false, 12);
-    try std.testing.expect(agc12.gain <= 18.01);
+    try std.testing.expect(agc12.gain > 12.0 and agc12.gain <= 22.01);
+    var weak12: [2400]i16 = undefined;
+    for (&weak12, 0..) |*s, i| {
+        const ang = 2.0 * std.math.pi * 650.0 * @as(f32, @floatFromInt(i)) / 16000.0;
+        s.* = @intFromFloat(@round(@sin(ang) * 140.0)); // RMS ≈ 99 S16 -> env ≈ 9.1e-6 > 2.0e-6
+    }
+    agc12.processModeShift(&weak12, false, 12);
+    try std.testing.expect(agc12.gain > 18.0 and agc12.gain <= 22.01);
     var agc12_pb = KwsAgc{};
     agc12_pb.processModeShift(&room12, true, 12);
     try std.testing.expect(agc12_pb.gain <= 10.01);

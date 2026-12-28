@@ -2768,3 +2768,108 @@ func TestASRSkillShortEchoBlipExpiresAndSoftFarFieldHeldInQuietRoom(t *testing.T
 		t.Fatalf("expected cresty far-field speech (peak=0.15, rms~0.0135) boosted >1.5x, got %.2fx", g)
 	}
 }
+
+func TestASRSkillElevatedAmbientFloorCutsCleanlyAndDanglingExtraGrace(t *testing.T) {
+	var mu sync.Mutex
+	transcript := "声音小一点。"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		tx := transcript
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": tx})
+	}))
+	defer srv.Close()
+
+	intPtr := func(v int) *int { return &v }
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:          true,
+		BaseURL:          srv.URL,
+		Model:            "qwen3-asr",
+		Language:         "zh",
+		TimeoutSec:       5,
+		RMSThreshold:     0.013,
+		SilenceMs:        800,
+		MinSpeechMs:      200,
+		MaxUtteranceMs:   8000,
+		PreRollMs:        0,
+		SampleRate:       16000,
+		WakeWindowSec:    8,
+		IncompleteHoldMs: intPtr(220),
+	}, "", srv.Client())
+
+	gotCh := make(chan device.InstructionEvent, 4)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		gotCh <- device.ParseInstructionEvent(*ev.Data)
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+	_, _ = asr.OnEvent(ctx, nil, gateway.NewEvent("kws", nil))
+
+	// 1) Simulate morning elevated ambient floor ~0.030 (amp=983) already adapted.
+	asr.vadMu.Lock()
+	asr.ambientRMS = 0.030
+	asr.vadMu.Unlock()
+	ambNoise := makePCMFrame(1280, 983) // rms=0.030
+	for i := 0; i < 6; i++ {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", ambNoise, nil))
+	}
+	asr.vadMu.Lock()
+	falseOnset := asr.inSpeech
+	asr.vadMu.Unlock()
+	if falseOnset {
+		t.Fatal("expected elevated ambient noise 0.030 NOT to trigger onset when ambientRMS=0.030")
+	}
+
+	// Real speech (rms=0.080, amp=2621) for 480ms followed by steady 0.030 ambient noise cuts at 800ms (10 frames), NOT 8000ms.
+	voice := makePCMFrame(1280, 2621)
+	for i := 0; i < 6; i++ {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", voice, nil))
+	}
+	cutAt := -1
+	for i := 1; i <= 15; i++ {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", ambNoise, nil))
+		asr.vadMu.Lock()
+		inSp := asr.inSpeech
+		asr.vadMu.Unlock()
+		if !inSp {
+			cutAt = i * 80
+			break
+		}
+	}
+	if cutAt < 480 || cutAt > 1040 {
+		t.Fatalf("expected clean cut under elevated 0.030 ambient floor in 480..1040ms, got %dms", cutAt)
+	}
+	select {
+	case ev := <-gotCh:
+		if ev.Text != "声音小一点。" {
+			t.Fatalf("unexpected transcript: %q", ev.Text)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for elevated-floor utterance")
+	}
+
+	// 2) Dangling short prefix ("播放") receives +450ms extra hold grace (220 + 450 = 670ms).
+	_, _ = asr.OnEvent(ctx, nil, gateway.NewEvent("kws", nil))
+	mu.Lock()
+	transcript = "播放"
+	mu.Unlock()
+	asr.processJob(ctx, asrJob{pcm: makePCMFrame(16000, 1200), cfg: asr.cfg, speakerID: "我", peakRMS: 0.06})
+	select {
+	case ev := <-gotCh:
+		t.Fatalf("expected dangling '播放' still held past base 220ms (+450ms grace), got %+v", ev)
+	case <-time.After(380 * time.Millisecond):
+	}
+	select {
+	case ev := <-gotCh:
+		if ev.Text != "播放" {
+			t.Fatalf("expected flushed '播放', got %q", ev.Text)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for dangling '播放' flush after 670ms")
+	}
+}

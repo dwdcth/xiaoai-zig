@@ -135,12 +135,42 @@ pub const Router = struct {
     }
 };
 
-/// 全态分级 KWS 唤醒最低置信度门限（配合解码器底线 kws_threshold = 0.16）：
-/// - 已录入并匹配主人声纹（has_voiceprints && speaker_registered）：无论静默/外放均 0.16 放行；
-/// - 未匹配声纹 / 访客 / 无声纹库：静默期 0.21，外放期（aec_active）0.23，挡住故事旁白与电视串音。
+/// 两级高灵敏远场召回 + 声纹分级门控（配合解码器底线 kws_threshold = 0.20）：
+/// - 已注册主人声纹且 similarity >= 0.84：安静态 0.20 放行，外放态（aec_active）0.22 放行；
+/// - 未注册 / 无声纹库 / 低相似度串音（< 0.84）：安静态 0.34，外放态 0.36，阻挡电视/绘本误唤醒。
+pub fn playbackWakeMinScoreWithSim(
+    aec_active: bool,
+    has_voiceprints: bool,
+    speaker_registered: bool,
+    similarity: f32,
+) f32 {
+    if (has_voiceprints and speaker_registered and similarity >= 0.84) {
+        return if (aec_active) 0.22 else 0.20;
+    }
+    return if (aec_active) 0.36 else 0.34;
+}
+
 pub fn playbackWakeMinScore(aec_active: bool, has_voiceprints: bool, speaker_registered: bool) f32 {
-    if (has_voiceprints and speaker_registered) return 0.16;
-    return if (aec_active) 0.23 else 0.21;
+    const sim: f32 = if (has_voiceprints and speaker_registered) 1.0 else 0.0;
+    return playbackWakeMinScoreWithSim(aec_active, has_voiceprints, speaker_registered, sim);
+}
+
+/// 唤醒后「我在/在呢」连说跳过判定：
+/// - 必须距唤醒命中 >= 200ms（避开「智」字尾音与早期房间混响）；
+/// - 门限按 s32_shift 缩放：shift<=12 为 260000，shift==13 为 65000，shift>=14 为 16000；外放期再 ×8；
+/// - 必须未处于明显衰减态（mean_sq * 10 >= prev_raw_msq * 8）才判定为真连说。
+pub fn shouldSkipWakeSound(
+    elapsed_ms: u64,
+    mean_sq: u64,
+    prev_raw_msq: u64,
+    s32_shift: u5,
+    hw_playing: bool,
+) bool {
+    if (elapsed_ms < 200) return false;
+    const base_thresh: u64 = if (s32_shift <= 12) 260_000 else if (s32_shift == 13) 65_000 else 16_000;
+    const eff_thresh: u64 = if (hw_playing) base_thresh * 8 else base_thresh;
+    if (mean_sq < eff_thresh) return false;
+    return mean_sq * 10 >= prev_raw_msq * 8;
 }
 
 // ---------------------------------------------------------------------------
@@ -198,19 +228,41 @@ test "router full coexistence lifecycle: wake -> barge-in -> native yield 2s -> 
     try std.testing.expect(e5.close_session and e5.interrupt_playback);
 }
 
-test "playbackWakeMinScore tiered owner vs guest gates across idle and playback" {
-    // 已注册主人声纹：无论静默还是外放均 0.16 放行
-    try std.testing.expectEqual(@as(f32, 0.16), playbackWakeMinScore(false, true, true));
-    try std.testing.expectEqual(@as(f32, 0.16), playbackWakeMinScore(true, true, true));
-    try std.testing.expect(0.170 >= playbackWakeMinScore(true, true, true));
+test "playbackWakeMinScoreWithSim tiered owner vs guest gates across idle and playback" {
+    // 已注册主人声纹且 sim >= 0.84：安静态 0.20，外放态 0.22
+    try std.testing.expectEqual(@as(f32, 0.20), playbackWakeMinScoreWithSim(false, true, true, 0.84));
+    try std.testing.expectEqual(@as(f32, 0.22), playbackWakeMinScoreWithSim(true, true, true, 0.868));
+    try std.testing.expect(0.24 >= playbackWakeMinScoreWithSim(true, true, true, 0.918));
 
-    // 无声纹库 / 未匹配访客：静默期 0.21，外放期 0.23
-    try std.testing.expectEqual(@as(f32, 0.21), playbackWakeMinScore(false, false, false));
-    try std.testing.expectEqual(@as(f32, 0.21), playbackWakeMinScore(false, true, false));
-    try std.testing.expectEqual(@as(f32, 0.23), playbackWakeMinScore(true, false, false));
-    try std.testing.expectEqual(@as(f32, 0.23), playbackWakeMinScore(true, true, false));
+    // 已注册但低相似串音/绘本（sim < 0.84）：按访客严格门槛（安静 0.34，外放 0.36）
+    try std.testing.expectEqual(@as(f32, 0.34), playbackWakeMinScoreWithSim(false, true, true, 0.839));
+    try std.testing.expectEqual(@as(f32, 0.36), playbackWakeMinScoreWithSim(true, true, true, 0.826));
+    try std.testing.expect(0.30 < playbackWakeMinScoreWithSim(false, true, true, 0.746));
 
-    try std.testing.expect(0.200 < playbackWakeMinScore(false, true, false));
-    try std.testing.expect(0.220 < playbackWakeMinScore(true, true, false));
-    try std.testing.expect(0.293 >= playbackWakeMinScore(true, true, false));
+    // 无声纹库 / 未匹配访客：静默期 0.34，外放期 0.36
+    try std.testing.expectEqual(@as(f32, 0.34), playbackWakeMinScore(false, false, false));
+    try std.testing.expectEqual(@as(f32, 0.34), playbackWakeMinScore(false, true, false));
+    try std.testing.expectEqual(@as(f32, 0.36), playbackWakeMinScore(true, false, false));
+    try std.testing.expectEqual(@as(f32, 0.36), playbackWakeMinScore(true, true, false));
+    try std.testing.expect(0.376 >= playbackWakeMinScoreWithSim(true, true, false, 0.75));
+}
+
+test "shouldSkipWakeSound blocks tail reverb decay and enforces 200ms hold" {
+    // 95ms 早期尾音即便高达 386787 也不跳过
+    try std.testing.expect(!shouldSkipWakeSound(95, 386_787, 300_000, 12, false));
+    try std.testing.expect(!shouldSkipWakeSound(199, 300_000, 300_000, 12, false));
+    // 200ms 后但处于混响衰减态（mean_sq < 0.8 * prev）不跳过
+    try std.testing.expect(!shouldSkipWakeSound(220, 270_000, 400_000, 12, false));
+    // 200ms 后旧门限 105856..259999 不跳过（shift=12 门限 260000）
+    try std.testing.expect(!shouldSkipWakeSound(220, 180_000, 150_000, 12, false));
+    // 真正的持续高能连说 (>=260000 且未明显衰减) 才跳过
+    try std.testing.expect(shouldSkipWakeSound(220, 280_000, 260_000, 12, false));
+    // 外放期门限 ×8 (2,080,000)
+    try std.testing.expect(!shouldSkipWakeSound(250, 1_500_000, 1_400_000, 12, true));
+    try std.testing.expect(shouldSkipWakeSound(250, 2_200_000, 2_000_000, 12, true));
+    // shift=13 / shift=14 缩放门限
+    try std.testing.expect(!shouldSkipWakeSound(220, 64_999, 60_000, 13, false));
+    try std.testing.expect(shouldSkipWakeSound(220, 65_000, 65_000, 13, false));
+    try std.testing.expect(!shouldSkipWakeSound(220, 15_999, 10_000, 14, false));
+    try std.testing.expect(shouldSkipWakeSound(220, 16_000, 16_000, 14, false));
 }

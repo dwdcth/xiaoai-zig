@@ -522,12 +522,14 @@ fn runMain(init: std.process.Init) !void {
     var wake_child_pid: std.posix.pid_t = 0; // 本地唤醒提示音 aplay 子进程 PID（非阻塞回收）
     var pause_child_pid: std.posix.pid_t = 0; // 无条件暂停 mphelper pause 子进程 PID（非阻塞回收）
     var wake_sound_played = false;
-    var wake_sound_due_ms: u64 = 0; // 240ms(安静)/320ms(外放) 连说检测窗口：安静到期才播「我在」，连说则直接取消
+    var wake_sound_due_ms: u64 = 0; // 280ms(安静)/340ms(外放) 连说检测窗口：安静到期才播「我在」，真连说则仅清 due_ms
     var last_wake_sound_ms: u64 = 0;
-    var last_ox_wake_ms: u64 = 0; // 最近一次唤醒 A 命中时刻（兼作 95ms 混响屏蔽与 45s 会话安全超时基准）
+    var last_ox_wake_ms: u64 = 0; // 最近一次唤醒 A 命中时刻（兼作 200ms 尾音屏蔽与 45s 会话安全超时基准）
     var ox_dialog_active: bool = false; // 会话全周期保持远场自适应增益（含多轮追问窗），finish/close/45s 超时清零
     var asr_gain_env: f32 = 1.0; // 帧间语音包络拖尾保持（硬上限 3 块 ~270ms 平滑释放，防底噪拖住 VAD）
     var asr_hold_chunks: u8 = 0;
+    var prev_raw_msq: u64 = 0; // 上一块未过 AGC 的波束能量（用于识别尾音混响衰减）
+    var ambient_rms_ema: f32 = 65.0; // 慢速环境底噪基线（非唤醒且非播音期更新，clamp 50..240）
     defer if (builtin.os.tag == .linux and wake_child_pid > 0) lx06_mod.reapBlocking(wake_child_pid);
     defer if (builtin.os.tag == .linux and pause_child_pid > 0) lx06_mod.reapBlocking(pause_child_pid);
 
@@ -692,19 +694,18 @@ fn runMain(init: std.process.Init) !void {
                 if (chunk_s32_max > dbg_peak_s32) dbg_peak_s32 = chunk_s32_max;
             }
 
-            // 连说检测：按 s32_shift 同步缩放 mean_sq 门限；命中后前 95ms（第 1 个残余混响块）不跳过「我在」；
-            // 外放排空期 (hw_playing=true) 仅超强近讲人声 (×8) 才跳过，防止尚未停透的音乐残余或混响误取消提示音。
-            const cont_msq_thresh: u64 = if (cfg.s32_shift <= 12) 18000 else if (cfg.s32_shift == 13) 4500 else 1125;
-            const eff_cont_thresh: u64 = if (hw_playing) cont_msq_thresh * 8 else cont_msq_thresh;
+            // 连说检测：>=200ms 后才允许跳过，门限 shift<=12 为 260000（外放 ×8），且未处于衰减态；
+            // 跳过时仅清 wake_sound_due_ms，严禁更新 last_wake_sound_ms / wake_sound_played。
+            const wake_elapsed_ms: u64 = if (last_ox_wake_ms == 0) 0 else t_now -| last_ox_wake_ms;
             if (wake_sound_due_ms != 0 and
-                (last_ox_wake_ms == 0 or t_now -| last_ox_wake_ms >= 95) and
-                mean_sq >= eff_cont_thresh)
+                router_mod.shouldSkipWakeSound(wake_elapsed_ms, mean_sq, prev_raw_msq, cfg.s32_shift, hw_playing))
             {
                 wake_sound_due_ms = 0;
-                wake_sound_played = true;
-                last_wake_sound_ms = t_now;
-                log.print("[kws] 检测到连说语音 (mean_sq={d}, hw={any})，跳过「我在」提示音\n", .{ mean_sq, hw_playing });
+                log.print("[kws] 检测到连说语音 (elapsed={d}ms, mean_sq={d}, prev={d}, hw={any})，跳过「我在」提示音\n", .{
+                    wake_elapsed_ms, mean_sq, prev_raw_msq, hw_playing,
+                });
             }
+            prev_raw_msq = mean_sq;
 
             // 将未过 AGC 的干净 6 麦波束人声写入 1.6s 声纹滚动窗，并响应网页端声纹录制
             for (kws_mono[0..out_frames]) |s| {
@@ -720,6 +721,12 @@ fn runMain(init: std.process.Init) !void {
                 asr_hold_chunks = 0;
             }
             const in_post_wake = ox_dialog_active and (t_now -| last_ox_wake_ms < 45_000);
+            if (!in_post_wake and !ref_playing) {
+                const raw_rms: f32 = @sqrt(@as(f32, @floatFromInt(mean_sq)));
+                const amb_alpha: f32 = if (raw_rms > ambient_rms_ema) 0.008 else 0.04;
+                ambient_rms_ema = std.math.clamp(ambient_rms_ema * (1.0 - amb_alpha) + raw_rms * amb_alpha, 50.0, 240.0);
+            }
+            const effective_quiet_rms: f32 = @max(cfg.asr_gain_quiet_rms, ambient_rms_ema * 1.38);
             if (!cli.kws_only) {
                 @memcpy(asr_mono[0..out_frames], kws_mono[0..out_frames]);
                 const raw_gain = aec_agc_mod.computeFarFieldAsrGainTuned(
@@ -728,7 +735,7 @@ fn runMain(init: std.process.Init) !void {
                     in_post_wake,
                     hw_playing,
                     cfg.s32_shift,
-                    cfg.asr_gain_quiet_rms,
+                    effective_quiet_rms,
                     cfg.asr_gain_max,
                 );
                 var asr_gain = raw_gain;
@@ -816,14 +823,15 @@ fn runMain(init: std.process.Init) !void {
                                 spk_match = web_state.vp_bank.identify(&feat, cfg.voiceprint_threshold);
                                 web_state.mu.unlock(io);
                             }
-                            const min_score = router_mod.playbackWakeMinScore(
+                            const min_score = router_mod.playbackWakeMinScoreWithSim(
                                 aec_active,
                                 cfg.voiceprint_enabled and vp_count > 0,
                                 spk_match.is_registered,
+                                spk_match.similarity,
                             );
                             if (hit.score < min_score) {
-                                log.print("[kws] 低分误触发拦截 @{s} score={d:.3} < {d:.2} (aec={any}, reg={any}, f0={d:.1}Hz)\n", .{
-                                    hit.phrase, hit.score, min_score, aec_active, spk_match.is_registered, spk_match.f0_median_hz,
+                                log.print("[kws] 低分误触发拦截 @{s} score={d:.3} < {d:.2} (aec={any}, reg={any}, sim={d:.3}, f0={d:.1}Hz)\n", .{
+                                    hit.phrase, hit.score, min_score, aec_active, spk_match.is_registered, spk_match.similarity, spk_match.f0_median_hz,
                                 });
                                 kws_dec.reset();
                                 continue;
@@ -884,8 +892,8 @@ fn runMain(init: std.process.Init) !void {
                                         })) |child| {
                                             if (child.id) |pid| pause_child_pid = pid;
                                         } else |_| {}
-                                        // 2) 外放打断唤醒延迟 320ms 给 mphelper pause 排空，安静态延迟 240ms 防远场混响尾音吞掉「我在」
-                                        const wake_delay_ms: u64 = if (hw_playing or aec_active) 320 else 240;
+                                        // 2) 外放打断唤醒延迟 340ms 给 mphelper pause 排空，安静态延迟 280ms 防远场混响尾音吞掉「我在」
+                                        const wake_delay_ms: u64 = if (hw_playing or aec_active) 340 else 280;
                                         if (wake_child_pid == 0 and
                                             (!wake_sound_played or t_now -| last_wake_sound_ms >= 1500))
                                         {
@@ -919,7 +927,7 @@ fn runMain(init: std.process.Init) !void {
             }
         } // if (have_capture_chunk)：DSP/KWS 段（无新录音块时直达下方 play 泵水，消除 90ms 断音）
 
-        // 240ms(安静)/320ms(外放) 连说检测期已过且期间安静 → 此时才异步播本地「我在」提示音
+        // 280ms(安静)/340ms(外放) 连说检测期已过且期间安静 → 此时才异步播本地「我在」提示音
         if (builtin.os.tag == .linux and wake_sound_due_ms != 0 and t_now >= wake_sound_due_ms) {
             wake_sound_due_ms = 0;
             if (wake_child_pid == 0) {
