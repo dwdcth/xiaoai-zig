@@ -415,29 +415,48 @@ func (c *LXClient) Download(ctx context.Context, track *LXTrack, targetPath stri
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return fmt.Errorf("lx download failed: status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
+	if strings.HasPrefix(ct, "text/") || ct == "application/json" || ct == "application/xml" || ct == "application/xhtml+xml" {
+		snippetBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return fmt.Errorf("lx download unexpected content-type %q: %s", ct, strings.TrimSpace(string(snippetBytes)))
+	}
 
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
 		return err
 	}
-	tmpPath := targetPath + ".tmp"
-	out, err := os.Create(tmpPath)
+	out, err := os.CreateTemp(filepath.Dir(targetPath), ".lx-download-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmpPath := out.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 	written, copyErr := io.Copy(out, resp.Body)
 	closeErr := out.Close()
 	if copyErr != nil {
-		_ = os.Remove(tmpPath)
 		return copyErr
 	}
 	if closeErr != nil {
-		_ = os.Remove(tmpPath)
 		return closeErr
 	}
+	if written == 0 {
+		return errors.New("lx download returned empty body (0 bytes)")
+	}
+	if resp.ContentLength > 0 && written < resp.ContentLength {
+		return fmt.Errorf("lx download incomplete: got %d/%d bytes", written, resp.ContentLength)
+	}
+	if err := validateAudioFile(tmpPath); err != nil {
+		return fmt.Errorf("lx download invalid audio (%d bytes): %w", written, err)
+	}
+	_ = os.Chmod(tmpPath, 0644)
 	if err := os.Rename(tmpPath, targetPath); err != nil {
-		_ = os.Remove(tmpPath)
 		return err
 	}
+	renamed = true
 	log.Printf("🌐 [music/lx] download response: saved=%s bytes=%d", targetPath, written)
 	return nil
 }

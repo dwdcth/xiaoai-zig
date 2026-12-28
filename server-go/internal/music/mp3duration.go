@@ -119,9 +119,26 @@ func probeMP3Duration(path string, fileSize int64) (time.Duration, error) {
 		return 0, errNoMP3Frame
 	}
 
-	start := int(mp3ID3v2Size(buf))
-	if start < 0 || start >= len(buf) {
-		return 0, errNoMP3Frame
+	start := 0
+	baseOffset := int64(0)
+	if id3Size := mp3ID3v2Size(buf); id3Size > 0 {
+		if id3Size >= fileSize {
+			return 0, errNoMP3Frame
+		}
+		if id3Size < int64(len(buf)) {
+			start = int(id3Size)
+		} else {
+			if _, err := f.Seek(id3Size, io.SeekStart); err != nil {
+				return 0, err
+			}
+			n, err = io.ReadFull(f, buf)
+			if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+				return 0, err
+			}
+			buf = buf[:n]
+			baseOffset = id3Size
+			start = 0
+		}
 	}
 
 	for i := start; i+4 <= len(buf); i++ {
@@ -132,7 +149,7 @@ func probeMP3Duration(path string, fileSize int64) (time.Duration, error) {
 		if !ok {
 			continue
 		}
-		audioBytes := fileSize - int64(i)
+		audioBytes := fileSize - (baseOffset + int64(i))
 		if audioBytes <= 0 || info.BitrateKbps <= 0 {
 			return 0, errNoMP3Frame
 		}

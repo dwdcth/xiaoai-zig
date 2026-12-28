@@ -129,7 +129,7 @@ func (m *Module) localItem(path string) (SongItem, bool) {
 	if path == "" || m.fileSrv == nil {
 		return SongItem{}, false
 	}
-	if _, err := os.Stat(path); err != nil {
+	if info, err := os.Stat(path); err != nil || info.IsDir() || info.Size() == 0 {
 		return SongItem{}, false
 	}
 	song, ok := m.indexer.SongByPath(path)
@@ -434,7 +434,7 @@ func (m *Module) hydratePlaybackState(rec PlaybackStateRecord) PlaybackStateReco
 			lazy.DurationMs = it.DurationMs
 			return lazy, true
 		}
-		if _, err := os.Stat(it.Path); err != nil {
+		if info, err := os.Stat(it.Path); err != nil || info.IsDir() || info.Size() == 0 {
 			return SongItem{}, false
 		}
 		if m.fileSrv == nil {

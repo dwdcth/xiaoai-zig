@@ -1160,11 +1160,24 @@ func (m *Module) downloadLXTrack(ctx context.Context, track *LXTrack, fallbackNa
 		filename = sanitizeMusicFilename(name + ext)
 	}
 	targetPath := filepath.Join(dir, filename)
+	needDownload := true
 	if _, err := os.Stat(targetPath); err == nil {
-		log.Printf("🌐 [music/lx] downloaded file exists, reuse: %s", targetPath)
-	} else {
+		if verr := validateAudioFile(targetPath); verr == nil {
+			log.Printf("🌐 [music/lx] downloaded file exists, reuse: %s", targetPath)
+			needDownload = false
+		} else {
+			log.Printf("⚠️ [music/lx] 检测到损坏/空缓存文件，删除并重新下载: target=%s err=%v", targetPath, verr)
+			_ = os.Remove(targetPath)
+		}
+	}
+	if needDownload {
 		if err := m.lx.Download(ctx, track, targetPath); err != nil {
 			log.Printf("⚠️ [music/lx] 下载失败: target=%s err=%v", targetPath, err)
+			return SongItem{}, false
+		}
+		if verr := validateAudioFile(targetPath); verr != nil {
+			log.Printf("⚠️ [music/lx] 下载文件校验失败，已删除: target=%s err=%v", targetPath, verr)
+			_ = os.Remove(targetPath)
 			return SongItem{}, false
 		}
 	}

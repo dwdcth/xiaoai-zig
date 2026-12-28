@@ -215,6 +215,9 @@ func (i *Indexer) AddSong(path string) error {
 	if info.IsDir() {
 		return fmt.Errorf("AddSong: %s is a directory", abs)
 	}
+	if info.Size() == 0 {
+		return fmt.Errorf("AddSong: %s is empty (0 bytes)", abs)
+	}
 
 	i.mu.RLock()
 	var existing *IndexedSong
@@ -345,6 +348,10 @@ func (i *Indexer) Refresh() error {
 				return nil
 			}
 			if info.IsDir() {
+				return nil
+			}
+			if info.Size() == 0 {
+				log.Printf("⚠️ [music/idx] 跳过空音频文件 (0 bytes): %s", path)
 				return nil
 			}
 			ext := strings.ToLower(filepath.Ext(path))

@@ -141,6 +141,105 @@ func probeWAV(f *os.File) (time.Duration, error) {
 	}
 }
 
+const minValidAudioBytes = 128
+
+// validateAudioFile verifies that path points to a non-empty file with a recognized,
+// structurally valid audio header so empty/HTML/JSON/corrupt downloads are rejected.
+func validateAudioFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("audio path is a directory: %s", path)
+	}
+	if info.Size() == 0 {
+		return errors.New("empty audio file (0 bytes)")
+	}
+	if info.Size() < minValidAudioBytes {
+		return fmt.Errorf("audio file too small (%d bytes)", info.Size())
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	head := make([]byte, 12)
+	n, _ := io.ReadFull(f, head)
+	head = head[:n]
+
+	switch {
+	case bytes.HasPrefix(head, []byte("ID3")):
+		id3Size := mp3ID3v2Size(head)
+		if id3Size < 10 || id3Size >= info.Size() {
+			return errors.New("invalid ID3 header size")
+		}
+		if _, err := probeMP3Duration(path, info.Size()); err == nil {
+			return nil
+		}
+		if _, err := f.Seek(id3Size, io.SeekStart); err != nil {
+			return err
+		}
+		payload := make([]byte, mp3ProbeReadBytes)
+		pn, _ := io.ReadFull(f, payload)
+		payload = payload[:pn]
+		if bytes.HasPrefix(payload, []byte("fLaC")) || hasADTSHeader(payload) {
+			return nil
+		}
+		return errors.New("invalid audio payload after ID3 header")
+	case bytes.HasPrefix(head, []byte("fLaC")):
+		_, err := probeFLAC(f)
+		return err
+	case len(head) >= 8 && string(head[4:8]) == "ftyp":
+		_, err := probeMP4(f, info.Size())
+		return err
+	case len(head) >= 12 && string(head[0:4]) == "RIFF" && string(head[8:12]) == "WAVE":
+		_, err := probeWAV(f)
+		return err
+	case bytes.HasPrefix(head, []byte("OggS")) || bytes.HasPrefix(head, []byte("MAC ")):
+		return nil
+	default:
+		if _, err := probeMP3Duration(path, info.Size()); err == nil {
+			return nil
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		buf := make([]byte, mp3ProbeReadBytes)
+		bn, _ := io.ReadFull(f, buf)
+		buf = buf[:bn]
+		if hasADTSHeader(buf) {
+			return nil
+		}
+		return errors.New("unrecognized or corrupt audio file")
+	}
+}
+
+func hasADTSHeader(buf []byte) bool {
+	for i := 0; i+7 <= len(buf); i++ {
+		if buf[i] != 0xFF || (buf[i+1]&0xF6) != 0xF0 {
+			continue
+		}
+		sampleRateIdx := (buf[i+2] >> 2) & 0x0F
+		if sampleRateIdx >= 13 {
+			continue
+		}
+		frameLen := int(buf[i+3]&0x03)<<11 | int(buf[i+4])<<3 | int(buf[i+5]>>5)
+		if frameLen < 7 {
+			continue
+		}
+		if i+frameLen+2 <= len(buf) {
+			if buf[i+frameLen] != 0xFF || (buf[i+frameLen+1]&0xF6) != 0xF0 {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // durationProbeable 这种扩展名是否应该尝试探测时长（用于索引回填判断）。
 func durationProbeable(path string) bool {
 	switch strings.ToLower(pathExt(path)) {
