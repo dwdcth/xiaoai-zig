@@ -10,16 +10,20 @@ pub const MAX_INI_BYTES: usize = 16 * 1024;
 pub const Config = struct {
     /// arecord 设备名（LX06 asound.conf 共享录音别名 noop）
     alsa_device: []const u8 = "noop",
-    /// s32_shift 增益档位：14=原厂, 13=+6dB 推荐（儿童/远场）, 12=极高（范围 8..16）
+    /// s32_shift 增益档位：14=原厂, 13=+6dB, 12=+12dB 远场推荐（安全范围 12..14，禁止 <=11 防削波）
     s32_shift: u5 = 13,
     /// 播放增益（tanh 0.80 膝点软限幅，默认 2.60，合法范围 (0, 3.0]）
     playback_gain: f32 = 2.60,
 
     // --- KWS 唤醒 ---
     kws_agc: bool = true,
+    kws_debug_phones: bool = false,
     kws_threshold: f32 = 0.10,
     kws_score: f32 = 2.6,
     exit_playback_threshold: f32 = 0.75,
+    /// 唤醒后远场上行增益过渡起点 RMS 与上限（s32_shift=12 推荐 quiet=85 / max=10）
+    asr_gain_quiet_rms: f32 = 85.0,
+    asr_gain_max: f32 = 10.0,
     /// 自定义唤醒词（单行分号分隔，如 `小智小智=xiao3 zhi4 xiao3 zhi4; 豆包豆包=dou4 bao1 dou4 bao1`；留空走默认词表）
     keywords: []const u8 = "",
     keywords_file: []const u8 = "",
@@ -66,9 +70,12 @@ pub const Config = struct {
     web_password: []const u8 = "",
 
     pub fn validate(self: *const Config) !void {
-        if (self.s32_shift < 8 or self.s32_shift > 16) return error.InvalidS32Shift;
+        if (self.s32_shift < 12 or self.s32_shift > 14) return error.InvalidS32Shift;
         if (self.playback_gain <= 0.0 or self.playback_gain > 3.0) return error.InvalidPlaybackGain;
         if (self.kws_threshold <= 0.0 or self.kws_threshold > 1.0) return error.InvalidKwsThreshold;
+        if (self.kws_score < 1.5 or self.kws_score > 4.0) return error.InvalidKwsScore;
+        if (self.asr_gain_quiet_rms < 10.0 or self.asr_gain_quiet_rms > 200.0) return error.InvalidAsrGainQuietRms;
+        if (self.asr_gain_max < 8.0 or self.asr_gain_max > 18.0) return error.InvalidAsrGainMax;
         if (self.exit_playback_threshold < 0.30 or self.exit_playback_threshold > 1.0) return error.InvalidExitThreshold;
         if (self.doubao_end_smooth_window_ms < 500 or self.doubao_end_smooth_window_ms > 50000) return error.InvalidSmoothWindow;
         if (self.smart_turn_complete_ms < 300 or self.smart_turn_complete_ms > 10000) return error.InvalidSmartTurnMs;
@@ -116,7 +123,7 @@ pub const Config = struct {
             } else if (std.mem.eql(u8, section, "realtime.o2")) {
                 if (std.mem.eql(u8, key, "voice")) cfg.doubao_voice = val else if (std.mem.eql(u8, key, "end_smooth_window_ms")) cfg.doubao_end_smooth_window_ms = try std.fmt.parseInt(u32, val, 10) else if (std.mem.eql(u8, key, "websearch_api_key")) cfg.doubao_websearch_api_key = val else if (std.mem.eql(u8, key, "websearch_type")) cfg.doubao_websearch_type = val;
             } else if (std.mem.eql(u8, section, "wakeup")) {
-                if (std.mem.eql(u8, key, "kws_agc")) cfg.kws_agc = parseBool(val) else if (std.mem.eql(u8, key, "say_hello")) cfg.say_hello = val else if (std.mem.eql(u8, key, "keywords")) cfg.keywords = val else if (std.mem.eql(u8, key, "keywords_file")) cfg.keywords_file = val else if (std.mem.eql(u8, key, "s32_shift")) cfg.s32_shift = try std.fmt.parseInt(u5, val, 10) else if (std.mem.eql(u8, key, "kws_threshold")) cfg.kws_threshold = try std.fmt.parseFloat(f32, val) else if (std.mem.eql(u8, key, "kws_score")) cfg.kws_score = try std.fmt.parseFloat(f32, val) else if (std.mem.eql(u8, key, "exit_playback_threshold")) cfg.exit_playback_threshold = try std.fmt.parseFloat(f32, val) else if (std.mem.eql(u8, key, "weights_path")) cfg.weights_path = val else if (std.mem.eql(u8, key, "graph_path")) cfg.graph_path = val;
+                if (std.mem.eql(u8, key, "kws_agc")) cfg.kws_agc = parseBool(val) else if (std.mem.eql(u8, key, "kws_debug_phones")) cfg.kws_debug_phones = parseBool(val) else if (std.mem.eql(u8, key, "say_hello")) cfg.say_hello = val else if (std.mem.eql(u8, key, "keywords")) cfg.keywords = val else if (std.mem.eql(u8, key, "keywords_file")) cfg.keywords_file = val else if (std.mem.eql(u8, key, "s32_shift")) cfg.s32_shift = try std.fmt.parseInt(u5, val, 10) else if (std.mem.eql(u8, key, "kws_threshold")) cfg.kws_threshold = try std.fmt.parseFloat(f32, val) else if (std.mem.eql(u8, key, "kws_score")) cfg.kws_score = try std.fmt.parseFloat(f32, val) else if (std.mem.eql(u8, key, "asr_gain_quiet_rms")) cfg.asr_gain_quiet_rms = try std.fmt.parseFloat(f32, val) else if (std.mem.eql(u8, key, "asr_gain_max")) cfg.asr_gain_max = try std.fmt.parseFloat(f32, val) else if (std.mem.eql(u8, key, "exit_playback_threshold")) cfg.exit_playback_threshold = try std.fmt.parseFloat(f32, val) else if (std.mem.eql(u8, key, "weights_path")) cfg.weights_path = val else if (std.mem.eql(u8, key, "graph_path")) cfg.graph_path = val;
             } else if (std.mem.eql(u8, section, "conversation")) {
                 if (std.mem.eql(u8, key, "idle_seconds")) cfg.idle_seconds = try std.fmt.parseInt(u32, val, 10) else if (std.mem.eql(u8, key, "smart_turn")) cfg.smart_turn = parseBool(val) else if (std.mem.eql(u8, key, "smart_turn_complete_ms")) cfg.smart_turn_complete_ms = try std.fmt.parseInt(u32, val, 10);
             } else if (std.mem.eql(u8, section, "audio")) {
@@ -149,7 +156,8 @@ pub const Config = struct {
             "[realtime]\nprotocol = {s}\nurl = {s}\napi_key = {s}\napp_key = {s}\nbot_name = {s}\n" ++
                 "system_role = {s}\nspeaking_style = {s}\nca_cert = {s}\n\n" ++
                 "[realtime.o2]\nvoice = {s}\nend_smooth_window_ms = {d}\nwebsearch_api_key = {s}\nwebsearch_type = {s}\n\n" ++
-                "[wakeup]\ns32_shift = {d}\nkws_agc = {s}\nkws_threshold = {d:.2}\nkws_score = {d:.2}\n" ++
+                "[wakeup]\ns32_shift = {d}\nkws_agc = {s}\nkws_debug_phones = {s}\nkws_threshold = {d:.2}\nkws_score = {d:.2}\n" ++
+                "asr_gain_quiet_rms = {d:.1}\nasr_gain_max = {d:.1}\n" ++
                 "exit_playback_threshold = {d:.2}\nsay_hello = {s}\nkeywords = ",
             .{
                 self.doubao_protocol,
@@ -166,8 +174,11 @@ pub const Config = struct {
                 self.doubao_websearch_type,
                 self.s32_shift,
                 if (self.kws_agc) "on" else "off",
+                if (self.kws_debug_phones) "on" else "off",
                 self.kws_threshold,
                 self.kws_score,
+                self.asr_gain_quiet_rms,
+                self.asr_gain_max,
                 self.exit_playback_threshold,
                 self.say_hello,
             },
@@ -268,8 +279,9 @@ test "parseIni parses sections, values, servers and enforces bounds" {
     try std.testing.expectEqualStrings("ws://192.168.1.10:4399", cfg.servers()[0]);
     try std.testing.expectEqualStrings("ws://192.168.1.10:4400", cfg.servers()[1]);
 
-    // 越界参数必须拒绝
+    // 越界参数必须拒绝（含 s32_shift <= 11 禁用）
     try std.testing.expectError(error.InvalidPlaybackGain, Config.parseIni("[audio]\nplayback_gain = 4.5\n"));
+    try std.testing.expectError(error.InvalidS32Shift, Config.parseIni("[wakeup]\ns32_shift = 11\n"));
 
     // serializeIni -> parseIni 往返一致（含 [web] 与 [voiceprint]）
     var ser_buf: [4096]u8 = undefined;

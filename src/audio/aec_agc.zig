@@ -667,13 +667,24 @@ pub const KwsAgc = struct {
         self.processMode(samples, false);
     }
 
-    /// 远场增强因果 AGC：`aec_active` 时适当收紧增益上限（14× / 10×），
-    /// 避免外放残余底噪被过度放大诱发误唤醒；非播报远场允许爬升至 20× / 14×。
+    /// 远场增强因果 AGC：`aec_active` 时收紧增益上限避免放大残余回声；
+    /// `s32_shift <= 12`（已 +6dB）时适当收敛上限（14×/9×，播报期 10×/7×）防推高底噪。
     pub fn processMode(self: *KwsAgc, samples: []i16, aec_active: bool) void {
+        self.processModeShift(samples, aec_active, 13);
+    }
+
+    pub fn processModeShift(self: *KwsAgc, samples: []i16, aec_active: bool, s32_shift: u5) void {
         const target_rms: f64 = 0.075; // -22.5 dBFS
-        const max_gain: f64 = if (aec_active) 14.0 else 20.0;
-        const quiet_max_gain: f64 = if (aec_active) 10.0 else 14.0;
-        const quiet_env_thresh: f64 = 5.0e-7; // RMS ≈ 23.2 S16（原 2.0e-6 ≈ 46.3）
+        const hi_shift = s32_shift <= 12;
+        const max_gain: f64 = if (hi_shift)
+            (if (aec_active) 10.0 else 14.0)
+        else
+            (if (aec_active) 14.0 else 20.0);
+        const quiet_max_gain: f64 = if (hi_shift)
+            (if (aec_active) 7.0 else 9.0)
+        else
+            (if (aec_active) 10.0 else 14.0);
+        const quiet_env_thresh: f64 = if (hi_shift) 2.0e-6 else 5.0e-7;
         const peak_ceiling: f64 = 26000.0;
         const knee: f64 = 26000.0;
         const headroom: f64 = 32767.0 - knee; // 6767.0
@@ -724,11 +735,37 @@ pub const KwsAgc = struct {
 ///   * 真语音 (>=45 RMS) 平滑自适应 10.5× → 15.0×，受 26000 S16 峰值封顶保护。
 /// - 非唤醒期：`hw_playing` 3.5×，静默 8.0×。
 pub fn computeFarFieldAsrGain(samples: []const i16, wake_playing: bool, in_post_wake: bool, hw_playing: bool) f32 {
+    return computeFarFieldAsrGainTuned(samples, wake_playing, in_post_wake, hw_playing, 13, 25.0, 15.0);
+}
+
+/// 可调参 + `s32_shift` 感知的唤醒后上行 ASR 增益（热路径零堆分配）：
+/// - `wake_playing`：固定 1.5×；
+/// - `s32_shift <= 12`（安静波束 RMS≈56..72 S16）：底噪区 base=3.25×、过渡 mid=5.25×、闲置 4.0×/播歌 2.0×，
+///   确保 quiet_rms=85 时安静底噪稳低于 server-go rms_threshold=0.013；
+/// - `s32_shift == 13`：base=6.5×、mid=10.5×、闲置 8.0×/播歌 3.5×；
+/// - `max_gain_in` 网页端可调（8.0..18.0），并受 26000 S16 峰值封顶保护。
+pub fn computeFarFieldAsrGainTuned(
+    samples: []const i16,
+    wake_playing: bool,
+    in_post_wake: bool,
+    hw_playing: bool,
+    s32_shift: u5,
+    quiet_rms_in: f32,
+    max_gain_in: f32,
+) f32 {
     if (wake_playing) return 1.5;
-    if (!in_post_wake) return if (hw_playing) 3.5 else 8.0;
-    const base_gain: f64 = 6.5;
-    const mid_gain: f64 = 10.5;
-    const max_gain: f64 = 15.0;
+    const hi_shift = s32_shift <= 12;
+    if (!in_post_wake) {
+        return if (hi_shift)
+            (if (hw_playing) @as(f32, 2.0) else @as(f32, 4.0))
+        else
+            (if (hw_playing) @as(f32, 3.5) else @as(f32, 8.0));
+    }
+    const base_gain: f64 = if (hi_shift) 3.25 else 6.5;
+    const mid_gain: f64 = if (hi_shift) 5.25 else 10.5;
+    const max_gain: f64 = @max(mid_gain, @as(f64, std.math.clamp(max_gain_in, 8.0, 18.0)));
+    const q_rms: f64 = std.math.clamp(@as(f64, quiet_rms_in), 10.0, 200.0);
+    const trans_span: f64 = if (hi_shift) 30.0 else 20.0;
     if (samples.len == 0) return @floatCast(base_gain);
     var sum_sq: f64 = 0;
     var peak: f64 = 0;
@@ -739,12 +776,12 @@ pub fn computeFarFieldAsrGain(samples: []const i16, wake_playing: bool, in_post_
         if (av > peak) peak = av;
     }
     const rms = @sqrt(sum_sq / @as(f64, @floatFromInt(samples.len)));
-    if (rms < 25.0) return @floatCast(base_gain);
-    const desired: f64 = if (rms < 45.0)
-        base_gain + ((rms - 25.0) / 20.0) * (mid_gain - base_gain)
+    if (rms < q_rms) return @floatCast(base_gain);
+    const desired: f64 = if (rms < q_rms + trans_span)
+        base_gain + ((rms - q_rms) / trans_span) * (mid_gain - base_gain)
     else blk: {
         const target_gain: f64 = std.math.clamp(1800.0 / rms, mid_gain, max_gain);
-        const ramp: f64 = std.math.clamp((rms - 45.0) / 25.0, 0.0, 1.0);
+        const ramp: f64 = std.math.clamp((rms - (q_rms + trans_span)) / 25.0, 0.0, 1.0);
         break :blk mid_gain + ramp * (target_gain - mid_gain);
     };
     const peak_cap: f64 = if (peak > 1.0) std.math.clamp(26000.0 / peak, 1.0, max_gain) else max_gain;
@@ -858,6 +895,24 @@ test "KwsAgc far-field fast attack boosts weak voice and caps playback gain" {
     var loud_buf: [160]i16 = @splat(6000);
     const loud_g = computeFarFieldAsrGain(&loud_buf, false, true, false);
     try std.testing.expect(loud_g > 4.0 and loud_g < 4.5);
+
+    // 4) s32_shift=12 (+6dB)：安静波束 rms=70 稳低于 server-go 0.013；远场 rms=160 抬升至 10.0；AGC 上限收敛至 14.0/10.0
+    var q12: [160]i16 = @splat(70);
+    const q12_g = computeFarFieldAsrGainTuned(&q12, false, true, false, 12, 85.0, 10.0);
+    try std.testing.expectEqual(@as(f32, 3.25), q12_g);
+    try std.testing.expect((70.0 * q12_g) / 32768.0 < 0.013);
+    try std.testing.expectEqual(@as(f32, 4.0), computeFarFieldAsrGainTuned(&q12, false, false, false, 12, 85.0, 10.0));
+    var v12: [160]i16 = @splat(160);
+    try std.testing.expectEqual(@as(f32, 10.0), computeFarFieldAsrGainTuned(&v12, false, true, false, 12, 85.0, 10.0));
+
+    var agc12 = KwsAgc{};
+    var room12: [32000]i16 = undefined;
+    for (&room12, 0..) |*s, i| s.* = if ((i & 1) == 0) 60 else -60;
+    agc12.processModeShift(&room12, false, 12);
+    try std.testing.expect(agc12.gain <= 14.01);
+    var agc12_pb = KwsAgc{};
+    agc12_pb.processModeShift(&room12, true, 12);
+    try std.testing.expect(agc12_pb.gain <= 10.01);
 }
 
 test "SubbandAec achieves >=15 dB echo reduction on synthetic room echo" {

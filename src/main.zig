@@ -297,10 +297,11 @@ fn runMain(init: std.process.Init) !void {
     var kws_dec = try gpa.create(decoder_mod.KeywordDecoder);
     defer gpa.destroy(kws_dec);
     kws_dec.initInPlace();
-    const kws_debug_phones = if (init.environ_map.get("KWS_DEBUG_PHONES")) |v| std.mem.eql(u8, v, "1") else false;
+    const env_kws_debug_phones = if (init.environ_map.get("KWS_DEBUG_PHONES")) |v| std.mem.eql(u8, v, "1") else false;
+    var kws_debug_phones = env_kws_debug_phones or cfg.kws_debug_phones;
     kws_dec.debug_enabled = kws_debug_phones;
     if (kws_debug_phones) {
-        log.print("[kws-dbg] enabled (KWS_DEBUG_PHONES=1)\n", .{});
+        log.print("[kws-dbg] enabled\n", .{});
     }
     var chunker = try gpa.create(zipformer_mod.FbankChunker);
     defer gpa.destroy(chunker);
@@ -568,6 +569,12 @@ fn runMain(init: std.process.Init) !void {
                 if (config_mod.Config.parseIni(hot_ini_buf[0..n])) |new_cfg| {
                     cfg = new_cfg;
                     decim.s32_shift = cfg.s32_shift;
+                    kws_debug_phones = env_kws_debug_phones or cfg.kws_debug_phones;
+                    kws_dec.debug_enabled = kws_debug_phones;
+                    if (!kws_debug_phones) {
+                        kws_dec.debug_toks_len = 0;
+                        kws_dec.debug_blanks = 0;
+                    }
                     aplay.cfg.playback_gain = cfg.playback_gain;
                     router.exit_playback_threshold = cfg.exit_playback_threshold;
                     router.default_backend = if (cfg.doubao_api_key.len > 0) .doubao_o2 else .open_xiaoai_chat;
@@ -597,8 +604,8 @@ fn runMain(init: std.process.Init) !void {
                         }
                     } else |_| {}
 
-                    log.print("[web] hot-reloaded config (shift={d}, gain={d:.2}, vp_th={d:.2}, keywords={d})\n", .{
-                        cfg.s32_shift, cfg.playback_gain, cfg.voiceprint_threshold, cg.num_keywords,
+                    log.print("[web] hot-reloaded config (shift={d}, th={d:.2}, score={d:.2}, dbg={any}, qrms={d:.1}, amax={d:.1}, kw={d})\n", .{
+                        cfg.s32_shift, cfg.kws_threshold, cfg.kws_score, kws_debug_phones, cfg.asr_gain_quiet_rms, cfg.asr_gain_max, cg.num_keywords,
                     });
                 } else |_| {}
             }
@@ -679,8 +686,9 @@ fn runMain(init: std.process.Init) !void {
                 if (chunk_s32_max > dbg_peak_s32) dbg_peak_s32 = chunk_s32_max;
             }
 
-            // 180ms 连说检测：若唤醒后用户没有停顿等「我在」而是直接继续说话，立刻取消本地提示音免抢嘴
-            if (wake_sound_due_ms != 0 and mean_sq >= 2200) {
+            // 180ms 连说检测：按 s32_shift 同步缩放 mean_sq 门限（shift=13 -> 2200，shift=12 -> 8800），防安静底噪误取消「我在」
+            const cont_msq_thresh: u64 = if (cfg.s32_shift <= 12) 8800 else if (cfg.s32_shift == 13) 2200 else 550;
+            if (wake_sound_due_ms != 0 and mean_sq >= cont_msq_thresh) {
                 wake_sound_due_ms = 0;
                 wake_sound_played = true;
                 last_wake_sound_ms = t_now;
@@ -694,19 +702,26 @@ fn runMain(init: std.process.Init) !void {
             }
             web_state.feedRecordingAudio(io, kws_mono[0..out_frames]);
 
-            // open-xiaoai record 上行桥：永不因 wake_playing 物理关麦，确保一句话连说 0 丢字；
-            // wake_playing 固定 1.5×；唤醒后 6.5s 内底噪 (<25) 6.5×、弱音节 (25..45) 6.5×→10.5×、真语音 (>=45) 10.5×→15.0×。
+            // open-xiaoai record 上行桥：永不因 wake_playing 物理关麦；s32_shift 与网页端 quiet_rms/max_gain 实时生效。
             const in_post_wake = (last_ox_wake_ms != 0 and t_now -| last_ox_wake_ms < 6500);
             if (!cli.kws_only) {
                 @memcpy(asr_mono[0..out_frames], kws_mono[0..out_frames]);
-                const asr_gain = aec_agc_mod.computeFarFieldAsrGain(asr_mono[0..out_frames], wake_playing, in_post_wake, hw_playing);
+                const asr_gain = aec_agc_mod.computeFarFieldAsrGainTuned(
+                    asr_mono[0..out_frames],
+                    wake_playing,
+                    in_post_wake,
+                    hw_playing,
+                    cfg.s32_shift,
+                    cfg.asr_gain_quiet_rms,
+                    cfg.asr_gain_max,
+                );
                 aec_agc_mod.scalePcmS16InPlace(asr_mono[0..out_frames], asr_gain);
                 ox_rt.pushRecordPcm(asr_mono[0..out_frames]);
             }
 
-            // KWS 专用因果 AGC（远场 20×/14× 快攻；播报期收紧至 14×/10× 防放大残余回声）
+            // KWS 专用因果 AGC（按 s32_shift 感知调整上限：shift=12 为 14×/9×，播报期 10×/7×）
             if (cfg.kws_agc) {
-                kws_agc.processMode(kws_mono[0..out_frames], aec_active);
+                kws_agc.processModeShift(kws_mono[0..out_frames], aec_active, cfg.s32_shift);
             }
             const t_kws0 = nowMs(io);
             dsp_total_ms += t_kws0 -| t_dsp0;
@@ -725,9 +740,10 @@ fn runMain(init: std.process.Init) !void {
                         const hit_opt = try kws_dec.decodeFrames(&zf, enc_out, &cg);
                         dec_total_ms += nowMs(io) -| t_e1;
                         if (kws_debug_phones) {
+                            const dbg_msq_thresh: u64 = if (cfg.s32_shift <= 12) 480 else 120;
                             const flush_phones = kws_dec.debug_toks_len > 0 and
                                 (kws_dec.debug_blanks >= 3 or kws_dec.debug_toks_len >= 12);
-                            const periodic = mean_sq >= 120 and (t_now -| last_dbg_ms >= 1500);
+                            const periodic = mean_sq >= dbg_msq_thresh and (t_now -| last_dbg_ms >= 1500);
                             if (flush_phones or periodic) {
                                 last_dbg_ms = t_now;
                                 const phones = kws_dec.takeDebugPhones(&dbg_phone_buf);

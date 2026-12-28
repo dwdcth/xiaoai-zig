@@ -55,7 +55,22 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:8px;borde
 <button class="btn sec" onclick="act('led_test')">灯环测试</button>
 <button class="btn sec" onclick="act('reload')">热重载配置</button>
 <button class="btn err" onclick="act('restore_native')">熄灯/让位原生小爱</button>
-</div><div id="m0" class="msg"></div></div></div>
+</div><div id="m0" class="msg"></div></div>
+<details class="card" open><summary style="cursor:pointer;font-size:15px;font-weight:700;color:#f8fafc">远场与唤醒调参（保存即刻生效）</summary>
+<small style="color:var(--mut);display:block;margin:6px 0 8px">安全限制：s32_shift 仅允许 12/13/14（禁用 ≤11 防削波）；勾选音素日志可免 SSH 诊断偏音。</small>
+<div class="row">
+<div><label>s32_shift (12=+12dB 推荐 / 13=+6dB / 14=原厂)</label><select id="ff_shift"><option value="12">12（+12dB 远场推荐）</option><option value="13">13（+6dB）</option><option value="14">14（原厂）</option></select></div>
+<div><label>kws_threshold (0.10~0.40)</label><input id="ff_th" type="number" step="0.01" min="0.10" max="0.40"></div>
+<div><label>kws_score (1.5~4.0)</label><input id="ff_sc" type="number" step="0.1" min="1.5" max="4.0"></div>
+<div><label>asr_gain_quiet_rms (底噪起点 RMS 10~200)</label><input id="ff_qrms" type="number" step="5" min="10" max="200"></div>
+<div><label>asr_gain_max (远场上行上限 8.0~18.0)</label><input id="ff_amax" type="number" step="0.5" min="8.0" max="18.0"></div>
+<div style="display:flex;align-items:flex-end;padding-bottom:6px"><label style="margin:0"><input id="ff_dbg" type="checkbox" style="width:auto"> 开启 [kws-dbg] 音素日志 (kws_debug_phones)</label></div>
+</div>
+<label>唤醒词与偏音规则 keywords（每行一条或分号分隔）</label>
+<textarea id="ff_kw" placeholder="小智小智=xiao3 zhi4 xiao3 zhi4"></textarea>
+<div class="btns"><button class="btn ok" type="button" onclick="saveFF()">保存远场参数并实时生效</button></div>
+<div id="mff" class="msg"></div>
+</details></div>
 <div id="p1" class="pane">
 <div class="card"><h2>录入家庭成员声纹（直接用音箱 6 麦波束录制 3 秒）</h2>
 <div class="row">
@@ -94,7 +109,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:8px;borde
 <textarea name="keywords" id="kwBox" placeholder="例如：\n小智小智=xiao3 zhi4 xiao3 zhi4\n豆包豆包=dou4 bao1 dou4 bao1"></textarea>
 </div>
 <div class="card"><h2>6 麦唤醒、声纹与音频增益</h2><div class="row">
-<div><label>麦克风增益 s32_shift (14=原厂, 13=儿童/远场推荐, 12=极高)</label><input name="s32_shift" type="number" min="8" max="16"></div>
+<div><label>麦克风增益 s32_shift (12=+12dB推荐, 13=+6dB, 14=原厂)</label><input name="s32_shift" type="number" min="12" max="14"></div>
 <div><label>播放音量增益 playback_gain (0.1~3.0)</label><input name="playback_gain" type="number" step="0.05" min="0.1" max="3.0"></div>
 <div><label>唤醒阈值 kws_threshold (0.05~0.50)</label><input name="kws_threshold" type="number" step="0.01"></div>
 <div><label>声纹匹配阈值 voiceprint_threshold (0.50~0.95)</label><input name="voiceprint_threshold" type="number" step="0.01"></div>
@@ -134,7 +149,14 @@ $('spkPrompt').textContent=sp.prompt||'（未触发特定人群人设注入）'}
 async function loadCfg(){try{const r=await api('/api/config');const c=r.config;const f=$('cf');
 for(const k in c){const el=f.elements[k];if(!el)continue;if(el.type==='checkbox')el.checked=!!c[k];
 else if(k==='keywords')el.value=(c[k]||'').split(';').map(x=>x.trim()).filter(Boolean).join('\n');
-else el.value=c[k]??''}}catch(e){}}
+else el.value=c[k]??''}
+$('ff_shift').value=String(c.s32_shift??12);$('ff_th').value=c.kws_threshold??0.16;
+$('ff_sc').value=c.kws_score??2.6;$('ff_qrms').value=c.asr_gain_quiet_rms??85;
+$('ff_amax').value=c.asr_gain_max??10;$('ff_dbg').checked=!!c.kws_debug_phones;
+$('ff_kw').value=(c.keywords||'').split(';').map(x=>x.trim()).filter(Boolean).join('\n')}catch(e){}}
+async function saveFF(){const d={s32_shift:$('ff_shift').value,kws_threshold:$('ff_th').value,kws_score:$('ff_sc').value,
+asr_gain_quiet_rms:$('ff_qrms').value,asr_gain_max:$('ff_amax').value,kws_debug_phones:$('ff_dbg').checked?'true':'false',keywords:$('ff_kw').value};
+try{const r=await api('/api/config',d);msg('mff',r.ok?('已保存至 '+r.saved_to+' 并实时生效'):('保存失败：'+r.error),r.ok);if(r.ok)loadCfg()}catch(e){msg('mff','请求失败',false)}}
 function addKw(line){const b=$('kwBox');const cur=b.value.split(/\n|;/).map(x=>x.trim()).filter(Boolean);if(!cur.includes(line))cur.push(line);b.value=cur.join('\n')}
 function clrKw(){$('kwBox').value=''}
 async function saveCfg(ev){ev.preventDefault();const f=$('cf');const d={};
