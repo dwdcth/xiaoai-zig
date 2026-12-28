@@ -32,6 +32,7 @@ type ChatSkill struct {
 	nowFunc            func() time.Time
 	waitCueDelay       time.Duration
 	onReplyFinished    func()
+	onClarifyReply     func(isFollowUp bool) bool
 	onDialogExit       func()
 
 	turnMu     sync.Mutex
@@ -151,6 +152,14 @@ func (c *ChatSkill) SetOnReplyFinished(fn func()) {
 	c.onReplyFinished = fn
 }
 
+// SetOnClarifyReply registers a callback invoked when an AI reply ends with a question or
+// triggers a fallback. Returning false closes the dialog instead of extending the wake window.
+func (c *ChatSkill) SetOnClarifyReply(fn func(isFollowUp bool) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onClarifyReply = fn
+}
+
 // SetOnDialogExit registers a callback invoked when a duplex exit command closes the dialog.
 func (c *ChatSkill) SetOnDialogExit(fn func()) {
 	c.mu.Lock()
@@ -244,8 +253,8 @@ func (c *ChatSkill) OnEvent(_ context.Context, sess *device.Session, event gatew
 		decision, kw := cfg.DecideInstruction(ev.Text)
 		switch decision {
 		case gateway.InstructionDecisionCallAI:
-			log.Printf("✅ [chat] call_ai speaker=%s keyword=%q", ev.SpeakerID, kw)
-			c.OnMessageForSpeaker(sess, ev.SpeakerID, ev.Text)
+			log.Printf("✅ [chat] call_ai speaker=%s keyword=%q follow_up=%v", ev.SpeakerID, kw, ev.IsFollowUp)
+			c.OnMessageForSpeakerWithFollowUp(sess, ev.SpeakerID, ev.Text, ev.IsFollowUp)
 			return true, nil
 		case gateway.InstructionDecisionExit:
 			log.Printf("👋 [chat] exit keyword=%q (speaker=%s)", kw, ev.SpeakerID)
@@ -396,6 +405,12 @@ func (c *ChatSkill) OnMessage(sess *device.Session, text string) {
 // OnMessageForSpeaker cancels any previous turn, serializes stop_tts before the new reply when interrupting,
 // and starts HandleTextForSpeaker asynchronously.
 func (c *ChatSkill) OnMessageForSpeaker(sess *device.Session, speakerID, text string) {
+	c.OnMessageForSpeakerWithFollowUp(sess, speakerID, text, false)
+}
+
+// OnMessageForSpeakerWithFollowUp mirrors OnMessageForSpeaker while carrying whether the utterance
+// originated inside a wake-free follow-up window.
+func (c *ChatSkill) OnMessageForSpeakerWithFollowUp(sess *device.Session, speakerID, text string, isFollowUp bool) {
 	c.turnMu.Lock()
 	hadPrev := c.cancelFunc != nil
 	if c.cancelFunc != nil {
@@ -440,7 +455,7 @@ func (c *ChatSkill) OnMessageForSpeaker(sess *device.Session, speakerID, text st
 		if ctx.Err() != nil {
 			return
 		}
-		if err := c.HandleTextForSpeaker(ctx, sess, speakerID, text); err != nil && !errors.Is(err, context.Canceled) {
+		if err := c.HandleTextForSpeakerWithFollowUp(ctx, sess, speakerID, text, isFollowUp); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("❌ [chat] handle error: %v", err)
 		}
 	}()
@@ -448,11 +463,16 @@ func (c *ChatSkill) OnMessageForSpeaker(sess *device.Session, speakerID, text st
 
 // HandleText processes a user utterance synchronously for the default speaker.
 func (c *ChatSkill) HandleText(ctx context.Context, sess *device.Session, text string) error {
-	return c.HandleTextForSpeaker(ctx, sess, memory.DefaultSpeakerID, text)
+	return c.HandleTextForSpeakerWithFollowUp(ctx, sess, memory.DefaultSpeakerID, text, false)
 }
 
 // HandleTextForSpeaker processes a user utterance synchronously with speaker-scoped memory and session routing.
 func (c *ChatSkill) HandleTextForSpeaker(ctx context.Context, sess *device.Session, speakerID, text string) error {
+	return c.HandleTextForSpeakerWithFollowUp(ctx, sess, speakerID, text, false)
+}
+
+// HandleTextForSpeakerWithFollowUp processes a user utterance synchronously while propagating follow-up metadata.
+func (c *ChatSkill) HandleTextForSpeakerWithFollowUp(ctx context.Context, sess *device.Session, speakerID, text string, isFollowUp bool) error {
 	cfg, llm, model, mem := c.snapshot()
 	speaker := memory.NormalizeSpeakerID(speakerID)
 	sessionKey := memory.DefaultSessionKey(speaker)
@@ -507,7 +527,7 @@ func (c *ChatSkill) HandleTextForSpeaker(ctx context.Context, sess *device.Sessi
 		}
 	}
 
-	reply, err := c.streamAndPlay(ctx, sess, cfg, llm, model, mem, speaker, sessionKey, text)
+	reply, err := c.streamAndPlay(ctx, sess, cfg, llm, model, mem, speaker, sessionKey, text, isFollowUp)
 	if err != nil {
 		if ctx.Err() != nil {
 			log.Println("⏹️ [chat] reply cancelled")
@@ -546,6 +566,7 @@ func (c *ChatSkill) streamAndPlay(
 	speakerID string,
 	sessionKey string,
 	userText string,
+	isFollowUp bool,
 ) (string, error) {
 	tStart := time.Now()
 	messages := c.buildMessages(ctx, cfg, mem, speakerID, userText)
@@ -554,6 +575,7 @@ func (c *ChatSkill) streamAndPlay(
 		Messages:   messages,
 		SessionKey: sessionKey,
 		SpeakerID:  speakerID,
+		IsFollowUp: isFollowUp,
 	})
 	if err != nil {
 		return "", fmt.Errorf("create llm stream: %w", err)
@@ -962,13 +984,18 @@ func (c *ChatSkill) streamAndPlay(
 	close(sentenceCh)
 
 	playErr := <-errCh
-	notifyTurn := func(interrupted bool) bool {
+	notifyTurn := func(interrupted bool) (closeDialog bool, fallbackTriggered bool) {
+		if tf, ok := llm.(interface {
+			LastTurnFallback(speakerID string) bool
+		}); ok {
+			fallbackTriggered = tf.LastTurnFallback(speakerID)
+		}
 		if tn, ok := llm.(interface {
 			NotifyTurnFinished(ctx context.Context, speakerID, userText string, interrupted bool) bool
 		}); ok {
-			return tn.NotifyTurnFinished(context.Background(), speakerID, userText, interrupted)
+			closeDialog = tn.NotifyTurnFinished(context.Background(), speakerID, userText, interrupted)
 		}
-		return false
+		return closeDialog, fallbackTriggered
 	}
 	closeDialogNow := func(reason string) {
 		c.mu.RLock()
@@ -986,24 +1013,50 @@ func (c *ChatSkill) streamAndPlay(
 		}
 	}
 	if recvErr != nil {
-		_ = notifyTurn(true)
+		_, _ = notifyTurn(true)
 		return fullReply.String(), recvErr
 	}
 	if playErr != nil {
-		_ = notifyTurn(true)
+		_, _ = notifyTurn(true)
 		return fullReply.String(), playErr
 	}
 
 	if silentOK && fullReply.Len() == 0 && strings.TrimSpace(sentenceBuf.String()) == "" {
 		log.Printf("🤫 [chat] silent tool completion (ttft=%dms), closing dialog without TTS", time.Since(tStart).Milliseconds())
 		closeDialogNow("SILENT_OK")
-		_ = notifyTurn(false)
+		_, _ = notifyTurn(false)
 		return "", nil
 	}
 
-	if notifyTurn(false) {
+	closeDialog, fallbackTriggered := notifyTurn(false)
+	if closeDialog {
 		log.Printf("🔇 [chat] plugin requested dialog close after turn end (e.g. playback resumed)")
 		closeDialogNow("OnTurnEnd")
+		return fullReply.String(), nil
+	}
+
+	trimmedReply := strings.TrimSpace(fullReply.String())
+	isClarify := fallbackTriggered || strings.HasSuffix(trimmedReply, "？") || strings.HasSuffix(trimmedReply, "?")
+	if isClarify {
+		c.mu.RLock()
+		onClarify := c.onClarifyReply
+		onDone := c.onReplyFinished
+		c.mu.RUnlock()
+		if onClarify != nil {
+			if !onClarify(isFollowUp) {
+				log.Printf("😴 [chat] clarify/fallback limit reached (follow_up=%v fallback=%v), closing dialog", isFollowUp, fallbackTriggered)
+				closeDialogNow("clarify_limit")
+			}
+			return fullReply.String(), nil
+		}
+		if isFollowUp {
+			log.Printf("😴 [chat] follow-up clarify/fallback reply (fallback=%v), closing dialog", fallbackTriggered)
+			closeDialogNow("clarify_followup")
+			return fullReply.String(), nil
+		}
+		if onDone != nil {
+			onDone()
+		}
 		return fullReply.String(), nil
 	}
 

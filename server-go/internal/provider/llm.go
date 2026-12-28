@@ -54,6 +54,7 @@ type ChatRequest struct {
 	MaxTokens   int
 	SessionKey  string
 	SpeakerID   string
+	IsFollowUp  bool
 }
 
 // ChatChunk carries an incremental token delta or completed tool calls from a streaming LLM response.

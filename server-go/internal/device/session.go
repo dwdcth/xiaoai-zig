@@ -487,6 +487,7 @@ type InstructionEvent struct {
 	SpeakerID   string
 	SpeakerName string
 	Source      string // "asr" for server-side ASRSkill events; empty for firmware instruction.log events
+	IsFollowUp  bool   // true for wake-free follow-up turns after the first reply in a kws session
 }
 
 // ParseInstructionText extracts the final SpeechRecognizer text from an instruction event payload.
@@ -506,6 +507,7 @@ func ParseInstructionEvent(data []byte) InstructionEvent {
 		SpeakerID   string `json:"speaker_id"`
 		SpeakerName string `json:"speaker_name"`
 		Source      string `json:"source"`
+		IsFollowUp  bool   `json:"is_follow_up"`
 	}
 	if err := json.Unmarshal(data, &wrapper); err != nil {
 		return InstructionEvent{}
@@ -522,6 +524,7 @@ func ParseInstructionEvent(data []byte) InstructionEvent {
 		SpeakerID   string `json:"speaker_id"`
 		SpeakerName string `json:"speaker_name"`
 		Source      string `json:"source"`
+		IsFollowUp  bool   `json:"is_follow_up"`
 		Header      struct {
 			Namespace string `json:"namespace"`
 			Name      string `json:"name"`
@@ -531,6 +534,7 @@ func ParseInstructionEvent(data []byte) InstructionEvent {
 			SpeakerID   string `json:"speaker_id"`
 			SpeakerName string `json:"speaker_name"`
 			Source      string `json:"source"`
+			IsFollowUp  bool   `json:"is_follow_up"`
 			Results     []struct {
 				Text string `json:"text"`
 			} `json:"results"`
@@ -556,11 +560,13 @@ func ParseInstructionEvent(data []byte) InstructionEvent {
 	}
 	speakerName := firstNonEmptyTrim(wrapper.SpeakerName, msg.Payload.SpeakerName, msg.SpeakerName)
 	source := firstNonEmptyTrim(msg.Payload.Source, msg.Source, wrapper.Source)
+	isFollowUp := wrapper.IsFollowUp || msg.Payload.IsFollowUp || msg.IsFollowUp
 	return InstructionEvent{
 		Text:        text,
 		SpeakerID:   speakerID,
 		SpeakerName: speakerName,
 		Source:      source,
+		IsFollowUp:  isFollowUp,
 	}
 }
 

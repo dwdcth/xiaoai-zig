@@ -185,10 +185,11 @@ type ASRSkill struct {
 	peakRMS         float64
 	noiseFloorRMS   float64
 	windowMaxRMS    float64
-	activeSpeakerID string
-	wakeUntil       time.Time
-	suppressExtend  bool
-	lastSess        *device.Session
+	activeSpeakerID   string
+	wakeUntil         time.Time
+	suppressExtend    bool
+	clarifyExtendUsed int
+	lastSess          *device.Session
 	suppressUntil   time.Time // wall-clock guard after wake prompt / KWS transition
 	lastWarmupAt    time.Time
 	carryBuf        []byte
@@ -207,9 +208,11 @@ const (
 	warmupHTTPTimeout     = 2 * time.Second
 	kwsPlayingGrace       = 3500 * time.Millisecond
 	turn1CarryTTL         = 2 * time.Second
-	turn1CarryMinSpeechMs = 100
-	turn1CarryMinPeakRMS  = 0.016
-	turn1CarryMaxBytes    = 51200 // 1.6s @ 16kHz S16LE
+	turn1CarryMinSpeechMs      = 100
+	turn1CarryMinPeakRMS       = 0.016
+	turn1CarryMaxBytes         = 51200 // 1.6s @ 16kHz S16LE
+	followUpMaxUtteranceDropMs = 7500
+	maxClarifyExtendsPerWake   = 1
 )
 
 // NewASRSkill creates an ASRSkill. Pass a nil client to construct one with proxy and ResponseHeaderTimeout.
@@ -337,6 +340,36 @@ func (s *ASRSkill) ExtendWakeWindow() {
 		s.vadMu.Unlock()
 		return
 	}
+	s.extendWakeWindowLocked(now, winSec)
+	s.vadMu.Unlock()
+}
+
+// ExtendWakeWindowForClarify allows at most one clarifying/fallback wake-window extension
+// per real kws wake on Turn 1. If already in a follow-up turn or already extended once for
+// clarification/fallback, it closes the wake window immediately and returns false.
+func (s *ASRSkill) ExtendWakeWindowForClarify(isFollowUp bool) bool {
+	s.mu.RLock()
+	winSec := s.cfg.WakeWindowSec
+	nowFn := s.nowFunc
+	s.mu.RUnlock()
+	now := time.Now()
+	if nowFn != nil {
+		now = nowFn()
+	}
+	s.vadMu.Lock()
+	if s.suppressExtend || s.inFollowUp || isFollowUp || s.clarifyExtendUsed >= maxClarifyExtendsPerWake {
+		s.closeWakeWindowLocked(now)
+		s.vadMu.Unlock()
+		log.Println("😴 [asr] wake window closed (clarify/fallback limit reached; waiting for wake word)")
+		return false
+	}
+	s.clarifyExtendUsed++
+	s.extendWakeWindowLocked(now, winSec)
+	s.vadMu.Unlock()
+	return true
+}
+
+func (s *ASRSkill) extendWakeWindowLocked(now time.Time, winSec int) {
 	s.inSpeech = false
 	s.inFollowUp = true
 	s.preRoll.reset()
@@ -356,14 +389,10 @@ func (s *ASRSkill) ExtendWakeWindow() {
 	if winSec > 0 {
 		s.wakeUntil = now.Add(time.Duration(winSec) * time.Second)
 	}
-	s.vadMu.Unlock()
 }
 
-// CloseWakeWindow immediately closes the active duplex wake window, clears buffered VAD state,
-// and applies brief tail suppression so the speaker waits for the next wake word.
-func (s *ASRSkill) CloseWakeWindow() {
-	now := s.now()
-	s.vadMu.Lock()
+func (s *ASRSkill) closeWakeWindowLocked(now time.Time) bool {
+	wasOpen := !s.wakeUntil.IsZero() || !s.suppressExtend || s.inFollowUp || s.inSpeech
 	s.wakeUntil = time.Time{}
 	s.suppressExtend = true
 	s.inSpeech = false
@@ -382,8 +411,19 @@ func (s *ASRSkill) CloseWakeWindow() {
 	if until.After(s.suppressUntil) {
 		s.suppressUntil = until
 	}
+	return wasOpen
+}
+
+// CloseWakeWindow immediately closes the active duplex wake window, clears buffered VAD state,
+// and applies brief tail suppression so the speaker waits for the next wake word.
+func (s *ASRSkill) CloseWakeWindow() {
+	now := s.now()
+	s.vadMu.Lock()
+	wasOpen := s.closeWakeWindowLocked(now)
 	s.vadMu.Unlock()
-	log.Println("😴 [asr] wake window closed (exited duplex mode; waiting for wake word)")
+	if wasOpen {
+		log.Println("😴 [asr] wake window closed (exited duplex mode; waiting for wake word)")
+	}
 }
 
 func (s *ASRSkill) now() time.Time {
@@ -512,6 +552,7 @@ func (s *ASRSkill) OnEvent(_ context.Context, sess *device.Session, event gatewa
 		s.inSpeech = false
 		s.inFollowUp = false
 		s.suppressExtend = false
+		s.clarifyExtendUsed = 0
 		s.preRoll.reset()
 		s.uttBuf = s.uttBuf[:0]
 		s.speechMs = 0
@@ -999,8 +1040,8 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 		log.Printf("🔇 [asr] empty transcript (%dms audio -> %dms, rms=%.3f, gain=%.1fx, raw=%q)", durMs, elapsedMs, job.peakRMS, gain, rawText)
 		return
 	}
+	rules := s.wakeRulesSnapshot()
 	if !job.inFollowUp {
-		rules := s.wakeRulesSnapshot()
 		if isWakeOrPromptEchoWithRules(text, rules) {
 			log.Printf("🔇 [asr] ignored wake/prompt echo (%dms audio -> %dms, rms=%.3f, gain=%.1fx) %q", durMs, elapsedMs, job.peakRMS, gain, text)
 			return
@@ -1012,6 +1053,17 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 				return
 			}
 		}
+	} else if (job.hitMaxUtterance || durMs >= followUpMaxUtteranceDropMs) && !containsWakeWord(text, rules) {
+		log.Printf("🔇 [asr] dropped follow-up max-utterance chatter (%dms audio -> %dms, rms=%.3f, gain=%.1fx, hit_max=%v) %q; closing wake window", durMs, elapsedMs, job.peakRMS, gain, job.hitMaxUtterance, text)
+		s.CloseWakeWindow()
+		if job.sess != nil {
+			go func(target *device.Session) {
+				if err := target.FinishDialog(); err != nil {
+					log.Printf("⚠️ [asr] finish_dialog failed on follow-up max-utterance drop: %v", err)
+				}
+			}(job.sess)
+		}
+		return
 	}
 	s.mu.RLock()
 	ctrlFn := s.isControlCmd
@@ -1033,7 +1085,7 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 		return
 	}
 	speakerID := firstNonEmptyStr(job.speakerID, job.cfg.SpeakerID)
-	ev := buildASRInstructionEvent(text, speakerID)
+	ev := buildASRInstructionEvent(text, speakerID, job.inFollowUp)
 	if err := dispatch(ctx, job.sess, ev); err != nil && ctx.Err() == nil {
 		log.Printf("⚠️ [asr] dispatch instruction failed: %v", err)
 	}
@@ -1151,28 +1203,48 @@ func decodeASRHTTPResponse(resp *http.Response) (string, error) {
 	return out.Text, nil
 }
 
-func buildASRInstructionEvent(text, speakerID string) gateway.Event {
+func buildASRInstructionEvent(text, speakerID string, isFollowUp bool) gateway.Event {
 	if strings.TrimSpace(speakerID) == "" {
 		speakerID = "default"
+	}
+	payload := map[string]any{
+		"is_final":   true,
+		"speaker_id": speakerID,
+		"source":     "asr",
+		"results": []map[string]string{
+			{"text": text},
+		},
+	}
+	if isFollowUp {
+		payload["is_follow_up"] = true
 	}
 	lineObj := map[string]any{
 		"header": map[string]string{
 			"namespace": "SpeechRecognizer",
 			"name":      "RecognizeResult",
 		},
-		"payload": map[string]any{
-			"is_final":   true,
-			"speaker_id": speakerID,
-			"source":     "asr",
-			"results": []map[string]string{
-				{"text": text},
-			},
-		},
+		"payload": payload,
 	}
 	lineBytes, _ := json.Marshal(lineObj)
 	wrapBytes, _ := json.Marshal(map[string]string{"NewLine": string(lineBytes)})
 	raw := json.RawMessage(wrapBytes)
 	return gateway.NewEvent("instruction", &raw)
+}
+
+func containsWakeWord(text string, rules wakeWordRules) bool {
+	core := stripPunctAndSpace(text)
+	if core == "" {
+		return false
+	}
+	if strings.Contains(core, "小智") {
+		return true
+	}
+	for _, tok := range rules.wakePrefixTokens {
+		if t := stripPunctAndSpace(tok); t != "" && strings.Contains(core, t) {
+			return true
+		}
+	}
+	return false
 }
 
 func pcmRMS(pcm []byte) float64 {

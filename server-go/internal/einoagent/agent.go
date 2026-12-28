@@ -23,7 +23,8 @@ import (
 )
 
 const (
-	defaultMaxSteps = 4
+	defaultMaxSteps       = 4
+	followUpChatterAnchor = "[免唤醒追问轮] 若用户输入明显是与旁人闲聊、视频旁白串音或语义断裂的多句杂音（非对语音助手说话），请直接只输出 [SILENT_OK] 安静退下，严禁强行搭话，更严禁从杂乱旁白中截取词句调用 music_play_* 点歌！"
 )
 
 // Config configures the CloudWeGo Eino streaming agent kernel.
@@ -170,6 +171,14 @@ func (a *EinoAgent) SkillNames() []string {
 	return out
 }
 
+// LastTurnFallback reports whether the pending turn outcome for speakerID triggered a safety fallback.
+func (a *EinoAgent) LastTurnFallback(speakerID string) bool {
+	key := memory.NormalizeSpeakerID(speakerID)
+	a.outcomeMu.Lock()
+	defer a.outcomeMu.Unlock()
+	return a.pendingOutcomes[key].FallbackTriggered
+}
+
 // NotifyTurnFinished invokes OnTurnEnd on every enabled plugin after TTS playback completes
 // (or is interrupted), returning closeDialog=true if any plugin requests closing the dialog
 // (e.g. MusicPlugin auto-resumed wake-paused playback so follow-up VAD won't pick up speaker audio).
@@ -272,11 +281,11 @@ func (a *EinoAgent) runTurn(ctx context.Context, req provider.ChatRequest, out c
 
 	cm, offline := a.bundle.pickModel()
 	toolsCalled := make(map[string]bool)
-	emittedAny, reply, fallbackTriggered, err := a.runWithModel(ctx, cm, offline, speaker, userText, req.Messages, toolsCalled, emit)
+	emittedAny, reply, fallbackTriggered, err := a.runWithModel(ctx, cm, offline, speaker, userText, req.Messages, req.IsFollowUp, toolsCalled, emit)
 	if err != nil && !offline && a.bundle.fallback != nil && !emittedAny && ctx.Err() == nil {
 		log.Printf("⚠️ [eino] primary model failed (%v), failing over to local NPU", err)
 		a.bundle.markPrimaryFailure()
-		_, reply, fallbackTriggered, err = a.runWithModel(ctx, a.bundle.fallback, true, speaker, userText, req.Messages, toolsCalled, emit)
+		_, reply, fallbackTriggered, err = a.runWithModel(ctx, a.bundle.fallback, true, speaker, userText, req.Messages, req.IsFollowUp, toolsCalled, emit)
 	}
 	a.recordOutcome(speaker, userText, reply, fallbackTriggered, toolsCalled)
 	return err
@@ -301,6 +310,7 @@ func (a *EinoAgent) runWithModel(
 	speaker string,
 	userText string,
 	rawMsgs []provider.ChatMessage,
+	isFollowUp bool,
 	toolsCalled map[string]bool,
 	emit func(string) error,
 ) (bool, string, bool, error) {
@@ -329,7 +339,7 @@ func (a *EinoAgent) runWithModel(
 		return false, "", false, fmt.Errorf("build eino react agent: %w", err)
 	}
 
-	einoMsgs, hasMusicLiveState := a.buildEinoMessages(ctx, speaker, rawMsgs, sel.Plugins)
+	einoMsgs, hasMusicLiveState := a.buildEinoMessages(ctx, speaker, rawMsgs, sel.Plugins, isFollowUp)
 	runCtx := withSpeakerID(ctx, speaker)
 	sr, err := ra.Stream(runCtx, einoMsgs)
 	if err != nil {
@@ -407,7 +417,10 @@ func (a *EinoAgent) runWithModel(
 		if clean != "" {
 			if !promiseChecked {
 				promiseBuf.WriteString(clean)
-				if !agent.ShouldHoldPromiseCheck(promiseBuf.String()) {
+				held := promiseBuf.String()
+				trimmedHeld := strings.TrimSpace(held)
+				isSilentPrefix := trimmedHeld != "" && len(trimmedHeld) < len("[SILENT_OK]") && strings.HasPrefix("[SILENT_OK]", trimmedHeld)
+				if !isSilentPrefix && !agent.ShouldHoldPromiseCheck(held) {
 					if err := flushPromise(); err != nil {
 						return emittedAny, assistantBuf.String(), fallbackTriggered, err
 					}
@@ -450,7 +463,7 @@ func (a *EinoAgent) runWithModel(
 	return emittedAny, assistantBuf.String(), fallbackTriggered, nil
 }
 
-func (a *EinoAgent) buildEinoMessages(ctx context.Context, speaker string, raw []provider.ChatMessage, plugins []SkillPlugin) ([]*schema.Message, bool) {
+func (a *EinoAgent) buildEinoMessages(ctx context.Context, speaker string, raw []provider.ChatMessage, plugins []SkillPlugin, isFollowUp bool) ([]*schema.Message, bool) {
 	var sysParts []string
 	if a.soul != nil {
 		if s := a.soul.ReadSoul(); s != "" {
@@ -458,6 +471,9 @@ func (a *EinoAgent) buildEinoMessages(ctx context.Context, speaker string, raw [
 		}
 	}
 	sysParts = append(sysParts, agent.VoiceSystemTailAnchor)
+	if isFollowUp {
+		sysParts = append(sysParts, followUpChatterAnchor)
+	}
 
 	if a.soul != nil {
 		if prof := a.soul.ReadUserProfile(speaker); prof != "" {

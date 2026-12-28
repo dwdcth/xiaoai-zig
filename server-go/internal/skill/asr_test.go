@@ -2160,3 +2160,162 @@ func TestASRSkillPlaybackDrainSuppressAndBGMEchoFilter(t *testing.T) {
 		}
 	}
 }
+
+func TestASRSkillFollowUpMaxUtteranceDropsChatterAndClosesWindow(t *testing.T) {
+	var mu sync.Mutex
+	transcript := "好，放个脸，然后我要把你这个拆了，我想来听泰坦"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		tx := transcript
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": tx})
+	}))
+	defer srv.Close()
+
+	var finishCalls int
+	rpc := gateway.NewRPC()
+	handlers := gateway.NewMessageHandlers(rpc)
+	defer handlers.Close()
+	mgr := gateway.NewMessageManager(rpc, handlers)
+	sess := device.NewSession(mgr)
+	rpc.Init(func(req gateway.Request) error {
+		if req.Command == "finish_dialog" {
+			mu.Lock()
+			finishCalls++
+			mu.Unlock()
+		}
+		go func() {
+			res := json.RawMessage(`{"stdout":"","stderr":"","exit_code":0}`)
+			rpc.OnResponse(gateway.Response{ID: req.ID, Data: &res})
+		}()
+		return nil
+	})
+
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		Model:          "qwen3-asr",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.013,
+		SilenceMs:      680,
+		MinSpeechMs:    200,
+		MaxUtteranceMs: 8000,
+		PreRollMs:      0,
+		SampleRate:     16000,
+		SpeakerID:      "default",
+		WakeWindowSec:  8,
+	}, "", srv.Client())
+
+	gotCh := make(chan device.InstructionEvent, 4)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		gotCh <- device.ParseInstructionEvent(*ev.Data)
+		return nil
+	})
+	ctx := context.Background()
+
+	// 1) Follow-up 8s chatter WITHOUT wake word -> dropped, wake window closed, FinishDialog called.
+	asr.ExtendWakeWindow()
+	chatterPCM := makePCMFrame(16000*8, 1200)
+	asr.processJob(ctx, asrJob{
+		sess:            sess,
+		pcm:             chatterPCM,
+		cfg:             asr.cfg,
+		speakerID:       "mom",
+		peakRMS:         0.06,
+		inFollowUp:      true,
+		hitMaxUtterance: true,
+	})
+	select {
+	case ev := <-gotCh:
+		t.Fatalf("expected follow-up max-utterance chatter dropped, got %+v", ev)
+	default:
+	}
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := finishCalls
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	asr.vadMu.Lock()
+	closed := asr.wakeUntil.IsZero() && asr.suppressExtend && !asr.inFollowUp
+	asr.vadMu.Unlock()
+	mu.Lock()
+	gotFinish := finishCalls
+	mu.Unlock()
+	if !closed || gotFinish != 1 {
+		t.Fatalf("expected wake window closed and finish_dialog=1, got closed=%v finish=%d", closed, gotFinish)
+	}
+
+	// 2) Follow-up 8s utterance WITH wake word "小智" -> passes through with IsFollowUp=true.
+	mu.Lock()
+	transcript = "小智，我想听一首关于星星的长故事"
+	mu.Unlock()
+	asr.vadMu.Lock()
+	asr.suppressExtend = false
+	asr.inFollowUp = true
+	asr.vadMu.Unlock()
+	asr.processJob(ctx, asrJob{
+		sess:            sess,
+		pcm:             chatterPCM,
+		cfg:             asr.cfg,
+		speakerID:       "mom",
+		peakRMS:         0.06,
+		inFollowUp:      true,
+		hitMaxUtterance: true,
+	})
+	select {
+	case ev := <-gotCh:
+		if !ev.IsFollowUp || !strings.Contains(ev.Text, "小智") {
+			t.Fatalf("expected follow-up event with wake word preserved, got %+v", ev)
+		}
+	default:
+		t.Fatal("expected follow-up utterance containing wake word to pass through")
+	}
+}
+
+func TestASRSkillClarifyExtendLimitPerWake(t *testing.T) {
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:       true,
+		WakeWindowSec: 8,
+		SampleRate:    16000,
+	}, "", http.DefaultClient)
+
+	kws := json.RawMessage(`{"Type":"Keyword","Keyword":"小智小智"}`)
+	if _, err := asr.OnEvent(context.Background(), nil, gateway.NewEvent("kws", &kws)); err != nil {
+		t.Fatalf("OnEvent kws: %v", err)
+	}
+	// First clarify on Turn 1 extends once and flips inFollowUp=true.
+	if !asr.ExtendWakeWindowForClarify(false) {
+		t.Fatal("expected Turn-1 clarify extension allowed once")
+	}
+	// Second clarify (even if caller passes false) or follow-up clarify must close wake window.
+	if asr.ExtendWakeWindowForClarify(false) {
+		t.Fatal("expected second clarify extension rejected")
+	}
+	asr.vadMu.Lock()
+	closed := asr.wakeUntil.IsZero() && asr.suppressExtend
+	asr.vadMu.Unlock()
+	if !closed {
+		t.Fatal("expected wake window closed after second clarify rejection")
+	}
+
+	// New real kws wake resets clarifyExtendUsed, but a follow-up clarify (isFollowUp=true) is still rejected.
+	if _, err := asr.OnEvent(context.Background(), nil, gateway.NewEvent("kws", &kws)); err != nil {
+		t.Fatalf("OnEvent kws reset: %v", err)
+	}
+	if asr.ExtendWakeWindowForClarify(true) {
+		t.Fatal("expected follow-up clarify extension rejected even when counter is 0")
+	}
+	// Fresh kws wake allows Turn-1 clarify again.
+	if _, err := asr.OnEvent(context.Background(), nil, gateway.NewEvent("kws", &kws)); err != nil {
+		t.Fatalf("OnEvent kws reset 2: %v", err)
+	}
+	if !asr.ExtendWakeWindowForClarify(false) {
+		t.Fatal("expected fresh kws wake to allow Turn-1 clarify once")
+	}
+}

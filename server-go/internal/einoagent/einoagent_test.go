@@ -514,3 +514,79 @@ func TestEinoAllowsStatusStatementAndKeepsDialogOpenOnQuestionOrFallback(t *test
 		t.Fatalf("fallback reply must keep dialog open and NOT resume music, resumed=%d", mc.resumed)
 	}
 }
+
+func TestEinoFollowUpPromptAndSilentOKChunkingAndLastTurnFallback(t *testing.T) {
+	var seenSys []string
+	cm := &mockChatModel{
+		steps: []func(context.Context, []*schema.Message, []*schema.ToolInfo) (*schema.StreamReader[*schema.Message], error){
+			func(_ context.Context, msgs []*schema.Message, _ []*schema.ToolInfo) (*schema.StreamReader[*schema.Message], error) {
+				seenSys = append(seenSys, msgs[0].Content)
+				return schema.StreamReaderFromArray([]*schema.Message{
+					{Role: schema.Assistant, Content: "["},
+					{Role: schema.Assistant, Content: "SILENT"},
+					{Role: schema.Assistant, Content: "_OK]"},
+				}), nil
+			},
+			func(_ context.Context, msgs []*schema.Message, _ []*schema.ToolInfo) (*schema.StreamReader[*schema.Message], error) {
+				seenSys = append(seenSys, msgs[0].Content)
+				return schema.StreamReaderFromArray([]*schema.Message{
+					{Role: schema.Assistant, Content: "我这就给你播放《泰坦》。"},
+				}), nil
+			},
+		},
+	}
+	cfg := gateway.DefaultConfig()
+	cfg.Agent.Enabled = true
+	ea, err := NewEinoAgent(Config{
+		PrimaryModel: cm,
+		ConfigGetter: func() *gateway.Config { return cfg },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Follow-up turn injects [免唤醒追问轮] prompt and emits chunked [SILENT_OK] intact as one chunk.
+	st1, err := ea.StreamChat(context.Background(), provider.ChatRequest{
+		SpeakerID:  "mom",
+		IsFollowUp: true,
+		Messages:   []provider.ChatMessage{{Role: provider.RoleUser, Content: "西湖真好看，然后把你拆了"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chunks []string
+	for {
+		ch, rerr := st1.Recv()
+		if rerr != nil {
+			break
+		}
+		chunks = append(chunks, ch.Content)
+	}
+	if len(chunks) != 1 || chunks[0] != "[SILENT_OK]" {
+		t.Fatalf("expected single [SILENT_OK] chunk, got %q", chunks)
+	}
+	if len(seenSys) != 1 || !strings.Contains(seenSys[0], "[免唤醒追问轮]") || !strings.Contains(seenSys[0], "music_play_*") {
+		t.Fatalf("expected follow-up chatter guard in system prompt, got %v", seenSys)
+	}
+	if ea.LastTurnFallback("mom") {
+		t.Fatal("expected LastTurnFallback=false for [SILENT_OK]")
+	}
+	_ = ea.NotifyTurnFinished(context.Background(), "mom", "西湖真好看", false)
+
+	// Non-follow-up turn must NOT inject [免唤醒追问轮]; ungrounded promise sets LastTurnFallback=true.
+	st2, err := ea.StreamChat(context.Background(), provider.ChatRequest{
+		SpeakerID:  "mom",
+		IsFollowUp: false,
+		Messages:   []provider.ChatMessage{{Role: provider.RoleUser, Content: "播放泰坦"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = drainStream(t, st2)
+	if len(seenSys) != 2 || strings.Contains(seenSys[1], "[免唤醒追问轮]") {
+		t.Fatalf("did not expect [免唤醒追问轮] on Turn 1, got %q", seenSys[1])
+	}
+	if !ea.LastTurnFallback("mom") {
+		t.Fatal("expected LastTurnFallback=true after ungrounded playback promise")
+	}
+}

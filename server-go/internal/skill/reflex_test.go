@@ -3,6 +3,7 @@ package skill
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -201,5 +202,110 @@ func TestChatSkillCloseDialogWhenOnTurnEndResumesPlayback(t *testing.T) {
 	if llm.notified != 1 || !exitCalled || replyFinished || gotFinish != 1 {
 		t.Fatalf("expected notified=1 exit=true replyFinished=false finish_dialog=1, got notified=%d exit=%v reply=%v finish=%d",
 			llm.notified, exitCalled, replyFinished, gotFinish)
+	}
+}
+
+type clarifyFakeLLM struct {
+	fakeLLM
+	fallback bool
+}
+
+func (f *clarifyFakeLLM) LastTurnFallback(string) bool { return f.fallback }
+
+func TestChatSkillClarifyLoopCapAndFollowUpPropagation(t *testing.T) {
+	cfg := gateway.DefaultConfig()
+	cfg.CallAIKeywords = nil
+	cfg.ReplyPrefix = ""
+
+	var mu sync.Mutex
+	var finishDialogCalls int
+	rpc := gateway.NewRPC()
+	handlers := gateway.NewMessageHandlers(rpc)
+	defer handlers.Close()
+	mgr := gateway.NewMessageManager(rpc, handlers)
+	sess := device.NewSession(mgr)
+	rpc.Init(func(req gateway.Request) error {
+		if req.Command == "finish_dialog" {
+			mu.Lock()
+			finishDialogCalls++
+			mu.Unlock()
+		}
+		go func() {
+			res := json.RawMessage(`{"stdout":"","stderr":"","exit_code":0}`)
+			rpc.OnResponse(gateway.Response{ID: req.ID, Data: &res})
+		}()
+		return nil
+	})
+
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:       true,
+		WakeWindowSec: 8,
+		SampleRate:    16000,
+	}, "", http.DefaultClient)
+	kws := json.RawMessage(`{"Type":"Keyword","Keyword":"小智小智"}`)
+	_, _ = asr.OnEvent(context.Background(), sess, gateway.NewEvent("kws", &kws))
+
+	llm := &clarifyFakeLLM{fakeLLM: fakeLLM{chunks: []string{"能再说一遍吗？"}}}
+	chat := NewChatSkill(cfg, llm, "m")
+	chat.SetOnReplyFinished(asr.ExtendWakeWindow)
+	chat.SetOnClarifyReply(asr.ExtendWakeWindowForClarify)
+	chat.SetOnDialogExit(asr.CloseWakeWindow)
+
+	// Turn 1 clarifying question -> extends once, keeps dialog open (no finish_dialog).
+	if err := chat.HandleTextForSpeakerWithFollowUp(context.Background(), sess, "mom", "嗯啊", false); err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if llm.lastReq.IsFollowUp {
+		t.Fatal("expected turn 1 ChatRequest.IsFollowUp=false")
+	}
+	asr.vadMu.Lock()
+	openAfterT1 := !asr.wakeUntil.IsZero() && asr.inFollowUp && asr.clarifyExtendUsed == 1
+	asr.vadMu.Unlock()
+	if !openAfterT1 {
+		t.Fatal("expected wake window extended once and inFollowUp=true after Turn 1 clarify")
+	}
+
+	// Turn 2 (follow-up) clarifying question -> rejected, closes wake window & calls finish_dialog.
+	if err := chat.HandleTextForSpeakerWithFollowUp(context.Background(), sess, "mom", "西湖挺好看的", true); err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if !llm.lastReq.IsFollowUp {
+		t.Fatal("expected turn 2 ChatRequest.IsFollowUp=true")
+	}
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := finishDialogCalls
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	asr.vadMu.Lock()
+	closedAfterT2 := asr.wakeUntil.IsZero() && asr.suppressExtend
+	asr.vadMu.Unlock()
+	mu.Lock()
+	gotFinish := finishDialogCalls
+	mu.Unlock()
+	if !closedAfterT2 || gotFinish != 1 {
+		t.Fatalf("expected closed=true finish_dialog=1 after Turn 2 clarify, got closed=%v finish=%d", closedAfterT2, gotFinish)
+	}
+
+	// Fresh wake with fallbackTriggered=true (even without trailing question mark) also counts against limit.
+	_, _ = asr.OnEvent(context.Background(), sess, gateway.NewEvent("kws", &kws))
+	llm.chunks = []string{"抱歉，没听清。"}
+	llm.fallback = true
+	if err := chat.HandleTextForSpeakerWithFollowUp(context.Background(), sess, "mom", "嗯", false); err != nil {
+		t.Fatalf("turn 3 fallback: %v", err)
+	}
+	if err := chat.HandleTextForSpeakerWithFollowUp(context.Background(), sess, "mom", "呃", true); err != nil {
+		t.Fatalf("turn 4 fallback: %v", err)
+	}
+	asr.vadMu.Lock()
+	closedAfterT4 := asr.wakeUntil.IsZero() && asr.suppressExtend
+	asr.vadMu.Unlock()
+	if !closedAfterT4 {
+		t.Fatal("expected wake window closed after second fallback reply")
 	}
 }

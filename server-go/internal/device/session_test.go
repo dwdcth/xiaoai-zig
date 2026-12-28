@@ -262,3 +262,14 @@ func TestRunShellContextMarksAISpeakingForTTSAndMiplayer(t *testing.T) {
 		t.Fatalf("expected AISpeaking false for non-blocking ubus play_url (during=%v after=%v)", speakingDuringUbus, sess.AISpeaking())
 	}
 }
+
+func TestParseInstructionEventIsFollowUp(t *testing.T) {
+	evNested := ParseInstructionEvent([]byte(`{"NewLine":"{\"header\":{\"namespace\":\"SpeechRecognizer\",\"name\":\"RecognizeResult\"},\"payload\":{\"is_final\":true,\"speaker_id\":\"mom\",\"source\":\"asr\",\"is_follow_up\":true,\"results\":[{\"text\":\"好啊\"}]}}"}`))
+	if !evNested.IsFollowUp || evNested.Text != "好啊" || evNested.SpeakerID != "mom" || evNested.Source != "asr" {
+		t.Fatalf("unexpected nested follow-up event: %+v", evNested)
+	}
+	evPlain := ParseInstructionEvent([]byte(`{"NewLine":"{\"header\":{\"namespace\":\"SpeechRecognizer\",\"name\":\"RecognizeResult\"},\"payload\":{\"is_final\":true,\"speaker_id\":\"mom\",\"source\":\"asr\",\"results\":[{\"text\":\"你好\"}]}}"}`))
+	if evPlain.IsFollowUp {
+		t.Fatalf("expected IsFollowUp=false when absent, got %+v", evPlain)
+	}
+}

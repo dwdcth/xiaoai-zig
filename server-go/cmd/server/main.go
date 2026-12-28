@@ -178,6 +178,7 @@ func main() {
 	asrSkill.SetDispatcher(router.DispatchEvent)
 	asrSkill.SetBargeInHandler(chatSkill.InterruptAsync)
 	chatSkill.SetOnReplyFinished(asrSkill.ExtendWakeWindow)
+	chatSkill.SetOnClarifyReply(asrSkill.ExtendWakeWindowForClarify)
 	chatSkill.SetOnDialogExit(asrSkill.CloseWakeWindow)
 	musicSkill.SetOnDialogClose(asrSkill.CloseWakeWindow)
 
