@@ -593,6 +593,7 @@ struct ServerConfig {
     std::string warmupWav;
     int maxNewTokens = 64;
     bool runTuning = true;
+    bool disableWarmup = false;
 };
 
 struct InferenceResult {
@@ -662,9 +663,12 @@ public:
         return true;
     }
 
-    // Non-blocking GPU clock wake-up: skips immediately if busy or recently active (< 400ms).
+    // Non-blocking GPU clock wake-up: skips immediately if disabled, busy, or recently active (< 400ms).
     bool warmup(double& wallMs) {
         wallMs = 0.0;
+        if (cfg_.disableWarmup) {
+            return false;
+        }
         std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
         if (!lock.owns_lock()) {
             return false;
@@ -761,7 +765,8 @@ void printUsage(const char* prog) {
               << "  --cache-dir <dir>     Persistent MNN OpenCL/QNN cache directory\n"
               << "  --warmup-wav <path>   Optional WAV file to run once on startup\n"
               << "  --max-tokens <n>      Max new tokens per utterance (default: 64)\n"
-              << "  --no-tuning           Skip OP_ENCODER_NUMBER tuning\n";
+              << "  --no-tuning           Skip OP_ENCODER_NUMBER tuning\n"
+              << "  --disable-warmup      Make POST /warmup a no-op 204 (recommended for CPU backend)\n";
 }
 
 bool parseArgs(int argc, char* argv[], ServerConfig& cfg) {
@@ -788,6 +793,8 @@ bool parseArgs(int argc, char* argv[], ServerConfig& cfg) {
             const char* v = needVal("--max-tokens"); if (!v) return false; cfg.maxNewTokens = std::atoi(v);
         } else if (a == "--no-tuning") {
             cfg.runTuning = false;
+        } else if (a == "--disable-warmup") {
+            cfg.disableWarmup = true;
         } else if (a == "-h" || a == "--help") {
             printUsage(argv[0]);
             std::exit(0);

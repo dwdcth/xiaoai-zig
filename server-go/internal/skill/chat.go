@@ -26,6 +26,7 @@ type ChatSkill struct {
 	llm             provider.LLMProvider
 	model           string
 	memory          *memory.Store
+	pcmTTS          provider.PCMStreamTTS
 	nowFunc         func() time.Time
 	onReplyFinished func()
 	onDialogExit    func()
@@ -58,6 +59,20 @@ func (c *ChatSkill) SetMemory(store *memory.Store) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.memory = store
+}
+
+// SetPCMTTS attaches (or clears) a streaming 24kHz mono S16_LE PCM TTS backend.
+// When nil (or on runtime error), ChatSkill falls back to device run_shell /usr/sbin/tts_play.sh.
+func (c *ChatSkill) SetPCMTTS(tts provider.PCMStreamTTS) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pcmTTS = tts
+}
+
+func (c *ChatSkill) pcmTTSSnapshot() provider.PCMStreamTTS {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.pcmTTS
 }
 
 // SetOnReplyFinished registers a callback invoked after an AI reply finishes playing.
@@ -487,27 +502,172 @@ func (c *ChatSkill) streamAndPlay(
 	sentenceCh := make(chan string, 12)
 	errCh := make(chan error, 1)
 
-	go func() {
-		defer close(errCh)
-		firstLogged := false
-		for sentence := range sentenceCh {
-			if err := playCtx.Err(); err != nil {
-				errCh <- err
+	if pcmTTS := c.pcmTTSSnapshot(); pcmTTS != nil {
+		go func() {
+			defer close(errCh)
+			type pcmItem struct {
+				chunk        []byte
+				fallbackText string
+			}
+			synthDone := make(chan struct{})
+			itemCh := make(chan pcmItem, 96) // ~3.8s GPU prefetch cushion
+			synthErrCh := make(chan error, 1)
+			synthCtx, cancelSynth := context.WithCancel(playCtx)
+			defer cancelSynth()
+
+			go func() {
+				defer close(synthDone)
+				defer close(itemCh)
+				firstLogged := false
+				useFallback := false
+				for sentence := range sentenceCh {
+					if err := synthCtx.Err(); err != nil {
+						synthErrCh <- err
+						return
+					}
+					if !firstLogged {
+						firstLogged = true
+						log.Printf("🤖 [chat] ai(pcm, ttft=%dms): %s", time.Since(tStart).Milliseconds(), sentence)
+					} else {
+						log.Printf("🤖 [chat] ai(pcm): %s", sentence)
+					}
+					if useFallback {
+						select {
+						case <-synthCtx.Done():
+							synthErrCh <- synthCtx.Err()
+							return
+						case itemCh <- pcmItem{fallbackText: sentence}:
+						}
+						continue
+					}
+					emittedAny := false
+					if err := pcmTTS.Synthesize24k(synthCtx, sentence, func(chunk []byte) error {
+						emittedAny = true
+						select {
+						case <-synthCtx.Done():
+							return synthCtx.Err()
+						case itemCh <- pcmItem{chunk: chunk}:
+							return nil
+						}
+					}); err != nil {
+						if synthCtx.Err() != nil {
+							synthErrCh <- synthCtx.Err()
+							return
+						}
+						log.Printf("⚠️ [chat] local pcm tts failed (%v), falling back to native tts_play.sh", err)
+						useFallback = true
+						if !emittedAny {
+							select {
+							case <-synthCtx.Done():
+								synthErrCh <- synthCtx.Err()
+								return
+							case itemCh <- pcmItem{fallbackText: sentence}:
+							}
+						}
+					}
+				}
+			}()
+
+			startedPCM := false
+			firstPCMLogged := false
+			pacer := pcmPacer{bytesPerS: pcmBytesPerSec, prebufB: pcmPrebufferBytes}
+			stopPCMIfStarted := func(drain bool) {
+				if !startedPCM {
+					return
+				}
+				if drain && playCtx.Err() == nil {
+					pacer.drain(playCtx, 750*time.Millisecond)
+				}
+				if sess != nil {
+					_ = sess.StopPlay()
+				}
+				startedPCM = false
+				pacer = pcmPacer{bytesPerS: pcmBytesPerSec, prebufB: pcmPrebufferBytes}
+			}
+			defer func() {
+				cancelSynth()
+				<-synthDone
+				stopPCMIfStarted(false)
+			}()
+
+			var sendErr error
+			for item := range itemCh {
+				if playCtx.Err() != nil {
+					sendErr = playCtx.Err()
+					cancelSynth()
+					break
+				}
+				if item.fallbackText != "" {
+					stopPCMIfStarted(true)
+					if err := playSentence(playCtx, sess, item.fallbackText); err != nil {
+						sendErr = err
+						cancelSynth()
+						break
+					}
+					continue
+				}
+				if !startedPCM {
+					if sess == nil {
+						sendErr = fmt.Errorf("device session is nil")
+						cancelSynth()
+						break
+					}
+					if err := sess.StartPlay(device.DefaultPlayConfig()); err != nil {
+						sendErr = err
+						cancelSynth()
+						break
+					}
+					startedPCM = true
+				}
+				if !firstPCMLogged {
+					firstPCMLogged = true
+					log.Printf("🔊 [chat] first pcm chunk sent (ttfa=%dms)", time.Since(tStart).Milliseconds())
+				}
+				if err := pacer.send(playCtx, item.chunk, sess.SendPlayStream); err != nil {
+					sendErr = err
+					cancelSynth()
+					break
+				}
+			}
+
+			if sendErr != nil {
+				errCh <- sendErr
 				return
 			}
-			if !firstLogged {
-				firstLogged = true
-				log.Printf("🤖 [chat] ai (ttft=%dms): %s", time.Since(tStart).Milliseconds(), sentence)
-			} else {
-				log.Printf("🤖 [chat] ai: %s", sentence)
+			select {
+			case serr := <-synthErrCh:
+				if serr != nil {
+					errCh <- serr
+					return
+				}
+			default:
 			}
-			if err := playSentence(playCtx, sess, sentence); err != nil {
-				errCh <- err
-				return
+			stopPCMIfStarted(true)
+			errCh <- nil
+		}()
+	} else {
+		go func() {
+			defer close(errCh)
+			firstLogged := false
+			for sentence := range sentenceCh {
+				if err := playCtx.Err(); err != nil {
+					errCh <- err
+					return
+				}
+				if !firstLogged {
+					firstLogged = true
+					log.Printf("🤖 [chat] ai (ttft=%dms): %s", time.Since(tStart).Milliseconds(), sentence)
+				} else {
+					log.Printf("🤖 [chat] ai: %s", sentence)
+				}
+				if err := playSentence(playCtx, sess, sentence); err != nil {
+					errCh <- err
+					return
+				}
 			}
-		}
-		errCh <- nil
-	}()
+			errCh <- nil
+		}()
+	}
 
 	var fullReply strings.Builder
 	var sentenceBuf strings.Builder
@@ -640,7 +800,81 @@ func popFirstClause(s string, minRunes int) (sentence, rest string, ok bool) {
 	return "", s, false
 }
 
-// SpeakProactive speaks a proactive notification (e.g. scheduled reminder or exit farewell) via native device TTS.
+const (
+	pcmBytesPerSec    = 48000 // 24kHz mono S16_LE
+	pcmPrebufferBytes = 28800 // 600ms (< half of LX06 64 KiB play_ring)
+)
+
+type pcmPacer struct {
+	start     time.Time
+	sentBytes int
+	bytesPerS int
+	prebufB   int
+}
+
+func (p *pcmPacer) send(ctx context.Context, chunk []byte, sendFn func([]byte) error) error {
+	if len(chunk) == 0 {
+		return nil
+	}
+	if p.bytesPerS <= 0 {
+		p.bytesPerS = pcmBytesPerSec
+	}
+	if p.start.IsZero() {
+		p.start = time.Now()
+	}
+	elapsed := time.Since(p.start).Seconds()
+	leadBytes := p.sentBytes - int(elapsed*float64(p.bytesPerS))
+	if leadBytes < 0 {
+		// Re-anchor after an underrun gap so the next sentence never bursts past prebufB.
+		p.start = time.Now()
+		p.sentBytes = 0
+		leadBytes = 0
+	}
+	if leadBytes > p.prebufB {
+		waitDur := time.Duration(float64(leadBytes-p.prebufB) / float64(p.bytesPerS) * float64(time.Second))
+		if waitDur > 0 {
+			timer := time.NewTimer(waitDur)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	if err := sendFn(chunk); err != nil {
+		return err
+	}
+	p.sentBytes += len(chunk)
+	return nil
+}
+
+func (p *pcmPacer) drain(ctx context.Context, maxDrain time.Duration) {
+	if p.start.IsZero() || p.sentBytes <= 0 || ctx.Err() != nil {
+		return
+	}
+	bps := p.bytesPerS
+	if bps <= 0 {
+		bps = pcmBytesPerSec
+	}
+	remBytes := p.sentBytes - int(time.Since(p.start).Seconds()*float64(bps))
+	if remBytes <= 0 {
+		return
+	}
+	waitDur := time.Duration(float64(remBytes)/float64(bps)*float64(time.Second)) + 120*time.Millisecond
+	if waitDur > maxDrain {
+		waitDur = maxDrain
+	}
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
+// SpeakProactive speaks a proactive notification (e.g. scheduled reminder or exit farewell)
+// through local PCM TTS when enabled, automatically falling back to native device TTS on error.
 func (c *ChatSkill) SpeakProactive(ctx context.Context, sess *device.Session, text string) error {
 	text = sanitizeForTTS(text)
 	if text == "" {
@@ -651,7 +885,39 @@ func (c *ChatSkill) SpeakProactive(ctx context.Context, sess *device.Session, te
 	}
 	sess.SetAISpeaking(true)
 	defer sess.SetAISpeaking(false)
-	return playSentence(ctx, sess, text)
+
+	pcmTTS := c.pcmTTSSnapshot()
+	if pcmTTS == nil {
+		return playSentence(ctx, sess, text)
+	}
+	started := false
+	emitted := false
+	pacer := pcmPacer{bytesPerS: pcmBytesPerSec, prebufB: pcmPrebufferBytes}
+	err := pcmTTS.Synthesize24k(ctx, text, func(chunk []byte) error {
+		emitted = true
+		if !started {
+			if serr := sess.StartPlay(device.DefaultPlayConfig()); serr != nil {
+				return serr
+			}
+			started = true
+		}
+		return pacer.send(ctx, chunk, sess.SendPlayStream)
+	})
+	if err != nil {
+		if started {
+			_ = sess.StopPlay()
+		}
+		if ctx.Err() == nil && !emitted {
+			log.Printf("⚠️ [chat] proactive pcm tts failed (%v), falling back to native tts_play.sh", err)
+			return playSentence(ctx, sess, text)
+		}
+		return err
+	}
+	if started {
+		pacer.drain(ctx, 750*time.Millisecond)
+		_ = sess.StopPlay()
+	}
+	return nil
 }
 
 func playSentence(ctx context.Context, sess *device.Session, text string) error {

@@ -776,3 +776,141 @@ func TestChatSkillBareWakeWordSkipsLLMAndRepliesQuickly(t *testing.T) {
 		t.Fatalf("expected 0 LLM calls on bare wake word, got req=%+v", llm.lastReq)
 	}
 }
+
+type fakePCMTTS struct {
+	fn func(ctx context.Context, text string, onPCM func([]byte) error) error
+}
+
+func (f *fakePCMTTS) Synthesize24k(ctx context.Context, text string, onPCM func([]byte) error) error {
+	return f.fn(ctx, text, onPCM)
+}
+
+func TestChatSkillPCMTTSStreamAndFallback(t *testing.T) {
+	cfg := gateway.DefaultConfig()
+	cfg.CallAIKeywords = []string{}
+	cfg.ReplyPrefix = ""
+
+	var wsMu sync.Mutex
+	var wsCmds []string
+	var wsBinBytes int
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			typ, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if typ == websocket.MessageBinary {
+				wsMu.Lock()
+				wsBinBytes += len(data)
+				wsMu.Unlock()
+				continue
+			}
+			msg, err := gateway.ParseTextMessage(data)
+			if err != nil || msg.Request == nil {
+				continue
+			}
+			wsMu.Lock()
+			wsCmds = append(wsCmds, msg.Request.Command)
+			wsMu.Unlock()
+			resp := gateway.SuccessResponse()
+			resp.ID = msg.Request.ID
+			raw, _ := gateway.MarshalResponse(resp)
+			_ = conn.Write(r.Context(), websocket.MessageText, raw)
+		}
+	}))
+	defer wsSrv.Close()
+
+	clientConn, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(wsSrv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	defer clientConn.CloseNow()
+
+	rpc := gateway.NewRPC()
+	handlers := gateway.NewMessageHandlers(rpc)
+	defer handlers.Close()
+	mgr := gateway.NewMessageManager(rpc, handlers)
+	mgr.Init(clientConn)
+	go func() { _ = mgr.ProcessMessages() }()
+	sess := device.NewSession(mgr)
+	sess.Attach()
+
+	// 1) Local PCM TTS succeeds -> uses start_play + binary PCM + stop_play, no native tts_play.sh.
+	var synthTexts []string
+	chat := NewChatSkill(cfg, &fakeLLM{chunks: []string{"今天天气真不错，", "适合散步。"}}, "m")
+	chat.SetPCMTTS(&fakePCMTTS{
+		fn: func(ctx context.Context, text string, onPCM func([]byte) error) error {
+			synthTexts = append(synthTexts, text)
+			return onPCM(make([]byte, 1920))
+		},
+	})
+	if err := chat.HandleText(context.Background(), sess, "打个招呼"); err != nil {
+		t.Fatalf("HandleText pcm ok: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	wsMu.Lock()
+	gotCmds := append([]string(nil), wsCmds...)
+	gotBin := wsBinBytes
+	wsMu.Unlock()
+	hasStart, hasStop, hasShell := false, false, false
+	for _, c := range gotCmds {
+		switch c {
+		case "start_play":
+			hasStart = true
+		case "stop_play":
+			hasStop = true
+		case "run_shell":
+			hasShell = true
+		}
+	}
+	if hasShell {
+		t.Fatalf("expected no native tts_play.sh when local PCM succeeds, got cmds=%v", gotCmds)
+	}
+	if !hasStart || !hasStop || gotBin < 3840 {
+		t.Fatalf("expected start_play, stop_play, and >=3840 binary bytes, got cmds=%v bin=%d", gotCmds, gotBin)
+	}
+	if len(synthTexts) != 2 || synthTexts[0] != "今天天气真不错，" || synthTexts[1] != "适合散步。" {
+		t.Fatalf("unexpected synth texts: %v", synthTexts)
+	}
+
+	// 2) Local PCM TTS errors -> seamlessly falls back to native tts_play.sh in order.
+	chatFallback := NewChatSkill(cfg, &fakeLLM{chunks: []string{"第一句。", "第二句。"}}, "m")
+	var failCalls int
+	chatFallback.SetPCMTTS(&fakePCMTTS{
+		fn: func(ctx context.Context, text string, onPCM func([]byte) error) error {
+			failCalls++
+			return context.DeadlineExceeded
+		},
+	})
+	sess2, spoken2, _, mu2 := newMockSession(t)
+	if err := chatFallback.HandleText(context.Background(), sess2, "再说一遍"); err != nil {
+		t.Fatalf("HandleText pcm fallback: %v", err)
+	}
+	mu2.Lock()
+	gotSpoken2 := append([]string(nil), *spoken2...)
+	mu2.Unlock()
+	wantFallback := []string{
+		"/usr/sbin/tts_play.sh '第一句。'",
+		"/usr/sbin/tts_play.sh '第二句。'",
+	}
+	if len(gotSpoken2) != len(wantFallback) || gotSpoken2[0] != wantFallback[0] || gotSpoken2[1] != wantFallback[1] {
+		t.Fatalf("fallback spoken=%v want=%v", gotSpoken2, wantFallback)
+	}
+	if failCalls != 1 {
+		t.Fatalf("expected sticky fallback after first error (1 call), got %d", failCalls)
+	}
+
+	// 3) pcmPacer underrun re-anchors so it never bursts more than prebufB after a gap.
+	p := pcmPacer{start: time.Now().Add(-5 * time.Second), sentBytes: 48000, bytesPerS: 48000, prebufB: 28800}
+	if err := p.send(context.Background(), make([]byte, 1920), func([]byte) error { return nil }); err != nil {
+		t.Fatalf("pacer send: %v", err)
+	}
+	if p.sentBytes != 1920 {
+		t.Fatalf("expected sentBytes re-anchored to 1920 after underrun, got %d", p.sentBytes)
+	}
+}

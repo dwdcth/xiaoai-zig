@@ -170,6 +170,17 @@ type AgentConfig struct {
 	FallbackTimeoutSec int    `yaml:"fallback_timeout_sec,omitempty" json:"fallback_timeout_sec,omitempty"`
 }
 
+// TTSConfig configures an OpenAI-compatible streaming 24kHz mono PCM TTS endpoint (e.g. Fold6 GPU Kokoro).
+type TTSConfig struct {
+	Enabled    bool   `yaml:"enabled" json:"enabled"`
+	Endpoint   string `yaml:"endpoint" json:"endpoint"`
+	Model      string `yaml:"model" json:"model"`
+	Voice      string `yaml:"voice" json:"voice"`
+	Language   string `yaml:"language" json:"language"`
+	APIKey     string `yaml:"api_key,omitempty" json:"api_key,omitempty"`
+	TimeoutSec int    `yaml:"timeout_sec" json:"timeout_sec"`
+}
+
 // Config is the root server YAML configuration, adapted from .refs/open-xiaoai/apps/chat/config.go.
 type Config struct {
 	Server         ServerConfig      `yaml:"server"`
@@ -180,6 +191,7 @@ type Config struct {
 	Memory         MemoryConfig      `yaml:"memory"`
 	Admin          AdminConfig       `yaml:"admin"`
 	ASR            ASRConfig         `yaml:"asr"`
+	TTS            TTSConfig         `yaml:"tts"`
 	Weather        WeatherConfig     `yaml:"weather"`
 	Music          music.MusicConfig `yaml:"music"`
 	Prompt         PromptConfig      `yaml:"prompt"`
@@ -242,6 +254,14 @@ func DefaultConfig() *Config {
 			BargeInEnabled:      false,
 			BargeInRMSThreshold: 0.06,
 			BargeInMinSpeechMs:  240,
+		},
+		TTS: TTSConfig{
+			Enabled:    false,
+			Endpoint:   "http://127.0.0.1:18091/v1/audio/speech",
+			Model:      "kokoro",
+			Voice:      "zf_xiaobei",
+			Language:   "zh",
+			TimeoutSec: 15,
 		},
 		Weather: WeatherConfig{
 			Enabled:     true,
@@ -322,6 +342,18 @@ func LoadConfigFromBytes(data []byte) (*Config, error) {
 	}
 	if cfg.ASR.PreRollMs < 0 {
 		cfg.ASR.PreRollMs = 280
+	}
+	if cfg.TTS.Model == "" {
+		cfg.TTS.Model = "kokoro"
+	}
+	if cfg.TTS.Voice == "" {
+		cfg.TTS.Voice = "zf_xiaobei"
+	}
+	if cfg.TTS.Language == "" {
+		cfg.TTS.Language = "zh"
+	}
+	if cfg.TTS.TimeoutSec <= 0 {
+		cfg.TTS.TimeoutSec = 15
 	}
 	if cfg.Agent.MaxSteps <= 0 {
 		cfg.Agent.MaxSteps = 4

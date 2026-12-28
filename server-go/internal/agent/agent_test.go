@@ -186,11 +186,17 @@ func TestAgentProviderToolLoopFillerAndFailover(t *testing.T) {
 			},
 		},
 	}
+	var gotFallbackModels []string
 	fallback := &scriptedLLM{
 		name: "npu",
 		steps: []func(provider.ChatRequest) (provider.LLMStream, error){
-			func(provider.ChatRequest) (provider.LLMStream, error) {
+			func(req provider.ChatRequest) (provider.LLMStream, error) {
+				gotFallbackModels = append(gotFallbackModels, req.Model)
 				return &scriptedStream{chunks: []provider.ChatChunk{{Content: "本地兜底回答。"}}}, nil
+			},
+			func(req provider.ChatRequest) (provider.LLMStream, error) {
+				gotFallbackModels = append(gotFallbackModels, req.Model)
+				return &scriptedStream{chunks: []provider.ChatChunk{{Content: "冷却期兜底回答。"}}}, nil
 			},
 		},
 	}
@@ -208,6 +214,7 @@ func TestAgentProviderToolLoopFillerAndFailover(t *testing.T) {
 
 	// 1. Slow tool triggers 0ms filler + strips <think> + returns final answer.
 	st, err := ap.StreamChat(context.Background(), provider.ChatRequest{
+		Model:     "agnes-3.0-flash",
 		SpeakerID: "mom",
 		Messages:  []provider.ChatMessage{{Role: provider.RoleUser, Content: "量子纠缠是什么"}},
 	})
@@ -219,8 +226,9 @@ func TestAgentProviderToolLoopFillerAndFailover(t *testing.T) {
 		t.Fatalf("unexpected agent reply: %q", got1)
 	}
 
-	// 2. Cloud failure fails over cleanly to FallbackLLM.
+	// 2. Cloud failure fails over cleanly to FallbackLLM with empty model override.
 	st2, err := ap.StreamChat(context.Background(), provider.ChatRequest{
+		Model:     "agnes-3.0-flash",
 		SpeakerID: "mom",
 		Messages:  []provider.ChatMessage{{Role: provider.RoleUser, Content: "今天怎么样"}},
 	})
@@ -230,6 +238,23 @@ func TestAgentProviderToolLoopFillerAndFailover(t *testing.T) {
 	got2 := readAllStream(t, st2)
 	if got2 != "本地兜底回答。" {
 		t.Fatalf("expected fallback reply, got %q", got2)
+	}
+
+	// 3. Subsequent turn during 30s cooldown routes directly to fallback WITHOUT leaking primary model name.
+	st3, err := ap.StreamChat(context.Background(), provider.ChatRequest{
+		Model:     "agnes-3.0-flash",
+		SpeakerID: "mom",
+		Messages:  []provider.ChatMessage{{Role: provider.RoleUser, Content: "讲个短笑话"}},
+	})
+	if err != nil {
+		t.Fatalf("StreamChat 3: %v", err)
+	}
+	got3 := readAllStream(t, st3)
+	if got3 != "冷却期兜底回答。" {
+		t.Fatalf("expected cooldown fallback reply, got %q", got3)
+	}
+	if len(gotFallbackModels) != 2 || gotFallbackModels[0] != "" || gotFallbackModels[1] != "" {
+		t.Fatalf("expected empty model passed to fallback on both failover and cooldown turns, got %v", gotFallbackModels)
 	}
 }
 

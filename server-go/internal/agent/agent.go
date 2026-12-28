@@ -198,15 +198,17 @@ func (a *AgentProvider) runLoop(ctx context.Context, req provider.ChatRequest, o
 		usePrimary := !a.isPrimaryCooling() || a.fallback == nil
 		var llm provider.LLMProvider
 		var stepTools []provider.ToolDefinition
+		stepModel := req.Model
 		if usePrimary {
 			llm = a.primary
 			stepTools = tools
 		} else {
 			llm = a.fallback
+			stepModel = "" // let fallback use its own configured model during cooldown
 		}
 
 		stream, err := llm.StreamChat(ctx, provider.ChatRequest{
-			Model:       req.Model,
+			Model:       stepModel,
 			Messages:    messages,
 			Tools:       stepTools,
 			Temperature: req.Temperature,

@@ -17,6 +17,7 @@ import (
 	"yinxiang/server-go/internal/agent"
 	"yinxiang/server-go/internal/device"
 	"yinxiang/server-go/internal/gateway"
+	"yinxiang/server-go/internal/httpx"
 	"yinxiang/server-go/internal/memory"
 	"yinxiang/server-go/internal/provider"
 	"yinxiang/server-go/internal/skill"
@@ -78,6 +79,11 @@ func main() {
 	cfgMgr := gateway.NewConfigManager(resolvedPath, cfg)
 	chatSkill := skill.NewChatSkill(cfg, llmProvider, llmInfo.Model)
 	chatSkill.SetMemory(memStore)
+	if pcmTTS, err := buildPCMTTS(cfg); err != nil {
+		log.Printf("⚠️ init pcm tts failed (falling back to native tts_play.sh): %v", err)
+	} else {
+		chatSkill.SetPCMTTS(pcmTTS)
+	}
 
 	weatherSkill := skill.NewWeatherSkill(cfg.Weather, cfg.Proxy, nil)
 	asrSkill := skill.NewASRSkill(cfg.ASR, cfg.Proxy, nil)
@@ -184,11 +190,26 @@ func main() {
 				return err
 			}
 		}
+		ttsChanged := oldCfg.TTS != newCfg.TTS || oldCfg.Proxy != newCfg.Proxy
+		var nextTTS provider.PCMStreamTTS
+		if ttsChanged {
+			var err error
+			nextTTS, err = buildPCMTTS(newCfg)
+			if err != nil {
+				if closer, ok := nextLLM.(provider.LLMCloser); ok {
+					_ = closer.Close()
+				}
+				return err
+			}
+		}
 		if err := router.ReloadConfig(newCfg); err != nil {
 			if closer, ok := nextLLM.(provider.LLMCloser); ok {
 				_ = closer.Close()
 			}
 			return err
+		}
+		if ttsChanged {
+			chatSkill.SetPCMTTS(nextTTS)
 		}
 		if llmChanged {
 			chatSkill.UpdateLLM(nextLLM, nextInfo.Model)
@@ -246,8 +267,8 @@ func main() {
 	log.Printf("🚀 yinxiang server-go starting")
 	log.Printf("   listen: %s", cfg.Server.Addr())
 	log.Printf("   llm: provider=%s model=%s endpoint=%s", llmInfo.Name, llmInfo.Model, llmInfo.Endpoint)
-	log.Printf("   skills: %v (admin=%v asr=%v agent=%v music=%v weather=%v memory=%v)",
-		router.Names(), cfg.Admin.Enabled, cfg.ASR.Enabled, cfg.Agent.Enabled, cfg.Music.Enabled, cfg.Weather.Enabled, cfg.Memory.Enabled)
+	log.Printf("   skills: %v (admin=%v asr=%v tts=%v agent=%v music=%v weather=%v memory=%v)",
+		router.Names(), cfg.Admin.Enabled, cfg.ASR.Enabled, cfg.TTS.Enabled, cfg.Agent.Enabled, cfg.Music.Enabled, cfg.Weather.Enabled, cfg.Memory.Enabled)
 	log.Printf("   keywords: call_ai=%v interrupt=%v match=%s kws=%v",
 		cfg.CallAIKeywords, cfg.Interrupt.Keywords, cfg.Interrupt.MatchMode, cfg.Interrupt.KwsInterrupt)
 
@@ -266,6 +287,32 @@ func providerInfoFrom(name string, p provider.LLMProvider) admin.ProviderInfo {
 	return info
 }
 
+func buildPCMTTS(cfg *gateway.Config) (provider.PCMStreamTTS, error) {
+	if !cfg.TTS.Enabled || strings.TrimSpace(cfg.TTS.Endpoint) == "" {
+		return nil, nil
+	}
+	timeout := cfg.TTS.TimeoutSec
+	if timeout <= 0 {
+		timeout = 15
+	}
+	client, err := httpx.NewClient(httpx.ClientOptions{
+		Proxy:                 cfg.Proxy,
+		ResponseHeaderTimeout: time.Duration(timeout) * time.Second,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &provider.OpenAIPCMTTS{
+		Endpoint:    strings.TrimSpace(cfg.TTS.Endpoint),
+		Model:       cfg.TTS.Model,
+		Voice:       cfg.TTS.Voice,
+		Language:    cfg.TTS.Language,
+		APIKey:      strings.TrimSpace(cfg.TTS.APIKey),
+		TrimSilence: true,
+		HTTPClient:  client,
+	}, nil
+}
+
 func buildLLMProvider(cfg *gateway.Config, memStore *memory.Store, musicSkill *skill.MusicSkill) (provider.LLMProvider, admin.ProviderInfo, error) {
 	if strings.EqualFold(strings.TrimSpace(cfg.LLM.Provider), "echo") {
 		echo := provider.NewEchoProvider(provider.EchoConfig{
@@ -279,7 +326,7 @@ func buildLLMProvider(cfg *gateway.Config, memStore *memory.Store, musicSkill *s
 	if fbURL := strings.TrimSpace(cfg.Agent.FallbackBaseURL); fbURL != "" {
 		primaryTimeout = cfg.Agent.FallbackTimeoutSec
 		if primaryTimeout <= 0 {
-			primaryTimeout = 12
+			primaryTimeout = 4
 		}
 		fbModel := strings.TrimSpace(cfg.Agent.FallbackModel)
 		if fbModel == "" {
