@@ -837,12 +837,42 @@ pub const KeywordDecoder = struct {
     logprobs: [MAX_ACTIVE_PATHS * VOCAB_SIZE]f32 = undefined,
     scores: [MAX_ACTIVE_PATHS * VOCAB_SIZE]f32 = undefined,
 
+    // KWS_DEBUG_PHONES=1 临时音素诊断缓冲（默认关闭，零堆分配）
+    debug_enabled: bool = false,
+    debug_toks: [24]u16 = @splat(0),
+    debug_toks_len: u8 = 0,
+    debug_blanks: u16 = 0,
+
     /// 就地初始化（V2 优化：消除 23.3 KB .rodata 零模板）。
     pub fn initInPlace(self: *KeywordDecoder) void {
         self.frame_offset = 0;
         self.max_active_paths = MAX_ACTIVE_PATHS;
         self.num_trailing_blanks = 0;
+        self.debug_enabled = false;
+        self.debug_toks_len = 0;
+        self.debug_blanks = 0;
         self.reset();
+    }
+
+    /// 导出并清空 debug_toks 中的活跃音素序列（空格分隔，零堆分配）。
+    pub fn takeDebugPhones(self: *KeywordDecoder, dst: []u8) []const u8 {
+        if (self.debug_toks_len == 0) return "";
+        var pos: usize = 0;
+        for (self.debug_toks[0..self.debug_toks_len]) |tid| {
+            if (tid >= VOCAB_SIZE) continue;
+            const tok = TOKENS[tid];
+            if (pos > 0) {
+                if (pos + 1 > dst.len) break;
+                dst[pos] = ' ';
+                pos += 1;
+            }
+            if (pos + tok.len > dst.len) break;
+            @memcpy(dst[pos .. pos + tok.len], tok);
+            pos += tok.len;
+        }
+        self.debug_toks_len = 0;
+        self.debug_blanks = 0;
+        return dst[0..pos];
     }
 
     pub fn init() KeywordDecoder {
@@ -978,6 +1008,20 @@ pub const KeywordDecoder = struct {
                 if (self.hyps[i].log_prob > self.hyps[best_i].log_prob) best_i = i;
             }
             const best = &self.hyps[best_i];
+            if (self.debug_enabled and filled > 0) {
+                const top_tok: u16 = @intCast(top_idx[0] % VOCAB_SIZE);
+                if (top_tok != BLANK_ID and top_tok != UNK_ID) {
+                    if (self.debug_toks_len >= self.debug_toks.len) {
+                        std.mem.copyForwards(u16, self.debug_toks[0 .. self.debug_toks.len - 1], self.debug_toks[1..]);
+                        self.debug_toks_len = @intCast(self.debug_toks.len - 1);
+                    }
+                    self.debug_toks[self.debug_toks_len] = top_tok;
+                    self.debug_toks_len += 1;
+                    self.debug_blanks = 0;
+                } else {
+                    self.debug_blanks +|= 1;
+                }
+            }
             if (cg.isMatched(best.context_state)) |mstate_id| {
                 const ms = &cg.nodes.items[mstate_id];
                 const lvl: usize = ms.level;

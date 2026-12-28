@@ -297,6 +297,11 @@ fn runMain(init: std.process.Init) !void {
     var kws_dec = try gpa.create(decoder_mod.KeywordDecoder);
     defer gpa.destroy(kws_dec);
     kws_dec.initInPlace();
+    const kws_debug_phones = if (init.environ_map.get("KWS_DEBUG_PHONES")) |v| std.mem.eql(u8, v, "1") else false;
+    kws_dec.debug_enabled = kws_debug_phones;
+    if (kws_debug_phones) {
+        log.print("[kws-dbg] enabled (KWS_DEBUG_PHONES=1)\n", .{});
+    }
     var chunker = try gpa.create(zipformer_mod.FbankChunker);
     defer gpa.destroy(chunker);
     chunker.initInPlace();
@@ -498,6 +503,11 @@ fn runMain(init: std.process.Init) !void {
     var led_test_off_at_ms: u64 = 0;
     var last_poll_ms: u64 = 0;
     var last_diag_ms: u64 = nowMs(io);
+    var last_dbg_ms: u64 = 0;
+    var dbg_peak_msq: u64 = 0;
+    var dbg_peak_s16: u32 = 0;
+    var dbg_peak_s32: u32 = 0;
+    var dbg_phone_buf: [256]u8 = undefined;
     var last_ui_sync_ms: u64 = nowMs(io);
     var chunks_processed: u64 = 0;
     var dsp_total_ms: u64 = 0;
@@ -645,11 +655,29 @@ fn runMain(init: std.process.Init) !void {
             // 计算未过 AGC 的干净波束能量，仅用于 180ms 连说检测（常驻热跑 KWS，不再静默休眠/硬清隐状态，
             // 彻底消除长时间安静后第一次远场唤醒弱起音被 zf.reset()/kws_dec.reset() 吞掉的问题）
             var raw_energy_sq: u64 = 0;
+            var raw_peak_s16: u32 = 0;
             for (kws_mono[0..out_frames]) |s| {
                 const v: i64 = s;
                 raw_energy_sq += @intCast(v * v);
+                if (kws_debug_phones) {
+                    const av: u32 = @abs(@as(i32, s));
+                    if (av > raw_peak_s16) raw_peak_s16 = av;
+                }
             }
             const mean_sq = raw_energy_sq / @max(out_frames, 1);
+            var chunk_s32_max: u32 = 0;
+            if (kws_debug_phones) {
+                var fi: usize = 0;
+                while (fi + capture_mod.NATIVE_CHANNELS <= raw_chunk_s32.len) : (fi += capture_mod.NATIVE_CHANNELS) {
+                    for (0..6) |ch| {
+                        const av: u32 = @abs(raw_chunk_s32[fi + ch]);
+                        if (av > chunk_s32_max) chunk_s32_max = av;
+                    }
+                }
+                if (mean_sq > dbg_peak_msq) dbg_peak_msq = mean_sq;
+                if (raw_peak_s16 > dbg_peak_s16) dbg_peak_s16 = raw_peak_s16;
+                if (chunk_s32_max > dbg_peak_s32) dbg_peak_s32 = chunk_s32_max;
+            }
 
             // 180ms 连说检测：若唤醒后用户没有停顿等「我在」而是直接继续说话，立刻取消本地提示音免抢嘴
             if (wake_sound_due_ms != 0 and mean_sq >= 2200) {
@@ -696,6 +724,28 @@ fn runMain(init: std.process.Init) !void {
                         kws_steps += 1;
                         const hit_opt = try kws_dec.decodeFrames(&zf, enc_out, &cg);
                         dec_total_ms += nowMs(io) -| t_e1;
+                        if (kws_debug_phones) {
+                            const flush_phones = kws_dec.debug_toks_len > 0 and
+                                (kws_dec.debug_blanks >= 3 or kws_dec.debug_toks_len >= 12);
+                            const periodic = mean_sq >= 120 and (t_now -| last_dbg_ms >= 1500);
+                            if (flush_phones or periodic) {
+                                last_dbg_ms = t_now;
+                                const phones = kws_dec.takeDebugPhones(&dbg_phone_buf);
+                                log.print("[kws-dbg] phones={s} raw_msq={d} peak={d} dir={d} tv={any} agc={d:.2} aec={any} s32_max={d}\n", .{
+                                    if (phones.len > 0) phones else "-",
+                                    dbg_peak_msq,
+                                    dbg_peak_s16,
+                                    bf.active_dir,
+                                    bf.tv_mode,
+                                    kws_agc.gain,
+                                    aec_active,
+                                    dbg_peak_s32,
+                                });
+                                dbg_peak_msq = 0;
+                                dbg_peak_s16 = 0;
+                                dbg_peak_s32 = 0;
+                            }
+                        }
                         if (hit_opt) |hit| {
                             // 唤醒瞬间提取声纹 + 老人/小孩零样本人群识别（复用 enc_out，耗时 <2ms）；
                             // 在写遥测/触发打断前先做播报期声纹分级置信度门限校验，抑制 TTS/故事近音自唤醒。
