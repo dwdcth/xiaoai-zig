@@ -16,14 +16,24 @@ const (
 	VoiceSystemTailAnchor = "【语音播报规则】你的名字是小智，不要自称小爱；严禁输出任何思考过程、上下文回顾或第三人称分析（如“根据之前的对话历史”“用户之前提到了”“回顾上下文”等），只输出直接对用户说的最终简短答复；始终使用简体中文口语化回复，简短自然（通常2到4句话），严禁输出Markdown符号、表格、代码块、URL链接、XML/HTML标签或Emoji；若没听清用户意思，只用一句简短中文温和请对方再说一遍；用户要求讲笑话或故事时直接开讲，不要先加客套前缀或标题；调用music_*工具时直接发tool_call，不要先输出前置口头客套话；涉及播放、切歌、选集、暂停或继续音乐/故事时，必须实际调用music_*工具，未实际调用工具时严禁口头承诺“好的，我这就给你播放/切到/换到/正在播放…”，即使历史对话刚讨论过某个节目或收到疑似误识别的短词，也只能温和请对方再说一遍。"
 )
 
-var ungroundedPlaybackPromiseRe = regexp.MustCompile(`(我(?:这就|马上|现在|立刻)?(?:给|为)你(?:播放?|切(?:到|回|换|过去)|换(?:到|成)|放(?:一?首|个)?)|(?:正在|马上|这就)(?:为你|给你)?(?:播放?|切(?:到|回|换|过去)|换(?:到|成))|我给你切过去)`)
+var (
+	ungroundedPlaybackPromiseRe = regexp.MustCompile(`(我(?:这就|马上|现在|立刻)?(?:给|为)你(?:播放?|切(?:到|回|换|过去)|换(?:到|成)|放(?:一?首|个)?)|正在(?:为你|给你)(?:播放?|切(?:到|回|换|过去)|换(?:到|成))|(?:马上|这就)(?:为你|给你)?(?:播放?|切(?:到|回|换|过去)|换(?:到|成))|我给你切过去)`)
+	explicitActionPromiseRe     = regexp.MustCompile(`(我(?:这就|马上|现在|立刻)(?:给|为)你(?:播放?|切(?:到|回|换|过去)|换(?:到|成)|放(?:一?首|个)?)|(?:马上|这就)(?:为你|给你)(?:播放?|切(?:到|回|换|过去)|换(?:到|成))|我给你切过去)`)
+)
 
 var promiseLeadFillers = []string{"好的", "好呀", "好啊", "好吧", "没问题", "明白了", "明白", "收到", "了解", "可以", "行", "好", "嗯"}
-var promiseLeadStarters = []string{"我这就", "我马上", "我现在", "我立刻", "我给", "我为", "这就", "马上", "正在"}
+var promiseLeadStarters = []string{"我这就", "我马上", "我现在", "我立刻", "我给", "我为", "这就", "马上", "正在为", "正在给"}
 
 // IsUngroundedPlaybackPromise reports whether s claims playback started/switched without a tool call.
+// Pure status statements like "正在播放《月亮之上》" are NOT matched.
 func IsUngroundedPlaybackPromise(s string) bool {
 	return ungroundedPlaybackPromiseRe.MatchString(s)
+}
+
+// IsExplicitPlaybackActionPromise matches only explicit action promises (used when Music LiveState
+// or music_now_playing is present so status descriptions are never falsely suppressed).
+func IsExplicitPlaybackActionPromise(s string) bool {
+	return explicitActionPromiseRe.MatchString(s)
 }
 
 // ShouldHoldPromiseCheck holds back only the opening clause when it still could turn into

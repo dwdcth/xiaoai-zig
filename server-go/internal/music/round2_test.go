@@ -739,3 +739,57 @@ func TestWhatPlayingQueryAndResumeOnRecentPause(t *testing.T) {
 		t.Fatal("expected recent pause (<20s) to auto-resume after speaking track title")
 	}
 }
+
+func TestEarlyIdleSetsRestoredPausedAndResumeReplaysOnStatusZero(t *testing.T) {
+	// Part A: pollDeviceOnce early-idle (status=0 twice at 8s/212s) sets restoredPaused=true,
+	// so Resume() re-pushes PlayURL instead of silently running mphelper play.
+	playURLCalls := 0
+	mpPlayCalls := 0
+	p := NewPlayer(nil, nil, WithWatchdog(false))
+	p.playURL = func(string) error {
+		playURLCalls++
+		return nil
+	}
+	p.runShell = func(script string) (string, error) {
+		if strings.Contains(script, "mphelper play") {
+			mpPlayCalls++
+		}
+		return "", nil
+	}
+	p.queryStatus = func() (deviceStatus, error) {
+		return deviceStatus{Status: 0, PositionMs: 8000, DurationMs: 212000}, nil
+	}
+	p.mu.Lock()
+	p.currentSong = &SongItem{Path: "/m/moon.mp3", URL: "http://127.0.0.1:18080/m/moon.mp3", DurationMs: 212000}
+	p.state = StatePlaying
+	p.lastPlayURLAt = time.Now().Add(-10 * time.Second)
+	p.mu.Unlock()
+
+	p.pollDeviceOnce()
+	p.pollDeviceOnce()
+	p.mu.Lock()
+	st, restored := p.state, p.restoredPaused
+	p.mu.Unlock()
+	if st != StatePaused || !restored {
+		t.Fatalf("expected StatePaused + restoredPaused=true after early idle, got state=%v restored=%v", st, restored)
+	}
+	if !p.Resume() {
+		t.Fatal("expected Resume() to succeed via PlayURL replay")
+	}
+	if playURLCalls != 1 || mpPlayCalls != 0 {
+		t.Fatalf("expected playURL=1 mphelper_play=0, got playURL=%d mpPlay=%d", playURLCalls, mpPlayCalls)
+	}
+
+	// Part B: even when restoredPaused=false, Resume() queries live status and replays URL when Status==0.
+	p.mu.Lock()
+	p.state = StatePaused
+	p.restoredPaused = false
+	p.currentOffset = 15 * time.Second
+	p.mu.Unlock()
+	if !p.Resume() {
+		t.Fatal("expected Resume() to replay URL when live status==0")
+	}
+	if playURLCalls != 2 || mpPlayCalls != 0 {
+		t.Fatalf("expected playURL=2 mphelper_play=0 on live status==0, got playURL=%d mpPlay=%d", playURLCalls, mpPlayCalls)
+	}
+}

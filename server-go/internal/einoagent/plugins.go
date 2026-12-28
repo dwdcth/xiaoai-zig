@@ -236,7 +236,10 @@ func (p *MusicPlugin) LiveState(_ context.Context, _ string) string {
 	return p.ctrl.LiveState(45 * time.Second)
 }
 func (p *MusicPlugin) OnTurnEnd(_ context.Context, outcome TurnOutcome) bool {
-	if p.ctrl == nil || outcome.Interrupted {
+	if p.ctrl == nil || outcome.Interrupted || outcome.FallbackTriggered {
+		return false
+	}
+	if trimmed := strings.TrimSpace(outcome.AssistantReply); strings.HasSuffix(trimmed, "？") || strings.HasSuffix(trimmed, "?") {
 		return false
 	}
 	for _, name := range musicMutationToolNames {

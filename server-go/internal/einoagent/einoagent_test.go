@@ -428,3 +428,89 @@ func TestSoulStoreAndCompaction(t *testing.T) {
 		t.Fatalf("expected entity preserved in summary, got %q", compacted[0].Content)
 	}
 }
+
+func TestEinoAllowsStatusStatementAndKeepsDialogOpenOnQuestionOrFallback(t *testing.T) {
+	mc := &fakeMusicCtrl{
+		liveState:    "[实时音箱播放状态] 状态: 播放中(唤醒暂挂) | 曲目: 《月亮之上》 | 歌手: 凤凰传奇 | 进度: 00:08/03:32",
+		pausedWithin: true,
+	}
+	mp, err := NewMusicPlugin(mc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm := &mockChatModel{
+		steps: []func(context.Context, []*schema.Message, []*schema.ToolInfo) (*schema.StreamReader[*schema.Message], error){
+			// Turn 1: status statement starting with "正在播放" MUST pass straight through.
+			func(context.Context, []*schema.Message, []*schema.ToolInfo) (*schema.StreamReader[*schema.Message], error) {
+				return schema.StreamReaderFromArray([]*schema.Message{
+					{Role: schema.Assistant, Content: "正在播放凤凰传奇的《月亮之上》。"},
+				}), nil
+			},
+			// Turn 2: question reply MUST NOT resume music or close dialog window.
+			func(context.Context, []*schema.Message, []*schema.ToolInfo) (*schema.StreamReader[*schema.Message], error) {
+				return schema.StreamReaderFromArray([]*schema.Message{
+					{Role: schema.Assistant, Content: "没听清，可以再说一遍吗？"},
+				}), nil
+			},
+			// Turn 3: ungrounded explicit promise triggers fallback -> MUST NOT resume music or close dialog.
+			func(context.Context, []*schema.Message, []*schema.ToolInfo) (*schema.StreamReader[*schema.Message], error) {
+				return schema.StreamReaderFromArray([]*schema.Message{
+					{Role: schema.Assistant, Content: "我这就给你播放《神奇校车》。"},
+				}), nil
+			},
+		},
+	}
+	cfg := gateway.DefaultConfig()
+	cfg.Agent.Enabled = true
+	cfg.Music.Enabled = true
+	ea, err := NewEinoAgent(Config{
+		PrimaryModel:   cm,
+		ConfigGetter:   func() *gateway.Config { return cfg },
+		BuiltinPlugins: []SkillPlugin{mp},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st1, err := ea.StreamChat(context.Background(), provider.ChatRequest{
+		SpeakerID: "mom",
+		Messages:  []provider.ChatMessage{{Role: provider.RoleUser, Content: "你播的是什么歌？"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := drainStream(t, st1); got != "正在播放凤凰传奇的《月亮之上》。" {
+		t.Fatalf("status statement falsely blocked: %q", got)
+	}
+	if !ea.NotifyTurnFinished(context.Background(), "mom", "你播的是什么歌？", false) || mc.resumed != 1 {
+		t.Fatalf("expected status statement turn to auto-resume & closeDialog, resumed=%d", mc.resumed)
+	}
+
+	st2, err := ea.StreamChat(context.Background(), provider.ChatRequest{
+		SpeakerID: "mom",
+		Messages:  []provider.ChatMessage{{Role: provider.RoleUser, Content: "嗯？"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := drainStream(t, st2); got != "没听清，可以再说一遍吗？" {
+		t.Fatalf("unexpected reply: %q", got)
+	}
+	if ea.NotifyTurnFinished(context.Background(), "mom", "嗯？", false) || mc.resumed != 1 {
+		t.Fatalf("question reply must keep dialog open and NOT resume music, resumed=%d", mc.resumed)
+	}
+
+	st3, err := ea.StreamChat(context.Background(), provider.ChatRequest{
+		SpeakerID: "mom",
+		Messages:  []provider.ChatMessage{{Role: provider.RoleUser, Content: "随便"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := drainStream(t, st3); !strings.Contains(got, "再说一遍") {
+		t.Fatalf("expected explicit promise blocked by fallback, got %q", got)
+	}
+	if ea.NotifyTurnFinished(context.Background(), "mom", "随便", false) || mc.resumed != 1 {
+		t.Fatalf("fallback reply must keep dialog open and NOT resume music, resumed=%d", mc.resumed)
+	}
+}

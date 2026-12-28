@@ -635,14 +635,15 @@ func (p *Player) Pause() bool {
 	return true
 }
 
-// Resume 从暂停处原地恢复。若当前为服务重启后恢复的暂停状态，则重新下发 PlayURL 并 seek 到断点。
+// Resume 从暂停处原地恢复。若当前为 restoredPaused（含早停 status=0 同步）或实机检测到 status=0 空闲，
+// 则重新下发 PlayURL 并 seek 到断点，避免在已清空 URL 的 mediaplayer 上空跑 mphelper play。
 func (p *Player) Resume() bool {
 	p.mu.Lock()
 	if p.state != StatePaused || p.currentSong == nil {
 		p.mu.Unlock()
 		return false
 	}
-	if p.restoredPaused {
+	replayFromBreakpointLocked := func(reason string) bool {
 		item := *p.currentSong
 		if p.currentOffset >= resumeMinPosition {
 			item.StartOffsetMs = (p.currentOffset - resumeRewind).Milliseconds()
@@ -650,11 +651,31 @@ func (p *Player) Resume() bool {
 			item.StartOffsetMs = 0
 		}
 		p.restoredPaused = false
-		ok := p.playItemLocked(item, false, false)
+		if reason != "" {
+			log.Printf("🔄 [music/player] %s: %s offset=%dms", reason, item.Path, item.StartOffsetMs)
+		}
+		return p.playItemLocked(item, false, false)
+	}
+	if p.restoredPaused {
+		ok := replayFromBreakpointLocked("")
 		p.mu.Unlock()
 		return ok
 	}
+	checkLiveStatus := p.queryStatus != nil || p.runShell == nil
 	p.mu.Unlock()
+
+	if checkLiveStatus {
+		if st, err := p.queryDeviceStatus(); err == nil && st.Status == 0 {
+			p.mu.Lock()
+			if p.state != StatePaused || p.currentSong == nil {
+				p.mu.Unlock()
+				return false
+			}
+			ok := replayFromBreakpointLocked("Resume 检测到设备空闲(status=0)，重新下发 URL 断点续播")
+			p.mu.Unlock()
+			return ok
+		}
+	}
 
 	if _, err := p.runShellCommand("mphelper play", 2000); err != nil {
 		log.Printf("❌ [music/player] Resume RPC 失败: %v", err)

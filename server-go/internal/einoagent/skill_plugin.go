@@ -11,10 +11,12 @@ import (
 
 // TurnOutcome summarizes the completed turn passed to every enabled SkillPlugin.OnTurnEnd hook.
 type TurnOutcome struct {
-	SpeakerID   string
-	UserText    string
-	ToolsCalled map[string]bool
-	Interrupted bool
+	SpeakerID         string
+	UserText          string
+	AssistantReply    string
+	FallbackTriggered bool
+	ToolsCalled       map[string]bool
+	Interrupted       bool
 }
 
 // SkillPlugin defines a high-cohesion Eino capability bundle (tools, live state, prompt guide, lifecycle).

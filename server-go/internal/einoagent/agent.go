@@ -265,29 +265,31 @@ func (a *EinoAgent) runTurn(ctx context.Context, req provider.ChatRequest, out c
 	if a.enableReminder && a.store != nil && userText != "" {
 		if reply, handled := agent.TryHandleFastPathReminder(ctx, a.store, speaker, userText, a.nowFunc()); handled {
 			log.Printf("⏰ [eino] fast-path reminder handled for speaker=%s", speaker)
-			a.recordOutcome(speaker, userText, map[string]bool{"reminder_manage": true})
+			a.recordOutcome(speaker, userText, reply, false, map[string]bool{"reminder_manage": true})
 			return emit(reply)
 		}
 	}
 
 	cm, offline := a.bundle.pickModel()
 	toolsCalled := make(map[string]bool)
-	emittedAny, err := a.runWithModel(ctx, cm, offline, speaker, userText, req.Messages, toolsCalled, emit)
+	emittedAny, reply, fallbackTriggered, err := a.runWithModel(ctx, cm, offline, speaker, userText, req.Messages, toolsCalled, emit)
 	if err != nil && !offline && a.bundle.fallback != nil && !emittedAny && ctx.Err() == nil {
 		log.Printf("⚠️ [eino] primary model failed (%v), failing over to local NPU", err)
 		a.bundle.markPrimaryFailure()
-		_, err = a.runWithModel(ctx, a.bundle.fallback, true, speaker, userText, req.Messages, toolsCalled, emit)
+		_, reply, fallbackTriggered, err = a.runWithModel(ctx, a.bundle.fallback, true, speaker, userText, req.Messages, toolsCalled, emit)
 	}
-	a.recordOutcome(speaker, userText, toolsCalled)
+	a.recordOutcome(speaker, userText, reply, fallbackTriggered, toolsCalled)
 	return err
 }
 
-func (a *EinoAgent) recordOutcome(speaker, userText string, called map[string]bool) {
+func (a *EinoAgent) recordOutcome(speaker, userText, assistantReply string, fallbackTriggered bool, called map[string]bool) {
 	a.outcomeMu.Lock()
 	a.pendingOutcomes[speaker] = TurnOutcome{
-		SpeakerID:   speaker,
-		UserText:    userText,
-		ToolsCalled: called,
+		SpeakerID:         speaker,
+		UserText:          userText,
+		AssistantReply:    assistantReply,
+		FallbackTriggered: fallbackTriggered,
+		ToolsCalled:       called,
 	}
 	a.outcomeMu.Unlock()
 }
@@ -301,7 +303,7 @@ func (a *EinoAgent) runWithModel(
 	rawMsgs []provider.ChatMessage,
 	toolsCalled map[string]bool,
 	emit func(string) error,
-) (bool, error) {
+) (bool, string, bool, error) {
 	cfg := a.activeConfig()
 	sel := (SkillSelector{}).Select(ctx, a.allPlugins(), cfg, userText, offline)
 
@@ -324,21 +326,29 @@ func (a *EinoAgent) runWithModel(
 	}
 	ra, err := react.NewAgent(ctx, agentCfg)
 	if err != nil {
-		return false, fmt.Errorf("build eino react agent: %w", err)
+		return false, "", false, fmt.Errorf("build eino react agent: %w", err)
 	}
 
-	einoMsgs := a.buildEinoMessages(ctx, speaker, rawMsgs, sel.Plugins)
+	einoMsgs, hasMusicLiveState := a.buildEinoMessages(ctx, speaker, rawMsgs, sel.Plugins)
 	runCtx := withSpeakerID(ctx, speaker)
 	sr, err := ra.Stream(runCtx, einoMsgs)
 	if err != nil {
-		return false, err
+		return false, "", false, err
 	}
 	defer sr.Close()
 
 	var sanitizer agent.StreamSanitizer
 	var promiseBuf strings.Builder
+	var assistantBuf strings.Builder
 	emittedAny := false
 	promiseChecked := false
+	fallbackTriggered := false
+
+	emitText := func(s string) error {
+		emittedAny = true
+		assistantBuf.WriteString(s)
+		return emit(s)
+	}
 
 	flushPromise := func() error {
 		if promiseBuf.Len() == 0 {
@@ -347,13 +357,20 @@ func (a *EinoAgent) runWithModel(
 		s := promiseBuf.String()
 		promiseBuf.Reset()
 		promiseChecked = true
-		if agent.IsUngroundedPlaybackPromise(s) && !anyMusicToolCalled(toolsCalled) {
-			log.Printf("🚫 [eino] blocked ungrounded playback promise: %q", s)
-			emittedAny = true
-			return emit(agent.UngroundedPromiseFallback)
+		blocked := false
+		if !anyMusicToolCalled(toolsCalled) {
+			if hasMusicLiveState || toolsCalled["music_now_playing"] {
+				blocked = agent.IsExplicitPlaybackActionPromise(s)
+			} else {
+				blocked = agent.IsUngroundedPlaybackPromise(s)
+			}
 		}
-		emittedAny = true
-		return emit(s)
+		if blocked {
+			log.Printf("🚫 [eino] blocked ungrounded playback promise: %q", s)
+			fallbackTriggered = true
+			return emitText(agent.UngroundedPromiseFallback)
+		}
+		return emitText(s)
 	}
 
 	for {
@@ -362,7 +379,7 @@ func (a *EinoAgent) runWithModel(
 			break
 		}
 		if rerr != nil {
-			return emittedAny, rerr
+			return emittedAny, assistantBuf.String(), fallbackTriggered, rerr
 		}
 		if msg == nil {
 			continue
@@ -374,10 +391,9 @@ func (a *EinoAgent) runWithModel(
 				continue
 			}
 			// Direct-return tool output (e.g. "[SILENT_OK]" or "音量已调到百分之四十").
-			emittedAny = true
 			promiseChecked = true
-			if err := emit(content); err != nil {
-				return emittedAny, err
+			if err := emitText(content); err != nil {
+				return emittedAny, assistantBuf.String(), fallbackTriggered, err
 			}
 			continue
 		}
@@ -393,13 +409,12 @@ func (a *EinoAgent) runWithModel(
 				promiseBuf.WriteString(clean)
 				if !agent.ShouldHoldPromiseCheck(promiseBuf.String()) {
 					if err := flushPromise(); err != nil {
-						return emittedAny, err
+						return emittedAny, assistantBuf.String(), fallbackTriggered, err
 					}
 				}
 			} else {
-				emittedAny = true
-				if err := emit(clean); err != nil {
-					return emittedAny, err
+				if err := emitText(clean); err != nil {
+					return emittedAny, assistantBuf.String(), fallbackTriggered, err
 				}
 			}
 		}
@@ -417,25 +432,25 @@ func (a *EinoAgent) runWithModel(
 		if !promiseChecked {
 			promiseBuf.WriteString(tail)
 		} else {
-			emittedAny = true
-			if err := emit(tail); err != nil {
-				return emittedAny, err
+			if err := emitText(tail); err != nil {
+				return emittedAny, assistantBuf.String(), fallbackTriggered, err
 			}
 		}
 	}
 	if !promiseChecked && promiseBuf.Len() > 0 {
 		if err := flushPromise(); err != nil {
-			return emittedAny, err
+			return emittedAny, assistantBuf.String(), fallbackTriggered, err
 		}
 	}
 	if sanitizer.CoTTripped() && !emittedAny {
-		emittedAny = true
-		return emittedAny, emit(agent.CoTLeakFallback)
+		fallbackTriggered = true
+		err := emitText(agent.CoTLeakFallback)
+		return emittedAny, assistantBuf.String(), fallbackTriggered, err
 	}
-	return emittedAny, nil
+	return emittedAny, assistantBuf.String(), fallbackTriggered, nil
 }
 
-func (a *EinoAgent) buildEinoMessages(ctx context.Context, speaker string, raw []provider.ChatMessage, plugins []SkillPlugin) []*schema.Message {
+func (a *EinoAgent) buildEinoMessages(ctx context.Context, speaker string, raw []provider.ChatMessage, plugins []SkillPlugin) ([]*schema.Message, bool) {
 	var sysParts []string
 	if a.soul != nil {
 		if s := a.soul.ReadSoul(); s != "" {
@@ -455,8 +470,12 @@ func (a *EinoAgent) buildEinoMessages(ctx context.Context, speaker string, raw [
 			sysParts = append(sysParts, "["+p.Name()+" 技能准则] "+g)
 		}
 	}
+	hasMusicLiveState := false
 	for _, p := range plugins {
 		if ls := strings.TrimSpace(p.LiveState(ctx, speaker)); ls != "" {
+			if p.Name() == "music" {
+				hasMusicLiveState = true
+			}
 			sysParts = append(sysParts, ls)
 		}
 	}
@@ -484,7 +503,7 @@ func (a *EinoAgent) buildEinoMessages(ctx context.Context, speaker string, raw [
 	out := make([]*schema.Message, 0, len(compacted)+1)
 	out = append(out, schema.SystemMessage(strings.Join(sysParts, "\n\n")))
 	out = append(out, compacted...)
-	return out
+	return out, hasMusicLiveState
 }
 
 func extractMetaLinesFromSystem(sys string) string {

@@ -228,6 +228,8 @@ func (p *Player) pollDeviceOnce() {
 					p.pollIdle = 0
 					p.state = StatePaused
 					p.pausedAt = now
+					// 设备已进入 status=0 空闲态（URL 已被 mediaplayer 清空），后续 Resume() 须重新下发 URL 断点续播。
+					p.restoredPaused = true
 					if posMs > 0 {
 						p.currentOffset = time.Duration(posMs) * time.Millisecond
 					}

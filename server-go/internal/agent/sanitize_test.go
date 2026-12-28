@@ -56,3 +56,36 @@ func TestTryHandleFastPathReminder(t *testing.T) {
 		t.Fatalf("expected cancel handled, got handled=%v reply=%q", handled, cancelReply)
 	}
 }
+
+func TestPlaybackPromiseGuardAllowsStatusStatements(t *testing.T) {
+	for _, s := range []string{
+		"正在播放凤凰传奇的《月亮之上》。",
+		"当前正在播放《月亮之上》",
+		"正在放《神奇校车》第一集。",
+	} {
+		if IsUngroundedPlaybackPromise(s) {
+			t.Fatalf("status statement must NOT be flagged as promise: %q", s)
+		}
+		if IsExplicitPlaybackActionPromise(s) {
+			t.Fatalf("status statement must NOT be flagged as explicit action: %q", s)
+		}
+	}
+	if ShouldHoldPromiseCheck("正在播放") {
+		t.Fatal("expected '正在播放' not held back by promise prefix check")
+	}
+	if !ShouldHoldPromiseCheck("正在为你") {
+		t.Fatal("expected '正在为你' held back by promise prefix check")
+	}
+	for _, s := range []string{
+		"正在为你播放《月亮之上》。",
+		"好的，我这就给你播放《神奇校车》。",
+		"马上给你切到下一首。",
+	} {
+		if !IsUngroundedPlaybackPromise(s) {
+			t.Fatalf("expected promise flagged: %q", s)
+		}
+	}
+	if !IsExplicitPlaybackActionPromise("好的，我这就给你播放《神奇校车》。") {
+		t.Fatal("expected explicit action promise flagged even in status context")
+	}
+}
