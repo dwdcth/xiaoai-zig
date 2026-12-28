@@ -135,6 +135,8 @@ pub const OxRuntime = struct {
     dialog_finish_request: std.atomic.Value(bool) = .init(false),
     /// 主循环上报的本地播放状态（aplay.playing；playing 边沿事件源）
     playing_local: std.atomic.Value(bool) = .init(false),
+    /// 本地唤醒已立即执行 mphelper pause：ox 线程立刻上报 Paused，不等 200ms 轮询
+    local_pause_pending: std.atomic.Value(bool) = .init(false),
 
     // ---- 展示快照（mu 保护；ox 线程写、任意线程读）----
     mu: std.Io.Mutex = .init,
@@ -185,6 +187,11 @@ pub const OxRuntime = struct {
     /// 唤醒词 A / 切换词命中：真实拨号当前 activeUrl（断开后自动退避重连）。
     pub fn requestConnect(self: *OxRuntime) void {
         self.connect_requested.store(true, .release);
+    }
+
+    /// 本地唤醒命中后已同步发起 mphelper pause：立即上报 Paused（不等 200ms mute_stat 轮询）。
+    pub fn notifyLocalPlaybackPaused(self: *OxRuntime) void {
+        self.local_pause_pending.store(true, .release);
     }
 
     /// 原生让位 / 退出词：close(1000) 断开并停止重连意图（会话 dispose）。
@@ -586,7 +593,11 @@ pub const OxRuntime = struct {
                 const pl = self.playing_local.load(.acquire);
                 var probe_buf: [64]u8 = undefined;
                 var obs_in: ?[]const u8 = null;
-                if (pl) {
+                if (self.local_pause_pending.swap(false, .acq_rel)) {
+                    bridge.system_pause_pending = false;
+                    last_mute_poll_ms = t_now;
+                    if (playing_mon.state() == .Playing) obs_in = "2";
+                } else if (pl) {
                     obs_in = "1";
                     mute_poll_backoff_ms = self.watcher_poll_ms;
                     bridge.system_pause_pending = false;
@@ -609,9 +620,6 @@ pub const OxRuntime = struct {
                                 if (urgent) bridge.system_pause_pending = false;
                             }
                         }
-                    }
-                    if (obs_in == null and playing_mon.state() == .Playing) {
-                        obs_in = "";
                     }
                 } else {
                     obs_in = "";

@@ -317,7 +317,7 @@ fn runMain(init: std.process.Init) !void {
     defer gpa.destroy(bf);
     bf.initInPlace();
 
-    var kws_aec = try aec_agc_mod.SubbandAec.init(gpa);
+    var kws_aec = try aec_agc_mod.MultiMicSubbandAec.init(gpa);
     defer kws_aec.deinit(gpa);
     var kws_agc = aec_agc_mod.KwsAgc{};
 
@@ -328,19 +328,16 @@ fn runMain(init: std.process.Init) !void {
         for (raw_s32, 0..) |*v, idx| v.* = @as(i32, @intCast((idx *% 2654435761) & 0xFFFF)) << 12;
         var p16: [1440 * 8]i16 = undefined;
         var mono: [1440]i16 = undefined;
-        var lag0: [1440]i16 = undefined;
-        var ref7: [1440]i16 = undefined;
-        var aout: [1440]i16 = undefined;
         const t_d0 = nowMs(io);
         for (0..20) |_| {
             const nf = decim.process(raw_s32, &p16);
-            _ = aec_agc_mod.extractKwsAecPair(p16[0 .. nf * 8], lag0[0..nf], ref7[0..nf]);
+            _ = aec_agc_mod.hasActiveRefCh7(p16[0 .. nf * 8]);
             _ = bf.process(p16[0 .. nf * 8], 8, false, mono[0..nf]);
             kws_agc.process(mono[0..nf]);
         }
         const dsp20_ms = nowMs(io) -| t_d0;
         const t_a0 = nowMs(io);
-        for (0..20) |_| kws_aec.process(lag0[0..1440], ref7[0..1440], aout[0..1440]);
+        for (0..20) |_| kws_aec.process8chInPlace(p16[0 .. 1440 * 8]);
         const aec20_ms = nowMs(io) -| t_a0;
 
         var fb: [zipformer_mod.CHUNK_SIZE * fbank_mod.NUM_BINS]f32 = undefined;
@@ -495,9 +492,6 @@ fn runMain(init: std.process.Init) !void {
     var pcm16_8ch: [1440 * 8]i16 = undefined;
     var kws_mono: [1440]i16 = undefined;
     var asr_mono: [1440]i16 = undefined;
-    var lag0_mic: [1440]i16 = undefined;
-    var ref_ch7: [1440]i16 = undefined;
-    var aec_out: [1440]i16 = undefined;
     var fb_chunk: [zipformer_mod.CHUNK_SIZE * fbank_mod.NUM_BINS]f32 = undefined;
 
     var aec_cooldown_chunks: u8 = 0;
@@ -517,9 +511,11 @@ fn runMain(init: std.process.Init) !void {
     var play_read_buf: [4096]u8 = undefined; // play 环 → AplayPlayer 读出段
     var play_scratch: [2048]i16 = undefined; // writePcmS16 软限幅 scratch
     var wake_child_pid: std.posix.pid_t = 0; // 本地唤醒提示音 aplay 子进程 PID（非阻塞回收）
+    var pause_child_pid: std.posix.pid_t = 0; // 无条件暂停 mphelper pause 子进程 PID（非阻塞回收）
     var wake_sound_played = false;
     var last_wake_sound_ms: u64 = 0;
     defer if (builtin.os.tag == .linux and wake_child_pid > 0) lx06_mod.reapBlocking(wake_child_pid);
+    defer if (builtin.os.tag == .linux and pause_child_pid > 0) lx06_mod.reapBlocking(pause_child_pid);
 
     log.print("xiaoai-zig ready (keywords={d}, kws_only={any}, ox_only={any}, ox_servers={d}, web={any}:{d})\n", .{
         cg.num_keywords, cli.kws_only, cli.ox_only, cfg.servers().len, cfg.web_enabled, cfg.web_port,
@@ -533,6 +529,9 @@ fn runMain(init: std.process.Init) !void {
             last_poll_ms = t_now;
             if (builtin.os.tag == .linux and wake_child_pid > 0) {
                 if (lx06_mod.tryReap(wake_child_pid) != null) wake_child_pid = 0;
+            }
+            if (builtin.os.tag == .linux and pause_child_pid > 0) {
+                if (lx06_mod.tryReap(pause_child_pid) != null) pause_child_pid = 0;
             }
             if (native_mon.pollFile(io, t_now) == .wake) {
                 const eff = router.onNativeXiaoAiWake(t_now);
@@ -622,27 +621,23 @@ fn runMain(init: std.process.Init) !void {
             if (out_frames == 0) break :blk;
 
             const wake_playing = (builtin.os.tag == .linux and wake_child_pid > 0);
-            const ref_playing = aec_agc_mod.extractKwsAecPair(
-                pcm16_8ch[0 .. out_frames * 8],
-                lag0_mic[0..out_frames],
-                ref_ch7[0..out_frames],
-            ) or wake_playing or aplay.playing.load(.acquire);
+            const ref_playing = aec_agc_mod.hasActiveRefCh7(pcm16_8ch[0 .. out_frames * 8]) or
+                wake_playing or aplay.playing.load(.acquire);
             if (ref_playing) {
                 aec_cooldown_chunks = 8; // 停播后继续消尾 ~720ms（audit D.2）
             } else if (aec_cooldown_chunks > 0) {
                 aec_cooldown_chunks -= 1;
             }
 
-            // 12 向波束成形（自播报期间冻结 TV 方向追踪）
-            _ = bf.process(pcm16_8ch[0 .. out_frames * 8], 8, ref_playing, kws_mono[0..out_frames]);
-
-            // 播放中启用 SubbandAec（相位恒定、全向拾音的 lag-0 六麦平均 vs ch7 回采），
-            // 避免波束转向变化破坏回声路径收敛并保留 360° 播报期打断唤醒灵敏度。
+            // 对齐原厂 libxaudio_engine.so 链路：先 6 麦共享 ch7/Rxx 独立消回声，再进 12 向波束成形！
+            // 彻底消除 lag-0 六麦均值在 3.75 kHz 的贝塞尔消相盲区（完整保留 x/zh 清擦音与 +7.8dB 增益）。
             const aec_active = ref_playing or aec_cooldown_chunks > 0;
             if (aec_active) {
-                kws_aec.process(lag0_mic[0..out_frames], ref_ch7[0..out_frames], aec_out[0..out_frames]);
-                @memcpy(kws_mono[0..out_frames], aec_out[0..out_frames]);
+                kws_aec.process8chInPlace(pcm16_8ch[0 .. out_frames * 8]);
             }
+
+            // 12 向波束成形（自播报期间冻结 TV 方向追踪）
+            _ = bf.process(pcm16_8ch[0 .. out_frames * 8], 8, ref_playing, kws_mono[0..out_frames]);
 
             // 深度静默门控（未过 AGC 的干净波束能量 < 900 连续 20 块 ≈ 1.8s 时暂停跑 Zipformer Encoder）
             var raw_energy_sq: u64 = 0;
@@ -765,27 +760,46 @@ fn runMain(init: std.process.Init) !void {
                                     // 真实拨号当前 activeUrl（Round 4：替换 activeUrl() 占位），
                                     // 连接后服务端驱动 start_recording/play 会话流转
                                     if (eff.switch_open_xiaoai) {
-                                        // 本地毫秒级先暂停音乐再播「我在」（不走 WS/云端 TTS，首唤及已连接二次唤醒均即时响应）
-                                        if (builtin.os.tag == .linux and wake_child_pid == 0 and
-                                            (!wake_sound_played or t_now -| last_wake_sound_ms >= 1500))
-                                        {
-                                            if (std.process.spawn(io, .{
-                                                .argv = &.{
-                                                    "/bin/sh",
-                                                    "-c",
-                                                    "/usr/bin/mphelper pause >/dev/null 2>&1; /usr/bin/aplay -q /usr/share/sound/wakeup_wozai.wav",
-                                                },
-                                                .stdin = .ignore,
-                                                .stdout = .ignore,
-                                                .stderr = .ignore,
-                                            })) |child| {
-                                                if (child.id) |pid| {
-                                                    wake_child_pid = pid;
-                                                    wake_sound_played = true;
-                                                    last_wake_sound_ms = t_now;
+                                        // 1) 无条件立即通知 ox_rt 置 Paused 并执行 mphelper pause（与提示音节流彻底解耦）
+                                        ox_rt.notifyLocalPlaybackPaused();
+                                        if (builtin.os.tag == .linux) {
+                                            const play_wake_sound = (wake_child_pid == 0 and
+                                                (!wake_sound_played or t_now -| last_wake_sound_ms >= 1500));
+                                            if (play_wake_sound) {
+                                                if (std.process.spawn(io, .{
+                                                    .argv = &.{
+                                                        "/bin/sh",
+                                                        "-c",
+                                                        "/usr/bin/mphelper pause >/dev/null 2>&1; /usr/bin/aplay -q /usr/share/sound/wakeup_wozai.wav",
+                                                    },
+                                                    .stdin = .ignore,
+                                                    .stdout = .ignore,
+                                                    .stderr = .ignore,
+                                                })) |child| {
+                                                    if (child.id) |pid| {
+                                                        wake_child_pid = pid;
+                                                        wake_sound_played = true;
+                                                        last_wake_sound_ms = t_now;
+                                                    }
+                                                } else |err| {
+                                                    log.print("[kws] 唤醒提示音播放失败: {s}\n", .{@errorName(err)});
                                                 }
-                                            } else |err| {
-                                                log.print("[kws] 唤醒提示音播放失败: {s}\n", .{@errorName(err)});
+                                            } else {
+                                                if (pause_child_pid > 0) {
+                                                    if (lx06_mod.tryReap(pause_child_pid) == null) {
+                                                        _ = std.posix.kill(pause_child_pid, .KILL) catch {};
+                                                        lx06_mod.reapBlocking(pause_child_pid);
+                                                    }
+                                                    pause_child_pid = 0;
+                                                }
+                                                if (std.process.spawn(io, .{
+                                                    .argv = &.{ "/usr/bin/mphelper", "pause" },
+                                                    .stdin = .ignore,
+                                                    .stdout = .ignore,
+                                                    .stderr = .ignore,
+                                                })) |child| {
+                                                    if (child.id) |pid| pause_child_pid = pid;
+                                                } else |_| {}
                                             }
                                         }
                                         ox_rt.notifyLocalKwsWithSpeaker(

@@ -138,6 +138,7 @@ type ASRSkill struct {
 	bargeInMs       int
 	bargeInActive   bool
 	lastBargeIn     time.Time
+	lastKwsAt       time.Time
 	peakRMS         float64
 	activeSpeakerID string
 	wakeUntil       time.Time
@@ -154,6 +155,7 @@ type ASRSkill struct {
 const (
 	warmupMinInterval = 1500 * time.Millisecond
 	warmupHTTPTimeout = 2 * time.Second
+	kwsPlayingGrace   = 3500 * time.Millisecond
 )
 
 // NewASRSkill creates an ASRSkill. Pass a nil client to construct one with proxy and ResponseHeaderTimeout.
@@ -430,6 +432,7 @@ func (s *ASRSkill) OnEvent(_ context.Context, _ *device.Session, event gateway.E
 		s.bargeInMs = 0
 		s.bargeInActive = false
 		s.lastBargeIn = time.Time{}
+		s.lastKwsAt = now
 		s.peakRMS = 0
 		if cfg.KwsSuppressMs > 0 {
 			s.suppressUntil = now.Add(time.Duration(cfg.KwsSuppressMs) * time.Millisecond)
@@ -448,8 +451,9 @@ func (s *ASRSkill) OnEvent(_ context.Context, _ *device.Session, event gateway.E
 			now := s.now()
 			s.vadMu.Lock()
 			recentlyBargedIn := s.bargeInActive || (!s.lastBargeIn.IsZero() && now.Sub(s.lastBargeIn) < 800*time.Millisecond)
+			inKwsGrace := !s.lastKwsAt.IsZero() && now.Sub(s.lastKwsAt) < kwsPlayingGrace
 			s.vadMu.Unlock()
-			if !recentlyBargedIn {
+			if !recentlyBargedIn && !inKwsGrace {
 				s.resetVAD()
 			}
 		}
@@ -461,6 +465,9 @@ func (s *ASRSkill) OnEvent(_ context.Context, _ *device.Session, event gateway.E
 func (s *ASRSkill) Stop() {
 	s.clearSuppress()
 	s.resetVAD()
+	s.vadMu.Lock()
+	s.lastKwsAt = time.Time{}
+	s.vadMu.Unlock()
 }
 
 func (s *ASRSkill) clearSuppress() {
@@ -686,10 +693,13 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 		return nil
 	}
 
-	// Suppress self-echo while music playback is active (non-AI TTS), except while completing a barge-in utterance.
+	// Suppress self-echo while music playback is active (non-AI TTS), except while completing a barge-in
+	// utterance or within the 3.5s grace window right after local KWS wake (protects against stale Playing status).
 	if sess != nil && sess.Status() == "playing" {
 		s.vadMu.Lock()
-		keepBargeIn := s.bargeInActive || (!s.lastBargeIn.IsZero() && now.Sub(s.lastBargeIn) < 800*time.Millisecond)
+		keepBargeIn := s.bargeInActive ||
+			(!s.lastBargeIn.IsZero() && now.Sub(s.lastBargeIn) < 800*time.Millisecond) ||
+			(!s.lastKwsAt.IsZero() && now.Sub(s.lastKwsAt) < kwsPlayingGrace)
 		s.vadMu.Unlock()
 		if !keepBargeIn {
 			s.resetVAD()

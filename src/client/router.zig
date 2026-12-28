@@ -135,14 +135,16 @@ pub const Router = struct {
     }
 };
 
-/// 播报期（aec_active）KWS 唤醒最低置信度门限，防止音箱自播报故事/音乐中的近音词误唤醒：
+/// 播报期（aec_active）KWS 唤醒最低置信度门限：
+/// 「小智小智」本身是 8 音素四字叠词，远场外放双讲时受混响与声纹 f0 漂移影响较大，
+/// 不再因未命中声纹卡到 0.45 误杀真实唤醒：
 /// - 静默期（!aec_active）：返回 0.0，沿用常规 kws_threshold；
-/// - 播报期且已录入声纹：已识别家庭成员 0.34（保留真实打断灵敏度），未匹配声纹（如 TTS/旁白/电视）0.45；
-/// - 播报期无声纹库：统一 0.40。
+/// - 播报期且已录入并匹配声纹：0.18；
+/// - 播报期未匹配声纹或无声纹库：统一 0.22。
 pub fn playbackWakeMinScore(aec_active: bool, has_voiceprints: bool, speaker_registered: bool) f32 {
     if (!aec_active) return 0.0;
-    if (!has_voiceprints) return 0.40;
-    return if (speaker_registered) 0.34 else 0.45;
+    if (!has_voiceprints) return 0.22;
+    return if (speaker_registered) 0.18 else 0.22;
 }
 
 // ---------------------------------------------------------------------------
@@ -200,21 +202,22 @@ test "router full coexistence lifecycle: wake -> barge-in -> native yield 2s -> 
     try std.testing.expect(e5.close_session and e5.interrupt_playback);
 }
 
-test "playbackWakeMinScore two-tier gate suppresses TTS false wakes" {
+test "playbackWakeMinScore relaxed gate avoids false rejects during playback" {
     // 静默期不抬高门限
     try std.testing.expectEqual(@as(f32, 0.0), playbackWakeMinScore(false, true, false));
     try std.testing.expectEqual(@as(f32, 0.0), playbackWakeMinScore(false, false, false));
 
-    // 播报期无声纹库：统一 0.40
-    try std.testing.expectEqual(@as(f32, 0.40), playbackWakeMinScore(true, false, false));
+    // 播报期无声纹库：统一 0.22
+    try std.testing.expectEqual(@as(f32, 0.22), playbackWakeMinScore(true, false, false));
 
-    // 播报期有声纹库：已注册家庭成员 0.34（真实打断 0.350 通过），未注册（TTS/旁白）0.45（0.279 拦截、0.535 通过）
+    // 播报期有声纹库：已识别声纹 0.18，未匹配声纹 0.22（实机 0.293 / 0.368 必须放行）
     const reg_min = playbackWakeMinScore(true, true, true);
-    try std.testing.expectEqual(@as(f32, 0.34), reg_min);
-    try std.testing.expect(0.350 >= reg_min);
+    try std.testing.expectEqual(@as(f32, 0.18), reg_min);
+    try std.testing.expect(0.200 >= reg_min);
 
     const guest_min = playbackWakeMinScore(true, true, false);
-    try std.testing.expectEqual(@as(f32, 0.45), guest_min);
-    try std.testing.expect(0.279 < guest_min);
-    try std.testing.expect(0.535 >= guest_min);
+    try std.testing.expectEqual(@as(f32, 0.22), guest_min);
+    try std.testing.expect(0.293 >= guest_min);
+    try std.testing.expect(0.368 >= guest_min);
+    try std.testing.expect(0.150 < guest_min);
 }

@@ -1289,3 +1289,97 @@ func TestASRSkillPCM16FallsBackToMultipartOn404(t *testing.T) {
 		t.Fatalf("expected pcm16=1 wav=1 fallback, got pcm16=%d wav=%d", pcmCalls, wavCalls)
 	}
 }
+
+func TestASRSkillKwsGraceIgnoresStalePlayingStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/transcriptions" && r.URL.Path != "/v1/audio/pcm16" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": "播放晴天。"})
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		Model:          "qwen3-asr",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.02,
+		SilenceMs:      240,
+		MinSpeechMs:    160,
+		MaxUtteranceMs: 5000,
+		PreRollMs:      0,
+		SampleRate:     16000,
+		SpeakerID:      "default",
+		WakeWindowSec:  15,
+		KwsSuppressMs:  0,
+	}, "", srv.Client())
+	asr.nowFunc = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	gotCh := make(chan string, 1)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		gotCh <- device.ParseInstructionEvent(*ev.Data).Text
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	sess := device.NewSession(nil)
+	sess.UpdateStatus(`"Playing"`)
+	if _, err := asr.OnEvent(ctx, sess, gateway.NewEvent("kws", nil)); err != nil {
+		t.Fatalf("OnEvent kws: %v", err)
+	}
+
+	loud := makePCMFrame(1280, 4000)
+	silent := makePCMFrame(1280, 0)
+	playingData := json.RawMessage(`"Playing"`)
+
+	// Stale "Playing" event and sess.Status()=="playing" within 3.5s grace window must NOT drop or reset speech.
+	if err := asr.OnStream(ctx, sess, gateway.NewStream("record", loud, nil)); err != nil {
+		t.Fatalf("OnStream loud1: %v", err)
+	}
+	if _, err := asr.OnEvent(ctx, sess, gateway.NewEvent("playing", &playingData)); err != nil {
+		t.Fatalf("OnEvent stale playing: %v", err)
+	}
+	for _, f := range [][]byte{loud, loud, silent, silent, silent} {
+		nowMu.Lock()
+		now = now.Add(80 * time.Millisecond)
+		nowMu.Unlock()
+		if err := asr.OnStream(ctx, sess, gateway.NewStream("record", f, nil)); err != nil {
+			t.Fatalf("OnStream: %v", err)
+		}
+	}
+
+	select {
+	case txt := <-gotCh:
+		if txt != "播放晴天。" {
+			t.Fatalf("unexpected text: %q", txt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for utterance inside KWS playing grace window")
+	}
+
+	// After grace window expires (>3.5s), playing status must suppress self-echo again.
+	nowMu.Lock()
+	now = now.Add(4 * time.Second)
+	nowMu.Unlock()
+	_ = asr.OnStream(ctx, sess, gateway.NewStream("record", loud, nil))
+	asr.vadMu.Lock()
+	suppressed := !asr.inSpeech && len(asr.uttBuf) == 0
+	asr.vadMu.Unlock()
+	if !suppressed {
+		t.Fatal("expected playing status to suppress speech after KWS grace window expires")
+	}
+}

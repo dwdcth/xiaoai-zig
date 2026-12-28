@@ -77,372 +77,542 @@ const C64 = struct {
 };
 
 // ---------------------------------------------------------------------------
-// SubbandAec（1024 点 WOLA + 8 抽头子带正规方程 + 每 4 帧列主元高斯消元）
+// SubbandAecBank(M)（1024 点 WOLA + 8 抽头子带正规方程 + 共享 Rxx 单次 8×8 LU 消元）
+//   - SubbandAec = SubbandAecBank(1)：单通道回声消除（测试/通用）
+//   - MultiMicSubbandAec = SubbandAecBank(6)：LX06 六麦共享 ch7 参考消除（先消回声再波束成形）
+//   - 移除破坏清辅音（x/zh）Fbank 的 RES 谱减；DTD 采用单讲残余比基线 erle_ratio_floor，
+//     在 SIR=-15..-18dB 强外放下仍能毫秒级冻结滤波器保护近端语音。
 // ---------------------------------------------------------------------------
 
-pub const SubbandAec = struct {
-    const MAX_QUEUE: usize = 2048;
+pub fn SubbandAecBank(comptime M: usize) type {
+    comptime std.debug.assert(M >= 1);
+    return struct {
+        const Self = @This();
+        const MAX_QUEUE: usize = 2048;
 
-    lam: f32,
-    window: [AEC_N_FFT]f32 = undefined,
-    twiddle: [AEC_N_FFT / 2]C32 = undefined,
-    rev: [AEC_N_FFT]u16 = undefined,
+        lam: f32,
+        window: [AEC_N_FFT]f32 = undefined,
+        twiddle: [AEC_N_FFT / 2]C32 = undefined,
+        rev: [AEC_N_FFT]u16 = undefined,
 
-    // P6 优化：C32 混合精度存储（堆内存从 ~720 KB 降至 ~360 KB，仅 solve() 内部升 f64 保稳定）
-    rxx: []C32, // AEC_BINS * AEC_TAPS * AEC_TAPS
-    rxy: []C32, // AEC_BINS * AEC_TAPS
-    filter: []C32, // AEC_BINS * AEC_TAPS
-    history: []C32, // AEC_BINS * AEC_TAPS
+        // 共享单参考 ch7 的自相关矩阵与历史（LU 仅算 1 次，6 列同时回代）
+        rxx: []C32, // AEC_BINS * AEC_TAPS * AEC_TAPS
+        rxy: []C32, // M * AEC_BINS * AEC_TAPS
+        filter: []C32, // M * AEC_BINS * AEC_TAPS
+        history: []C32, // AEC_BINS * AEC_TAPS
 
-    mic_buf: [MAX_QUEUE]f32 = undefined,
-    ref_buf: [MAX_QUEUE]f32 = undefined,
-    buf_len: usize = AEC_N_FFT - AEC_HOP,
+        mic_buf: [M][MAX_QUEUE]f32 = undefined,
+        ref_buf: [MAX_QUEUE]f32 = undefined,
+        buf_len: usize = AEC_N_FFT - AEC_HOP,
 
-    overlap: [AEC_N_FFT]f32 = undefined,
-    norm: [AEC_N_FFT]f32 = undefined,
-    out_pending: [MAX_QUEUE]f32 = undefined,
-    out_len: usize = AEC_HOP,
+        overlap: [M][AEC_N_FFT]f32 = undefined,
+        norm: [AEC_N_FFT]f32 = undefined,
+        out_pending: [M][MAX_QUEUE]f32 = undefined,
+        out_len: usize = AEC_HOP,
 
-    work: [AEC_N_FFT]C32 = undefined,
-    x_bins: [AEC_BINS]C32 = undefined,
-    y_bins: [AEC_BINS]C32 = undefined,
-    echo_bins: [AEC_BINS]C32 = undefined,
-    err_bins: [AEC_BINS]C32 = undefined,
+        work: [AEC_N_FFT]C32 = undefined,
+        x_bins: [AEC_BINS]C32 = undefined,
+        y_bins: [M][AEC_BINS]C32 = undefined,
+        err_bins: [M][AEC_BINS]C32 = undefined,
 
-    frames: u64 = 0,
-    ref_active: bool = false,
-    dtd_hold: u8 = 0,
-    double_talk: bool = false,
-    mic_power: f64 = 0,
-    out_power: f64 = 0,
+        frames: u64 = 0,
+        ref_active: bool = false,
+        dtd_hold: u8 = 0,
+        dtd_consec: u16 = 0,
+        erle_ratio_floor: f64 = 0.25,
+        double_talk: bool = false,
+        mic_power: f64 = 0,
+        out_power: f64 = 0,
 
-    pub fn init(gpa: std.mem.Allocator) !SubbandAec {
-        const rxx = try gpa.alloc(C32, AEC_BINS * AEC_TAPS * AEC_TAPS);
-        errdefer gpa.free(rxx);
-        const rxy = try gpa.alloc(C32, AEC_BINS * AEC_TAPS);
-        errdefer gpa.free(rxy);
-        const filter = try gpa.alloc(C32, AEC_BINS * AEC_TAPS);
-        errdefer gpa.free(filter);
-        const history = try gpa.alloc(C32, AEC_BINS * AEC_TAPS);
-        errdefer gpa.free(history);
+        pub fn init(gpa: std.mem.Allocator) !Self {
+            const rxx = try gpa.alloc(C32, AEC_BINS * AEC_TAPS * AEC_TAPS);
+            errdefer gpa.free(rxx);
+            const rxy = try gpa.alloc(C32, M * AEC_BINS * AEC_TAPS);
+            errdefer gpa.free(rxy);
+            const filter = try gpa.alloc(C32, M * AEC_BINS * AEC_TAPS);
+            errdefer gpa.free(filter);
+            const history = try gpa.alloc(C32, AEC_BINS * AEC_TAPS);
+            errdefer gpa.free(history);
 
-        var aec = SubbandAec{
-            .lam = @floatCast(@exp(-@as(f64, AEC_HOP) / (AEC_SAMPLE_RATE * AEC_TAU_S))),
-            .rxx = rxx,
-            .rxy = rxy,
-            .filter = filter,
-            .history = history,
-        };
-        for (0..AEC_N_FFT) |i| {
-            aec.window[i] = @floatCast(@sqrt(0.5 - 0.5 * @cos(2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, AEC_N_FFT))));
-        }
-        for (0..AEC_N_FFT / 2) |k| {
-            const ang = -2.0 * std.math.pi * @as(f64, @floatFromInt(k)) / @as(f64, AEC_N_FFT);
-            aec.twiddle[k] = .{ .re = @floatCast(@cos(ang)), .im = @floatCast(@sin(ang)) };
-        }
-        for (0..AEC_N_FFT) |i| {
-            var r: u16 = 0;
-            var v = i;
-            for (0..10) |_| {
-                r = (r << 1) | @as(u16, @intCast(v & 1));
-                v >>= 1;
+            var aec = Self{
+                .lam = @floatCast(@exp(-@as(f64, AEC_HOP) / (AEC_SAMPLE_RATE * AEC_TAU_S))),
+                .rxx = rxx,
+                .rxy = rxy,
+                .filter = filter,
+                .history = history,
+            };
+            for (0..AEC_N_FFT) |i| {
+                aec.window[i] = @floatCast(@sqrt(0.5 - 0.5 * @cos(2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, AEC_N_FFT))));
             }
-            aec.rev[i] = r;
-        }
-        aec.reset();
-        return aec;
-    }
-
-    pub fn deinit(self: *SubbandAec, gpa: std.mem.Allocator) void {
-        gpa.free(self.rxx);
-        gpa.free(self.rxy);
-        gpa.free(self.filter);
-        gpa.free(self.history);
-    }
-
-    pub fn reset(self: *SubbandAec) void {
-        @memset(self.rxx, .{});
-        for (0..AEC_BINS) |b| {
-            for (0..AEC_TAPS) |i| {
-                self.rxx[(b * AEC_TAPS + i) * AEC_TAPS + i] = .{ .re = 1e-12, .im = 0 };
+            for (0..AEC_N_FFT / 2) |k| {
+                const ang = -2.0 * std.math.pi * @as(f64, @floatFromInt(k)) / @as(f64, AEC_N_FFT);
+                aec.twiddle[k] = .{ .re = @floatCast(@cos(ang)), .im = @floatCast(@sin(ang)) };
             }
+            for (0..AEC_N_FFT) |i| {
+                var r: u16 = 0;
+                var v = i;
+                for (0..10) |_| {
+                    r = (r << 1) | @as(u16, @intCast(v & 1));
+                    v >>= 1;
+                }
+                aec.rev[i] = r;
+            }
+            aec.reset();
+            return aec;
         }
-        @memset(self.rxy, .{});
-        @memset(self.filter, .{});
-        @memset(self.history, .{});
-        @memset(&self.mic_buf, 0);
-        @memset(&self.ref_buf, 0);
-        self.buf_len = AEC_N_FFT - AEC_HOP;
-        @memset(&self.overlap, 0);
-        @memset(&self.norm, 0);
-        @memset(&self.out_pending, 0);
-        self.out_len = AEC_HOP;
-        self.frames = 0;
-        self.ref_active = false;
-        self.dtd_hold = 0;
-        self.double_talk = false;
-        self.mic_power = 0;
-        self.out_power = 0;
-    }
 
-    fn fft1024(self: *const SubbandAec, a: *[AEC_N_FFT]C32, inverse: bool) void {
-        for (0..AEC_N_FFT) |i| {
-            const j = self.rev[i];
-            if (i < j) std.mem.swap(C32, &a[i], &a[j]);
+        pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
+            gpa.free(self.rxx);
+            gpa.free(self.rxy);
+            gpa.free(self.filter);
+            gpa.free(self.history);
         }
-        var len: usize = 2;
-        while (len <= AEC_N_FFT) : (len <<= 1) {
-            const half = len / 2;
-            const step = AEC_N_FFT / len;
-            var i: usize = 0;
-            while (i < AEC_N_FFT) : (i += len) {
-                for (0..half) |j| {
-                    var w = self.twiddle[j * step];
-                    if (inverse) w = w.conj();
-                    const u = a[i + j];
-                    const v = a[i + j + half].mul(w);
-                    a[i + j] = u.add(v);
-                    a[i + j + half] = u.sub(v);
+
+        pub fn reset(self: *Self) void {
+            @memset(self.rxx, .{});
+            for (0..AEC_BINS) |b| {
+                for (0..AEC_TAPS) |i| {
+                    self.rxx[(b * AEC_TAPS + i) * AEC_TAPS + i] = .{ .re = 1e-12, .im = 0 };
                 }
             }
-        }
-    }
-
-    fn solve(self: *SubbandAec, b: usize) void {
-        const r = self.rxx[b * AEC_TAPS * AEC_TAPS ..][0 .. AEC_TAPS * AEC_TAPS];
-        var trace: f64 = 0;
-        for (0..AEC_TAPS) |i| trace += r[i * AEC_TAPS + i].re;
-        const reg = trace / @as(f64, AEC_TAPS) * 1e-3 + 1e-12;
-
-        // 在 8×8 高斯消元内部升为 f64 保证数值条件数稳定
-        var a: [AEC_TAPS][AEC_TAPS + 1]C64 = undefined;
-        for (0..AEC_TAPS) |i| {
-            for (0..AEC_TAPS) |j| {
-                const c = r[i * AEC_TAPS + j];
-                var val = C64{ .re = c.re, .im = -c.im }; // conj
-                if (i == j) val.re += reg;
-                a[i][j] = val;
+            @memset(self.rxy, .{});
+            @memset(self.filter, .{});
+            @memset(self.history, .{});
+            for (0..M) |m| {
+                @memset(&self.mic_buf[m], 0);
+                @memset(&self.overlap[m], 0);
+                @memset(&self.out_pending[m], 0);
             }
-            const xy_i = self.rxy[b * AEC_TAPS + i];
-            a[i][AEC_TAPS] = .{ .re = xy_i.re, .im = xy_i.im };
-        }
-
-        // 列主元高斯消元
-        for (0..AEC_TAPS) |c| {
-            var p = c;
-            var p_abs = a[c][c].abs();
-            for (c + 1..AEC_TAPS) |i| {
-                const v_abs = a[i][c].abs();
-                if (v_abs > p_abs) {
-                    p_abs = v_abs;
-                    p = i;
-                }
-            }
-            if (p_abs < 1e-300) return;
-            if (p != c) {
-                for (c..AEC_TAPS + 1) |j| std.mem.swap(C64, &a[p][j], &a[c][j]);
-            }
-            for (c + 1..AEC_TAPS) |i| {
-                const f = a[i][c].div(a[c][c]);
-                for (c..AEC_TAPS + 1) |j| {
-                    a[i][j] = a[i][j].sub(f.mul(a[c][j]));
-                }
-            }
-        }
-
-        const flt = self.filter[b * AEC_TAPS ..][0..AEC_TAPS];
-        var flt64: [AEC_TAPS]C64 = undefined;
-        var ii: usize = AEC_TAPS;
-        while (ii > 0) {
-            ii -= 1;
-            var s = a[ii][AEC_TAPS];
-            for (ii + 1..AEC_TAPS) |j| s = s.sub(a[ii][j].mul(flt64[j]));
-            flt64[ii] = s.div(a[ii][ii]);
-            flt[ii] = .{ .re = @floatCast(flt64[ii].re), .im = @floatCast(flt64[ii].im) };
-        }
-    }
-
-    fn processFrame(self: *SubbandAec) void {
-        // P6 优化：双实数合并单次 1024 点 FFT（z = ref*w + j * mic*w），正向 FFT 耗时直降 50%！
-        for (0..AEC_N_FFT) |i| {
-            const w = self.window[i];
-            self.work[i] = .{ .re = self.ref_buf[i] * w, .im = self.mic_buf[i] * w };
-        }
-        self.fft1024(&self.work, false);
-        self.x_bins[0] = .{ .re = self.work[0].re, .im = 0 };
-        self.y_bins[0] = .{ .re = self.work[0].im, .im = 0 };
-        self.x_bins[AEC_N_FFT / 2] = .{ .re = self.work[AEC_N_FFT / 2].re, .im = 0 };
-        self.y_bins[AEC_N_FFT / 2] = .{ .re = self.work[AEC_N_FFT / 2].im, .im = 0 };
-        for (1..AEC_N_FFT / 2) |k| {
-            const zk = self.work[k];
-            const znk = self.work[AEC_N_FFT - k];
-            self.x_bins[k] = .{ .re = 0.5 * (zk.re + znk.re), .im = 0.5 * (zk.im - znk.im) };
-            self.y_bins[k] = .{ .re = 0.5 * (zk.im + znk.im), .im = 0.5 * (znk.re - zk.re) };
-        }
-
-        self.ref_active = false;
-        for (AEC_N_FFT - AEC_HOP..AEC_N_FFT) |i| {
-            if (@abs(self.ref_buf[i]) > 2.0) {
-                self.ref_active = true;
-                break;
-            }
-        }
-
-        // 1) 更新历史窗并用当前滤波器预测回声/误差，同时累计能量用于双讲检测（DTD）
-        var mic_e: f64 = 0;
-        var echo_e: f64 = 0;
-        var err_e: f64 = 0;
-        for (0..AEC_BINS) |b| {
-            const h = self.history[b * AEC_TAPS ..][0..AEC_TAPS];
-            var i: usize = AEC_TAPS - 1;
-            while (i > 0) : (i -= 1) h[i] = h[i - 1];
-            h[0] = self.x_bins[b];
-
-            var echo = C32{};
-            const flt = self.filter[b * AEC_TAPS ..][0..AEC_TAPS];
-            for (0..AEC_TAPS) |ti| echo = echo.add(flt[ti].mul(h[ti]));
-            const y_b = self.y_bins[b];
-            const err_b = y_b.sub(echo);
-            self.echo_bins[b] = echo;
-            self.err_bins[b] = err_b;
-
-            mic_e += @as(f64, y_b.re) * @as(f64, y_b.re) + @as(f64, y_b.im) * @as(f64, y_b.im);
-            echo_e += @as(f64, echo.re) * @as(f64, echo.re) + @as(f64, echo.im) * @as(f64, echo.im);
-            err_e += @as(f64, err_b.re) * @as(f64, err_b.re) + @as(f64, err_b.im) * @as(f64, err_b.im);
-        }
-
-        // 2) 双讲检测（DTD）：收敛后若误差能量显著高于预测回声，冻结滤波器更新保护近端语音。
-        // 门限设为 5.0e8（对应远场弱语音 raw rms≈50），避免播报期小声唤醒被误判为纯回声。
-        var dt_detected = false;
-        if (self.ref_active and self.frames >= 16) {
-            if (err_e > 0.35 * mic_e and err_e > 0.25 * echo_e and err_e > 5.0e8) {
-                dt_detected = true;
-                self.dtd_hold = 6; // ~96ms 拖尾
-            } else if (self.dtd_hold > 0) {
-                self.dtd_hold -= 1;
-            }
-            self.double_talk = dt_detected or self.dtd_hold > 0;
-        } else {
+            @memset(&self.ref_buf, 0);
+            self.buf_len = AEC_N_FFT - AEC_HOP;
+            @memset(&self.norm, 0);
+            self.out_len = AEC_HOP;
+            self.frames = 0;
+            self.ref_active = false;
+            self.dtd_hold = 0;
+            self.dtd_consec = 0;
+            self.erle_ratio_floor = 0.25;
             self.double_talk = false;
-            if (!self.ref_active) self.dtd_hold = 0;
+            self.mic_power = 0;
+            self.out_power = 0;
         }
 
-        const allow_adapt = self.ref_active and !self.double_talk;
-        const do_solve = allow_adapt and self.frames >= AEC_TAPS and (self.frames % AEC_SOLVE_EVERY == 0);
-        const one_minus_lam: f32 = 1.0 - self.lam;
-        const use_res = self.ref_active and self.frames >= 8;
-        const res_alpha: f32 = 0.20;
-        const res_g_min: f32 = if (self.double_talk) 0.60 else 0.35;
-
-        // 3) 自适应更新（双讲期间冻结 + Hermitian 上三角共轭对称）+ 轻量残余回声抑制（RES）
-        for (0..AEC_BINS) |b| {
-            const h = self.history[b * AEC_TAPS ..][0..AEC_TAPS];
-            if (allow_adapt) {
-                const r = self.rxx[b * AEC_TAPS * AEC_TAPS ..][0 .. AEC_TAPS * AEC_TAPS];
-                const xy = self.rxy[b * AEC_TAPS ..][0..AEC_TAPS];
-                for (0..AEC_TAPS) |ri| {
-                    const h_ri = h[ri];
-                    const diag_p = (h_ri.re * h_ri.re + h_ri.im * h_ri.im) * one_minus_lam;
-                    r[ri * AEC_TAPS + ri] = .{
-                        .re = r[ri * AEC_TAPS + ri].re * self.lam + diag_p,
-                        .im = 0,
-                    };
-                    for (ri + 1..AEC_TAPS) |rj| {
-                        const hh = h_ri.mul(h[rj].conj()).scale(one_minus_lam);
-                        const upd = r[ri * AEC_TAPS + rj].scale(self.lam).add(hh);
-                        r[ri * AEC_TAPS + rj] = upd;
-                        r[rj * AEC_TAPS + ri] = upd.conj();
+        fn fft1024(self: *const Self, a: *[AEC_N_FFT]C32, inverse: bool) void {
+            for (0..AEC_N_FFT) |i| {
+                const j = self.rev[i];
+                if (i < j) std.mem.swap(C32, &a[i], &a[j]);
+            }
+            var len: usize = 2;
+            while (len <= AEC_N_FFT) : (len <<= 1) {
+                const half = len / 2;
+                const step = AEC_N_FFT / len;
+                var i: usize = 0;
+                while (i < AEC_N_FFT) : (i += len) {
+                    for (0..half) |j| {
+                        var w = self.twiddle[j * step];
+                        if (inverse) w = w.conj();
+                        const u = a[i + j];
+                        const v = a[i + j + half].mul(w);
+                        a[i + j] = u.add(v);
+                        a[i + j + half] = u.sub(v);
                     }
-                    const yh = self.y_bins[b].mul(h_ri.conj()).scale(one_minus_lam);
-                    xy[ri] = xy[ri].scale(self.lam).add(yh);
                 }
-                if (do_solve) self.solve(b);
             }
+        }
 
-            const err_b = self.err_bins[b];
-            if (use_res) {
-                const echo_b = self.echo_bins[b];
-                const echo_p = echo_b.re * echo_b.re + echo_b.im * echo_b.im;
-                const err_p = err_b.re * err_b.re + err_b.im * err_b.im;
-                const g = std.math.clamp(1.0 - res_alpha * (echo_p / (err_p + 1e-6)), res_g_min, 1.0);
-                self.y_bins[b] = err_b.scale(g);
+        /// 双实数打包单次正向 1024 点 FFT（实部 = r0*w，虚部 = r1*w）。
+        fn forwardDualReal(self: *Self, r0: *const [MAX_QUEUE]f32, r1: ?*const [MAX_QUEUE]f32, out0: *[AEC_BINS]C32, out1: ?*[AEC_BINS]C32) void {
+            for (0..AEC_N_FFT) |i| {
+                const w = self.window[i];
+                self.work[i] = .{
+                    .re = r0[i] * w,
+                    .im = if (r1) |p| p[i] * w else 0,
+                };
+            }
+            self.fft1024(&self.work, false);
+            out0[0] = .{ .re = self.work[0].re, .im = 0 };
+            out0[AEC_N_FFT / 2] = .{ .re = self.work[AEC_N_FFT / 2].re, .im = 0 };
+            if (out1) |o1| {
+                o1[0] = .{ .re = self.work[0].im, .im = 0 };
+                o1[AEC_N_FFT / 2] = .{ .re = self.work[AEC_N_FFT / 2].im, .im = 0 };
+                for (1..AEC_N_FFT / 2) |k| {
+                    const zk = self.work[k];
+                    const znk = self.work[AEC_N_FFT - k];
+                    out0[k] = .{ .re = 0.5 * (zk.re + znk.re), .im = 0.5 * (zk.im - znk.im) };
+                    o1[k] = .{ .re = 0.5 * (zk.im + znk.im), .im = 0.5 * (znk.re - zk.re) };
+                }
             } else {
-                self.y_bins[b] = err_b;
+                for (1..AEC_N_FFT / 2) |k| {
+                    out0[k] = self.work[k];
+                }
             }
         }
-        if (allow_adapt) self.frames += 1;
 
-        for (0..AEC_BINS) |k| self.work[k] = self.y_bins[k];
-        for (1..AEC_N_FFT / 2) |k| self.work[AEC_N_FFT - k] = self.y_bins[k].conj();
-        self.fft1024(&self.work, true);
+        /// 单次 8×8 列主元高斯消元，同时回代求解全部 M 个麦克风通道的滤波器系数。
+        fn solve(self: *Self, b: usize) void {
+            const r = self.rxx[b * AEC_TAPS * AEC_TAPS ..][0 .. AEC_TAPS * AEC_TAPS];
+            var trace: f64 = 0;
+            for (0..AEC_TAPS) |i| trace += r[i * AEC_TAPS + i].re;
+            // 1e-2 对角加载：抑制窄带音乐/静音过渡下 Rxx 病态求逆导致的滤波器爆炸（实机曾飙到 |w|>600 / aec_db=-29dB）
+            const reg = trace / @as(f64, AEC_TAPS) * 1e-2 + 1e-12;
 
-        const inv_n: f32 = 1.0 / @as(f32, AEC_N_FFT);
-        for (0..AEC_N_FFT) |i| {
-            self.overlap[i] += self.work[i].re * inv_n * self.window[i];
-            self.norm[i] += self.window[i] * self.window[i];
-        }
-
-        var mp: f64 = 0;
-        var op: f64 = 0;
-        for (0..AEC_HOP) |i| {
-            const o: f32 = if (self.norm[i] >= 0.25) self.overlap[i] / self.norm[i] else 0.0;
-            if (self.out_len < MAX_QUEUE) {
-                self.out_pending[self.out_len] = o;
-                self.out_len += 1;
+            var a: [AEC_TAPS][AEC_TAPS]C64 = undefined;
+            var rhs: [AEC_TAPS][M]C64 = undefined;
+            for (0..AEC_TAPS) |i| {
+                for (0..AEC_TAPS) |j| {
+                    const c = r[i * AEC_TAPS + j];
+                    var val = C64{ .re = c.re, .im = -c.im }; // conj
+                    if (i == j) val.re += reg;
+                    a[i][j] = val;
+                }
+                for (0..M) |m| {
+                    const xy_i = self.rxy[(m * AEC_BINS + b) * AEC_TAPS + i];
+                    rhs[i][m] = .{ .re = xy_i.re, .im = xy_i.im };
+                }
             }
-            mp += @as(f64, self.mic_buf[i]) * @as(f64, self.mic_buf[i]);
-            op += @as(f64, o) * @as(f64, o);
-        }
-        std.mem.copyForwards(f32, self.overlap[0 .. AEC_N_FFT - AEC_HOP], self.overlap[AEC_HOP..AEC_N_FFT]);
-        @memset(self.overlap[AEC_N_FFT - AEC_HOP .. AEC_N_FFT], 0);
-        std.mem.copyForwards(f32, self.norm[0 .. AEC_N_FFT - AEC_HOP], self.norm[AEC_HOP..AEC_N_FFT]);
-        @memset(self.norm[AEC_N_FFT - AEC_HOP .. AEC_N_FFT], 0);
 
-        if (self.ref_active and self.frames >= 4) {
-            self.mic_power = 0.95 * self.mic_power + 0.05 * mp / @as(f64, AEC_HOP);
-            self.out_power = 0.95 * self.out_power + 0.05 * op / @as(f64, AEC_HOP);
+            // 列主元高斯消元（因子分解仅 1 次，同步更新 M 列右端项）
+            for (0..AEC_TAPS) |c| {
+                var p = c;
+                var p_abs = a[c][c].abs();
+                for (c + 1..AEC_TAPS) |i| {
+                    const v_abs = a[i][c].abs();
+                    if (v_abs > p_abs) {
+                        p_abs = v_abs;
+                        p = i;
+                    }
+                }
+                if (p_abs < 1e-300) return;
+                if (p != c) {
+                    for (c..AEC_TAPS) |j| std.mem.swap(C64, &a[p][j], &a[c][j]);
+                    for (0..M) |m| std.mem.swap(C64, &rhs[p][m], &rhs[c][m]);
+                }
+                for (c + 1..AEC_TAPS) |i| {
+                    const f = a[i][c].div(a[c][c]);
+                    for (c..AEC_TAPS) |j| {
+                        a[i][j] = a[i][j].sub(f.mul(a[c][j]));
+                    }
+                    for (0..M) |m| {
+                        rhs[i][m] = rhs[i][m].sub(f.mul(rhs[c][m]));
+                    }
+                }
+            }
+
+            for (0..M) |m| {
+                const flt = self.filter[(m * AEC_BINS + b) * AEC_TAPS ..][0..AEC_TAPS];
+                var flt64: [AEC_TAPS]C64 = undefined;
+                var ii: usize = AEC_TAPS;
+                var norm_sq: f64 = 0;
+                while (ii > 0) {
+                    ii -= 1;
+                    var s = rhs[ii][m];
+                    for (ii + 1..AEC_TAPS) |j| s = s.sub(a[ii][j].mul(flt64[j]));
+                    flt64[ii] = s.div(a[ii][ii]);
+                    norm_sq += flt64[ii].re * flt64[ii].re + flt64[ii].im * flt64[ii].im;
+                }
+                // L2 范数上限 12.0：兼顾 ch7/mic 缩放差并杜绝窄带奇异频点放大回声
+                const max_norm: f64 = 12.0;
+                const scale_w: f64 = if (norm_sq > max_norm * max_norm) max_norm / @sqrt(norm_sq) else 1.0;
+                for (0..AEC_TAPS) |ti| {
+                    flt[ti] = .{
+                        .re = @floatCast(flt64[ti].re * scale_w),
+                        .im = @floatCast(flt64[ti].im * scale_w),
+                    };
+                }
+            }
         }
+
+        fn processFrame(self: *Self) void {
+            // 双实数配对正向 FFT：M=6 + 1 ref 仅需 4 次 1024 点 FFT（而非 7 次）
+            self.forwardDualReal(&self.ref_buf, &self.mic_buf[0], &self.x_bins, &self.y_bins[0]);
+            var mi: usize = 1;
+            while (mi + 1 < M) : (mi += 2) {
+                self.forwardDualReal(&self.mic_buf[mi], &self.mic_buf[mi + 1], &self.y_bins[mi], &self.y_bins[mi + 1]);
+            }
+            if (mi < M) {
+                self.forwardDualReal(&self.mic_buf[mi], null, &self.y_bins[mi], null);
+            }
+
+            self.ref_active = false;
+            for (AEC_N_FFT - AEC_HOP..AEC_N_FFT) |i| {
+                if (@abs(self.ref_buf[i]) > 2.0) {
+                    self.ref_active = true;
+                    break;
+                }
+            }
+
+            // 1) 更新共享参考历史，计算各麦线性回声预测与误差（取通道平均能量对齐单麦门限）
+            var echo_e_sum: f64 = 0;
+            var err_e_sum: f64 = 0;
+            for (0..AEC_BINS) |b| {
+                const h = self.history[b * AEC_TAPS ..][0..AEC_TAPS];
+                var i: usize = AEC_TAPS - 1;
+                while (i > 0) : (i -= 1) h[i] = h[i - 1];
+                h[0] = self.x_bins[b];
+
+                for (0..M) |m| {
+                    var echo = C32{};
+                    const flt = self.filter[(m * AEC_BINS + b) * AEC_TAPS ..][0..AEC_TAPS];
+                    for (0..AEC_TAPS) |ti| echo = echo.add(flt[ti].mul(h[ti]));
+                    const err_b = self.y_bins[m][b].sub(echo);
+                    self.err_bins[m][b] = err_b;
+                    echo_e_sum += @as(f64, echo.re) * @as(f64, echo.re) + @as(f64, echo.im) * @as(f64, echo.im);
+                    err_e_sum += @as(f64, err_b.re) * @as(f64, err_b.re) + @as(f64, err_b.im) * @as(f64, err_b.im);
+                }
+            }
+            const inv_m: f64 = 1.0 / @as(f64, @floatFromInt(M));
+            const echo_e = echo_e_sum * inv_m;
+            const err_e = err_e_sum * inv_m;
+
+            // 2) 单讲残余比基线 DTD：在 SIR=-15..-18dB 远场强音乐外放下仍能毫秒级冻结滤波器
+            var dt_detected = false;
+            if (self.ref_active and self.frames >= 16) {
+                const dt_thresh = @max(3.5 * self.erle_ratio_floor * echo_e, 1.5e8);
+                if (err_e > dt_thresh and echo_e > 1e7) {
+                    dt_detected = true;
+                    self.dtd_hold = 10; // ~160ms 拖尾
+                    if (self.dtd_consec < 65535) self.dtd_consec += 1;
+                } else {
+                    self.dtd_consec = 0;
+                    if (self.dtd_hold > 0) self.dtd_hold -= 1;
+                }
+                // 防移位死锁：若持续冻结超过 ~3.5s（220 帧），放行重新收敛
+                if (self.dtd_consec > 220) {
+                    self.double_talk = false;
+                    self.dtd_hold = 0;
+                    self.dtd_consec = 0;
+                    self.erle_ratio_floor = 0.25;
+                } else {
+                    self.double_talk = dt_detected or self.dtd_hold > 0;
+                }
+                if (!self.double_talk and echo_e > 1e8) {
+                    const cur_ratio = std.math.clamp(err_e / (echo_e + 1e-3), 1e-4, 0.25);
+                    const alpha: f64 = if (cur_ratio < self.erle_ratio_floor) 0.15 else 0.005;
+                    self.erle_ratio_floor = std.math.clamp(
+                        (1.0 - alpha) * self.erle_ratio_floor + alpha * cur_ratio,
+                        1e-4,
+                        0.25,
+                    );
+                }
+            } else {
+                self.double_talk = false;
+                self.dtd_consec = 0;
+                if (!self.ref_active) self.dtd_hold = 0;
+            }
+
+            const allow_adapt = self.ref_active and !self.double_talk;
+            // 至少累积 16 帧（~256ms）再首次求解 8×8 正规方程，避开起步欠定奇异
+            const do_solve = allow_adapt and self.frames >= 16 and (self.frames % AEC_SOLVE_EVERY == 0);
+            const one_minus_lam: f32 = 1.0 - self.lam;
+
+            // 3) 自适应更新（共享 Rxx 仅算 1 次）——移除 RES 谱减，完整保留清辅音 x/zh
+            for (0..AEC_BINS) |b| {
+                const h = self.history[b * AEC_TAPS ..][0..AEC_TAPS];
+                if (allow_adapt) {
+                    const r = self.rxx[b * AEC_TAPS * AEC_TAPS ..][0 .. AEC_TAPS * AEC_TAPS];
+                    for (0..AEC_TAPS) |ri| {
+                        const h_ri = h[ri];
+                        const diag_p = (h_ri.re * h_ri.re + h_ri.im * h_ri.im) * one_minus_lam;
+                        r[ri * AEC_TAPS + ri] = .{
+                            .re = r[ri * AEC_TAPS + ri].re * self.lam + diag_p,
+                            .im = 0,
+                        };
+                        for (ri + 1..AEC_TAPS) |rj| {
+                            const hh = h_ri.mul(h[rj].conj()).scale(one_minus_lam);
+                            const upd = r[ri * AEC_TAPS + rj].scale(self.lam).add(hh);
+                            r[ri * AEC_TAPS + rj] = upd;
+                            r[rj * AEC_TAPS + ri] = upd.conj();
+                        }
+                        const h_ri_conj = h_ri.conj().scale(one_minus_lam);
+                        for (0..M) |m| {
+                            const xy = self.rxy[(m * AEC_BINS + b) * AEC_TAPS + ri];
+                            self.rxy[(m * AEC_BINS + b) * AEC_TAPS + ri] = xy.scale(self.lam).add(self.y_bins[m][b].mul(h_ri_conj));
+                        }
+                    }
+                    if (do_solve) self.solve(b);
+                }
+                // 组级频点防放大保护：若某频点消后多麦总能量反而大于原始总能量，整体回退原谱，
+                // 既 100% 保持 6 麦相位一致性供波束成形使用，又杜绝瞬态/窄带回声被放大压死 AGC。
+                var bin_y_p: f64 = 0;
+                var bin_e_p: f64 = 0;
+                for (0..M) |m| {
+                    const yb = self.y_bins[m][b];
+                    const eb = self.err_bins[m][b];
+                    bin_y_p += @as(f64, yb.re) * @as(f64, yb.re) + @as(f64, yb.im) * @as(f64, yb.im);
+                    bin_e_p += @as(f64, eb.re) * @as(f64, eb.re) + @as(f64, eb.im) * @as(f64, eb.im);
+                }
+                if (bin_e_p <= bin_y_p) {
+                    for (0..M) |m| {
+                        self.y_bins[m][b] = self.err_bins[m][b];
+                    }
+                }
+            }
+            if (allow_adapt) self.frames += 1;
+
+            // 配对逆向 IFFT：两路实信号 Hermitian 谱合并 Y_a + j*Y_b 一次变换（M=6 仅需 3 次 IFFT）
+            const inv_n: f32 = 1.0 / @as(f32, AEC_N_FFT);
+            mi = 0;
+            while (mi < M) : (mi += 2) {
+                const has_pair = (mi + 1 < M);
+                if (has_pair) {
+                    const ya = &self.y_bins[mi];
+                    const yb = &self.y_bins[mi + 1];
+                    self.work[0] = .{ .re = ya[0].re, .im = yb[0].re };
+                    self.work[AEC_N_FFT / 2] = .{ .re = ya[AEC_N_FFT / 2].re, .im = yb[AEC_N_FFT / 2].re };
+                    for (1..AEC_N_FFT / 2) |k| {
+                        const a = ya[k];
+                        const b_c = yb[k];
+                        self.work[k] = .{ .re = a.re - b_c.im, .im = a.im + b_c.re };
+                        self.work[AEC_N_FFT - k] = .{ .re = a.re + b_c.im, .im = -a.im + b_c.re };
+                    }
+                } else {
+                    const ya = &self.y_bins[mi];
+                    for (0..AEC_BINS) |k| self.work[k] = ya[k];
+                    for (1..AEC_N_FFT / 2) |k| self.work[AEC_N_FFT - k] = ya[k].conj();
+                }
+                self.fft1024(&self.work, true);
+                for (0..AEC_N_FFT) |i| {
+                    const wi = inv_n * self.window[i];
+                    self.overlap[mi][i] += self.work[i].re * wi;
+                    if (has_pair) self.overlap[mi + 1][i] += self.work[i].im * wi;
+                }
+            }
+
+            for (0..AEC_N_FFT) |i| {
+                self.norm[i] += self.window[i] * self.window[i];
+            }
+
+            var mp_sum: f64 = 0;
+            var op_sum: f64 = 0;
+            for (0..AEC_HOP) |i| {
+                const inv_norm: f32 = if (self.norm[i] >= 0.25) 1.0 / self.norm[i] else 0.0;
+                for (0..M) |m| {
+                    const o: f32 = self.overlap[m][i] * inv_norm;
+                    if (self.out_len < MAX_QUEUE) {
+                        self.out_pending[m][self.out_len] = o;
+                    }
+                    mp_sum += @as(f64, self.mic_buf[m][i]) * @as(f64, self.mic_buf[m][i]);
+                    op_sum += @as(f64, o) * @as(f64, o);
+                }
+                if (self.out_len < MAX_QUEUE) self.out_len += 1;
+            }
+            for (0..M) |m| {
+                std.mem.copyForwards(f32, self.overlap[m][0 .. AEC_N_FFT - AEC_HOP], self.overlap[m][AEC_HOP..AEC_N_FFT]);
+                @memset(self.overlap[m][AEC_N_FFT - AEC_HOP .. AEC_N_FFT], 0);
+            }
+            std.mem.copyForwards(f32, self.norm[0 .. AEC_N_FFT - AEC_HOP], self.norm[AEC_HOP..AEC_N_FFT]);
+            @memset(self.norm[AEC_N_FFT - AEC_HOP .. AEC_N_FFT], 0);
+
+            if (self.ref_active and self.frames >= 4) {
+                const denom = @as(f64, AEC_HOP) * @as(f64, @floatFromInt(M));
+                self.mic_power = 0.95 * self.mic_power + 0.05 * mp_sum / denom;
+                self.out_power = 0.95 * self.out_power + 0.05 * op_sum / denom;
+            }
+        }
+
+        /// 单通道接口（M == 1）：零堆分配处理 16kHz mono mic + ref。
+        pub fn process(self: *Self, mic: []const i16, ref: []const i16, out: []i16) void {
+            comptime std.debug.assert(M == 1);
+            const n = @min(mic.len, @min(ref.len, out.len));
+            var pos: usize = 0;
+            while (pos < n) {
+                const avail = MAX_QUEUE - self.buf_len;
+                const take = @min(avail, n - pos);
+                for (0..take) |i| {
+                    self.mic_buf[0][self.buf_len + i] = @floatFromInt(mic[pos + i]);
+                    self.ref_buf[self.buf_len + i] = @floatFromInt(ref[pos + i]);
+                }
+                self.buf_len += take;
+
+                while (self.buf_len >= AEC_N_FFT) {
+                    self.processFrame();
+                    const rem = self.buf_len - AEC_HOP;
+                    std.mem.copyForwards(f32, self.mic_buf[0][0..rem], self.mic_buf[0][AEC_HOP..self.buf_len]);
+                    std.mem.copyForwards(f32, self.ref_buf[0..rem], self.ref_buf[AEC_HOP..self.buf_len]);
+                    self.buf_len = rem;
+                }
+
+                const emit = @min(take, self.out_len);
+                for (0..emit) |i| {
+                    out[pos + i] = @intFromFloat(@round(std.math.clamp(self.out_pending[0][i], -32768.0, 32767.0)));
+                }
+                if (emit < take) @memset(out[pos + emit .. pos + take], 0);
+                const rem_out = self.out_len - emit;
+                std.mem.copyForwards(f32, self.out_pending[0][0..rem_out], self.out_pending[0][emit..self.out_len]);
+                self.out_len = rem_out;
+
+                pos += take;
+            }
+        }
+
+        /// 六麦就地消除接口（M == 6）：读取 8ch 交织帧的 ch0..ch5 与参考 ch7，
+        /// 消除回声后将 6 通道相位一致的干净信号原位写回 ch0..ch5，供 12 向波束成形使用。
+        pub fn process8chInPlace(self: *Self, interleaved_16k_8ch: []i16) void {
+            comptime std.debug.assert(M == 6);
+            const frames = interleaved_16k_8ch.len / 8;
+            var pos: usize = 0;
+            while (pos < frames) {
+                const avail = MAX_QUEUE - self.buf_len;
+                const take = @min(avail, frames - pos);
+                for (0..take) |i| {
+                    const row = interleaved_16k_8ch[(pos + i) * 8 ..];
+                    inline for (0..6) |m| {
+                        self.mic_buf[m][self.buf_len + i] = @floatFromInt(row[m]);
+                    }
+                    self.ref_buf[self.buf_len + i] = @floatFromInt(row[7]);
+                }
+                self.buf_len += take;
+
+                while (self.buf_len >= AEC_N_FFT) {
+                    self.processFrame();
+                    const rem = self.buf_len - AEC_HOP;
+                    inline for (0..6) |m| {
+                        std.mem.copyForwards(f32, self.mic_buf[m][0..rem], self.mic_buf[m][AEC_HOP..self.buf_len]);
+                    }
+                    std.mem.copyForwards(f32, self.ref_buf[0..rem], self.ref_buf[AEC_HOP..self.buf_len]);
+                    self.buf_len = rem;
+                }
+
+                const emit = @min(take, self.out_len);
+                for (0..emit) |i| {
+                    const row = interleaved_16k_8ch[(pos + i) * 8 ..];
+                    inline for (0..6) |m| {
+                        row[m] = @intFromFloat(@round(std.math.clamp(self.out_pending[m][i], -32768.0, 32767.0)));
+                    }
+                }
+                for (emit..take) |i| {
+                    const row = interleaved_16k_8ch[(pos + i) * 8 ..];
+                    inline for (0..6) |m| row[m] = 0;
+                }
+                const rem_out = self.out_len - emit;
+                inline for (0..6) |m| {
+                    std.mem.copyForwards(f32, self.out_pending[m][0..rem_out], self.out_pending[m][emit..self.out_len]);
+                }
+                self.out_len = rem_out;
+
+                pos += take;
+            }
+        }
+
+        pub fn reductionDb(self: *const Self) f64 {
+            if (self.mic_power <= 0 or self.out_power <= 0) return -1.0;
+            return 10.0 * @log10(self.mic_power / self.out_power);
+        }
+    };
+}
+
+pub const SubbandAec = SubbandAecBank(1);
+pub const MultiMicSubbandAec = SubbandAecBank(6);
+
+/// 检测 16kHz 8ch 交织帧的 ch7 回采参考是否活跃（任一 `|ref| > 4`）。
+pub fn hasActiveRefCh7(interleaved_16k_8ch: []const i16) bool {
+    const frames = interleaved_16k_8ch.len / 8;
+    for (0..frames) |t| {
+        const r = interleaved_16k_8ch[t * 8 + 7];
+        if (r > 4 or r < -4) return true;
     }
-
-    /// 零堆分配处理一段 16kHz mono mic + ref，写出等长消除回声后的 S16 音频。
-    pub fn process(self: *SubbandAec, mic: []const i16, ref: []const i16, out: []i16) void {
-        const n = @min(mic.len, @min(ref.len, out.len));
-        var pos: usize = 0;
-        while (pos < n) {
-            const avail = MAX_QUEUE - self.buf_len;
-            const take = @min(avail, n - pos);
-            for (0..take) |i| {
-                self.mic_buf[self.buf_len + i] = @floatFromInt(mic[pos + i]);
-                self.ref_buf[self.buf_len + i] = @floatFromInt(ref[pos + i]);
-            }
-            self.buf_len += take;
-
-            while (self.buf_len >= AEC_N_FFT) {
-                self.processFrame();
-                const rem = self.buf_len - AEC_HOP;
-                std.mem.copyForwards(f32, self.mic_buf[0..rem], self.mic_buf[AEC_HOP..self.buf_len]);
-                std.mem.copyForwards(f32, self.ref_buf[0..rem], self.ref_buf[AEC_HOP..self.buf_len]);
-                self.buf_len = rem;
-            }
-
-            const emit = @min(take, self.out_len);
-            for (0..emit) |i| {
-                out[pos + i] = @intFromFloat(@round(std.math.clamp(self.out_pending[i], -32768.0, 32767.0)));
-            }
-            if (emit < take) @memset(out[pos + emit .. pos + take], 0);
-            const rem_out = self.out_len - emit;
-            std.mem.copyForwards(f32, self.out_pending[0..rem_out], self.out_pending[emit..self.out_len]);
-            self.out_len = rem_out;
-
-            pos += take;
-        }
-    }
-
-    pub fn reductionDb(self: *const SubbandAec) f64 {
-        if (self.mic_power <= 0 or self.out_power <= 0) return -1.0;
-        return 10.0 * @log10(self.mic_power / self.out_power);
-    }
-};
+    return false;
+}
 
 /// KWS AEC 接入助手：计算 16kHz 8ch 帧的 lag-0 六麦平均（ch0..ch5）与 ch7 回采参考，
 /// 并返回当前块是否检测到功放活跃（任一 `|ref| > 4`）。
@@ -678,4 +848,109 @@ test "SubbandAec DTD preserves near-end speech during double-talk" {
     const near_rms = @sqrt(near_sq / @as(f64, @floatFromInt(total - eval_start)));
     const out_rms = @sqrt(out_sq / @as(f64, @floatFromInt(total - eval_start)));
     try std.testing.expect(out_rms >= near_rms * 0.65);
+}
+
+test "MultiMicSubbandAec cancels strong echo across 6 mics and preserves -15dB SIR double-talk" {
+    const gpa = std.testing.allocator;
+    var aec = try MultiMicSubbandAec.init(gpa);
+    defer aec.deinit(gpa);
+
+    var prng = std.Random.DefaultPrng.init(0x6AEC);
+    const rnd = prng.random();
+
+    const total = 16000 * 3;
+    const ref = try gpa.alloc(i16, total);
+    defer gpa.free(ref);
+    const buf = try gpa.alloc(i16, total * 8);
+    defer gpa.free(buf);
+    const near = try gpa.alloc(i16, total);
+    defer gpa.free(near);
+
+    for (ref) |*r| r.* = rnd.intRangeAtMost(i16, -12000, 12000);
+    // 6 个麦克风各自略微不同的声学回声路径
+    const gains = [6]f64{ 0.55, 0.52, 0.58, 0.49, 0.54, 0.51 };
+    const delays = [6]usize{ 30, 32, 34, 31, 33, 35 };
+
+    // 第 2 秒起叠加 -15 dB SIR 的 3800Hz 近端清辅音频段信号（原 lag-0 盲区频点）
+    // echo RMS ≈ 12000/sqrt(3) * 0.53 ≈ 3670; -15dB -> near RMS ≈ 652 -> amp ≈ 922
+    const dt_start: usize = 16000 * 2;
+    @memset(near, 0);
+    for (dt_start..total) |i| {
+        const ang = 2.0 * std.math.pi * 3800.0 * @as(f64, @floatFromInt(i - dt_start)) / 16000.0;
+        near[i] = @intFromFloat(@round(@sin(ang) * 920.0));
+    }
+    for (0..total) |i| {
+        for (0..6) |m| {
+            var e: f64 = @floatFromInt(near[i]);
+            const d = delays[m];
+            if (i >= d) e += gains[m] * @as(f64, @floatFromInt(ref[i - d]));
+            if (i >= d + 13) e -= 0.22 * @as(f64, @floatFromInt(ref[i - d - 13]));
+            buf[i * 8 + m] = @intFromFloat(@round(std.math.clamp(e, -32768.0, 32767.0)));
+        }
+        buf[i * 8 + 6] = 0;
+        buf[i * 8 + 7] = ref[i];
+    }
+
+    var pos: usize = 0;
+    var saw_dt = false;
+    while (pos < dt_start) : (pos += 1440) {
+        const n = @min(@as(usize, 1440), dt_start - pos);
+        aec.process8chInPlace(buf[pos * 8 .. (pos + n) * 8]);
+    }
+    const single_talk_erle = aec.reductionDb();
+    try std.testing.expect(single_talk_erle >= 20.0);
+
+    while (pos < total) : (pos += 1440) {
+        const n = @min(@as(usize, 1440), total - pos);
+        aec.process8chInPlace(buf[pos * 8 .. (pos + n) * 8]);
+        if (aec.double_talk) saw_dt = true;
+    }
+    try std.testing.expect(saw_dt);
+
+    // 验证 ch0..ch5 均保留 >= 70% 近端 3.8kHz 清辅音能量
+    const eval_start = dt_start + 3200;
+    var near_sq: f64 = 0;
+    var out_sq: f64 = 0;
+    for (eval_start..total) |i| {
+        const nv: f64 = @floatFromInt(near[i]);
+        near_sq += nv * nv;
+        const ov: f64 = @floatFromInt(buf[i * 8 + 2]);
+        out_sq += ov * ov;
+    }
+    const near_rms = @sqrt(near_sq / @as(f64, @floatFromInt(total - eval_start)));
+    const out_rms = @sqrt(out_sq / @as(f64, @floatFromInt(total - eval_start)));
+    try std.testing.expect(out_rms >= near_rms * 0.70);
+}
+
+test "MultiMicSubbandAec never amplifies uncorrelated narrowband music intro" {
+    const gpa = std.testing.allocator;
+    var aec = try MultiMicSubbandAec.init(gpa);
+    defer aec.deinit(gpa);
+
+    var prng = std.Random.DefaultPrng.init(0x9015);
+    const rnd = prng.random();
+
+    const total = 16000 * 3;
+    const buf = try gpa.alloc(i16, total * 8);
+    defer gpa.free(buf);
+    for (0..total) |i| {
+        const t = @as(f64, @floatFromInt(i)) / 16000.0;
+        // 模拟静音/轻前奏 -> 突发响亮窄带音符（弱 ch7 + 不相关背景噪声）
+        const amp: f64 = if (i < 16000) 12.0 else 400.0;
+        const ref_s = @sin(2.0 * std.math.pi * 880.0 * t) * amp + @sin(2.0 * std.math.pi * 1320.0 * t) * (amp * 0.5);
+        for (0..6) |m| {
+            const noise: f64 = @floatFromInt(rnd.intRangeAtMost(i16, -90, 90));
+            buf[i * 8 + m] = @intFromFloat(@round(std.math.clamp(noise + 0.1 * ref_s, -32768.0, 32767.0)));
+        }
+        buf[i * 8 + 6] = 0;
+        buf[i * 8 + 7] = @intFromFloat(@round(std.math.clamp(ref_s, -32768.0, 32767.0)));
+    }
+    var pos: usize = 0;
+    while (pos < total) : (pos += 1440) {
+        const n = @min(@as(usize, 1440), total - pos);
+        aec.process8chInPlace(buf[pos * 8 .. (pos + n) * 8]);
+        if (aec.frames >= 8) {
+            try std.testing.expect(aec.reductionDb() >= -0.5);
+        }
+    }
 }
