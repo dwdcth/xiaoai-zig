@@ -1666,10 +1666,10 @@ func TestASRSkillTieredVADAndWakePromptEchoHandling(t *testing.T) {
 		t.Fatalf("expected MusicSkill to handle %q, got handled=%v err=%v", gotText, handled, err)
 	}
 
-	// 3) Follow-up (inFollowUp == true): low noise RMS=0.035 (amp=1147 < 0.042) MUST be rejected by VAD.
+	// 3) Follow-up (inFollowUp == true): low noise RMS=0.015 (amp=490 < 0.019) MUST be rejected by VAD.
 	asr.ExtendWakeWindow()
 	adv(1 * time.Second) // past 900ms post-TTS suppress window
-	followNoise := makePCMFrame(1280, 1147)
+	followNoise := makePCMFrame(1280, 490)
 	for _, f := range [][]byte{followNoise, followNoise, followNoise, followNoise, silent, silent, silent} {
 		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
 		adv(80 * time.Millisecond)
@@ -1678,12 +1678,12 @@ func TestASRSkillTieredVADAndWakePromptEchoHandling(t *testing.T) {
 	triggered := asr.inSpeech || len(asr.uttBuf) != 0
 	asr.vadMu.Unlock()
 	if triggered {
-		t.Fatal("expected follow-up noise RMS=0.035 to be rejected by >=0.042 follow-up onset gate")
+		t.Fatal("expected follow-up noise RMS=0.015 to be rejected by >=0.019 follow-up onset gate")
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if callIdx != 2 {
-		t.Fatalf("expected no ASR call for follow-up RMS=0.035 noise, got %d calls", callIdx)
+		t.Fatalf("expected no ASR call for follow-up RMS=0.015 noise, got %d calls", callIdx)
 	}
 }
 
@@ -1756,24 +1756,22 @@ func TestASRSkillLowTurn1ThresholdAndFollowUpNoiseGateWithMaxRMS(t *testing.T) {
 		t.Fatal("expected Turn-1 RMS=0.0143 (>0.013) to trigger transcription")
 	}
 
-	// 2) Follow-Up (inFollowUp == true): ambient noises 0.018 and 0.035 (< 0.042) MUST NOT trigger,
-	//    while windowMaxRMS tracks 0.035 and resets cleanly when the wake window expires.
+	// 2) Follow-Up (inFollowUp == true): ambient noise 0.018 (< 0.019) MUST NOT trigger,
+	//    while windowMaxRMS tracks 0.018 and resets cleanly when the wake window expires.
 	asr.ExtendWakeWindow()
 	adv(1 * time.Second) // past 900ms post-TTS suppress
-	for _, amp := range []int16{590, 1147} {
-		noise := makePCMFrame(1280, amp) // 0.0180, 0.0350
-		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", noise, nil))
-		adv(80 * time.Millisecond)
-	}
+	noise := makePCMFrame(1280, 590) // 0.0180
+	_ = asr.OnStream(ctx, nil, gateway.NewStream("record", noise, nil))
+	adv(80 * time.Millisecond)
 	asr.vadMu.Lock()
 	maxSeen := asr.windowMaxRMS
 	triggered := asr.inSpeech || len(asr.uttBuf) != 0
 	asr.vadMu.Unlock()
 	if triggered {
-		t.Fatal("expected follow-up noise < 0.042 rejected")
+		t.Fatal("expected follow-up noise < 0.019 rejected")
 	}
-	if maxSeen < 0.034 || maxSeen > 0.036 {
-		t.Fatalf("expected windowMaxRMS ~0.035, got %.4f", maxSeen)
+	if maxSeen < 0.017 || maxSeen > 0.019 {
+		t.Fatalf("expected windowMaxRMS ~0.018, got %.4f", maxSeen)
 	}
 	adv(9 * time.Second)
 	_ = asr.OnStream(ctx, nil, gateway.NewStream("record", silent, nil))
@@ -1783,10 +1781,27 @@ func TestASRSkillLowTurn1ThresholdAndFollowUpNoiseGateWithMaxRMS(t *testing.T) {
 	if !cleared {
 		t.Fatal("expected wakeUntil and windowMaxRMS cleared after expiry")
 	}
+
+	// 3) Follow-Up (inFollowUp == true): far-field voice RMS=0.028 (amp=918 >= 0.019) MUST trigger.
+	asr.ExtendWakeWindow()
+	adv(1 * time.Second) // past 900ms post-TTS suppress
+	followVoice := makePCMFrame(1280, 918) // RMS=0.0280 >= 0.019
+	for _, f := range [][]byte{followVoice, followVoice, followVoice, followVoice, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+		adv(80 * time.Millisecond)
+	}
+	select {
+	case txt := <-gotCh:
+		if txt != "播放第一集" {
+			t.Fatalf("unexpected follow-up transcript: %q", txt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected follow-up far-field RMS=0.028 (>=0.019) to trigger transcription")
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	if calls != 1 {
-		t.Fatalf("expected only 1 ASR call (Turn-1), got %d", calls)
+	if calls != 2 {
+		t.Fatalf("expected 2 ASR calls (Turn-1 + follow-up RMS=0.028), got %d", calls)
 	}
 }
 

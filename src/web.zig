@@ -920,8 +920,8 @@ test "web SharedState builds valid status, config and voiceprints JSON" {
     const cjson = try buildConfigJson(io, &st, &buf);
     try std.testing.expect(std.mem.indexOf(u8, cjson, "\"s32_shift\":13") != null);
     try std.testing.expect(std.mem.indexOf(u8, cjson, "\"kws_debug_phones\":false") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cjson, "\"asr_gain_quiet_rms\":85.0") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cjson, "\"asr_gain_max\":10.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cjson, "\"asr_gain_quiet_rms\":70.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cjson, "\"asr_gain_max\":13.5") != null);
     try std.testing.expect(std.mem.indexOf(u8, cjson, "\"web_port\":8080") != null);
 
     const vjson = try buildVoiceprintsJson(io, &st, &buf);

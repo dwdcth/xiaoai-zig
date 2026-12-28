@@ -911,7 +911,7 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 			}
 			return nil
 		}
-		if s.inFollowUp && rms < math.Max(0.042, cfg.RMSThreshold*2.2) {
+		if s.inFollowUp && rms < math.Max(0.019, cfg.RMSThreshold*1.45) {
 			if preRollBytes > 0 {
 				s.preRoll.write(pcm)
 			}

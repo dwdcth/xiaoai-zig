@@ -522,9 +522,11 @@ fn runMain(init: std.process.Init) !void {
     var wake_child_pid: std.posix.pid_t = 0; // 本地唤醒提示音 aplay 子进程 PID（非阻塞回收）
     var pause_child_pid: std.posix.pid_t = 0; // 无条件暂停 mphelper pause 子进程 PID（非阻塞回收）
     var wake_sound_played = false;
-    var wake_sound_due_ms: u64 = 0; // 180ms 连说检测窗口：安静到期才播「我在」，连说则直接取消
+    var wake_sound_due_ms: u64 = 0; // 240ms(安静)/320ms(外放) 连说检测窗口：安静到期才播「我在」，连说则直接取消
     var last_wake_sound_ms: u64 = 0;
-    var last_ox_wake_ms: u64 = 0; // 最近一次唤醒 A 命中时刻：6.5s 内锁定 10.5× 上行增益防 pause 过渡期塌陷
+    var last_ox_wake_ms: u64 = 0; // 最近一次唤醒 A 命中时刻（兼作 95ms 混响屏蔽与 45s 会话安全超时基准）
+    var ox_dialog_active: bool = false; // 会话全周期保持远场自适应增益（含多轮追问窗），finish/close/45s 超时清零
+    var asr_gain_env: f32 = 1.0; // 帧间语音包络拖尾保持（~360ms 平滑释放，防字间/句尾跌回底噪增益）
     defer if (builtin.os.tag == .linux and wake_child_pid > 0) lx06_mod.reapBlocking(wake_child_pid);
     defer if (builtin.os.tag == .linux and pause_child_pid > 0) lx06_mod.reapBlocking(pause_child_pid);
 
@@ -556,6 +558,8 @@ fn runMain(init: std.process.Init) !void {
                 if (eff.native_led_takeover) _ = led.nativeTakeover(io);
                 wake_sound_due_ms = 0;
                 last_ox_wake_ms = 0;
+                ox_dialog_active = false;
+                asr_gain_env = 1.0;
                 zf.reset();
                 kws_dec.reset();
                 chunker.reset();
@@ -686,11 +690,14 @@ fn runMain(init: std.process.Init) !void {
                 if (chunk_s32_max > dbg_peak_s32) dbg_peak_s32 = chunk_s32_max;
             }
 
-            // 连说检测：按 s32_shift 同步缩放 mean_sq 门限；外放排空期 (hw_playing=true) 仅超强近讲人声 (×8) 才跳过「我在」，
-            // 防止尚未停透的音乐残余误取消提示音。
-            const cont_msq_thresh: u64 = if (cfg.s32_shift <= 12) 8800 else if (cfg.s32_shift == 13) 2200 else 550;
+            // 连说检测：按 s32_shift 同步缩放 mean_sq 门限；命中后前 95ms（第 1 个残余混响块）不跳过「我在」；
+            // 外放排空期 (hw_playing=true) 仅超强近讲人声 (×8) 才跳过，防止尚未停透的音乐残余或混响误取消提示音。
+            const cont_msq_thresh: u64 = if (cfg.s32_shift <= 12) 18000 else if (cfg.s32_shift == 13) 4500 else 1125;
             const eff_cont_thresh: u64 = if (hw_playing) cont_msq_thresh * 8 else cont_msq_thresh;
-            if (wake_sound_due_ms != 0 and mean_sq >= eff_cont_thresh) {
+            if (wake_sound_due_ms != 0 and
+                (last_ox_wake_ms == 0 or t_now -| last_ox_wake_ms >= 95) and
+                mean_sq >= eff_cont_thresh)
+            {
                 wake_sound_due_ms = 0;
                 wake_sound_played = true;
                 last_wake_sound_ms = t_now;
@@ -704,11 +711,15 @@ fn runMain(init: std.process.Init) !void {
             }
             web_state.feedRecordingAudio(io, kws_mono[0..out_frames]);
 
-            // open-xiaoai record 上行桥：永不因 wake_playing 物理关麦；s32_shift 与网页端 quiet_rms/max_gain 实时生效。
-            const in_post_wake = (last_ox_wake_ms != 0 and t_now -| last_ox_wake_ms < 6500);
+            // open-xiaoai record 上行桥：会话全周期（含多轮追问，45s 安全超时）保持远场自适应增益 + ~360ms 包络拖尾保持。
+            if (ox_dialog_active and t_now -| last_ox_wake_ms >= 45_000) {
+                ox_dialog_active = false;
+                asr_gain_env = 1.0;
+            }
+            const in_post_wake = ox_dialog_active and (t_now -| last_ox_wake_ms < 45_000);
             if (!cli.kws_only) {
                 @memcpy(asr_mono[0..out_frames], kws_mono[0..out_frames]);
-                const asr_gain = aec_agc_mod.computeFarFieldAsrGainTuned(
+                const raw_gain = aec_agc_mod.computeFarFieldAsrGainTuned(
                     asr_mono[0..out_frames],
                     wake_playing,
                     in_post_wake,
@@ -717,6 +728,24 @@ fn runMain(init: std.process.Init) !void {
                     cfg.asr_gain_quiet_rms,
                     cfg.asr_gain_max,
                 );
+                var asr_gain = raw_gain;
+                if (in_post_wake and !wake_playing and !hw_playing) {
+                    if (raw_gain >= 6.0) {
+                        asr_gain_env = raw_gain;
+                    } else if (asr_gain_env > raw_gain) {
+                        asr_gain_env = @max(raw_gain, asr_gain_env * 0.84);
+                    } else {
+                        asr_gain_env = raw_gain;
+                    }
+                    var chunk_peak: f32 = 1.0;
+                    for (asr_mono[0..out_frames]) |s| {
+                        const av: f32 = @floatFromInt(@abs(@as(i32, s)));
+                        if (av > chunk_peak) chunk_peak = av;
+                    }
+                    asr_gain = @min(asr_gain_env, 26000.0 / chunk_peak);
+                } else {
+                    asr_gain_env = raw_gain;
+                }
                 aec_agc_mod.scalePcmS16InPlace(asr_mono[0..out_frames], asr_gain);
                 ox_rt.pushRecordPcm(asr_mono[0..out_frames]);
             }
@@ -829,6 +858,7 @@ fn runMain(init: std.process.Init) !void {
                                 // 真实拨号当前 activeUrl（Round 4：替换 activeUrl() 占位），
                                 // 连接后服务端驱动 start_recording/play 会话流转
                                 if (eff.switch_open_xiaoai) {
+                                    ox_dialog_active = true;
                                     last_ox_wake_ms = t_now;
                                     // 1) 无条件立即通知 ox_rt 置 Paused 并执行 mphelper pause（与提示音节流彻底解耦）
                                     ox_rt.notifyLocalPlaybackPaused();
@@ -848,8 +878,8 @@ fn runMain(init: std.process.Init) !void {
                                         })) |child| {
                                             if (child.id) |pid| pause_child_pid = pid;
                                         } else |_| {}
-                                        // 2) 外放打断唤醒延迟 300ms 给 mphelper pause 排空，安静态维持 180ms 连说检测
-                                        const wake_delay_ms: u64 = if (hw_playing or aec_active) 300 else 180;
+                                        // 2) 外放打断唤醒延迟 320ms 给 mphelper pause 排空，安静态延迟 240ms 防远场混响尾音吞掉「我在」
+                                        const wake_delay_ms: u64 = if (hw_playing or aec_active) 320 else 240;
                                         if (wake_child_pid == 0 and
                                             (!wake_sound_played or t_now -| last_wake_sound_ms >= 1500))
                                         {
@@ -870,6 +900,8 @@ fn runMain(init: std.process.Init) !void {
                                 if (eff.close_session) {
                                     wake_sound_due_ms = 0;
                                     last_ox_wake_ms = 0;
+                                    ox_dialog_active = false;
+                                    asr_gain_env = 1.0;
                                     ox_rt.requestDispose();
                                     log.print("[kws] 会话退出 -> ox 连接 dispose\n", .{});
                                 }
@@ -880,7 +912,7 @@ fn runMain(init: std.process.Init) !void {
             }
         } // if (have_capture_chunk)：DSP/KWS 段（无新录音块时直达下方 play 泵水，消除 90ms 断音）
 
-        // 180ms 连说检测期已过且期间安静 → 此时才异步播本地「我在」提示音
+        // 240ms(安静)/320ms(外放) 连说检测期已过且期间安静 → 此时才异步播本地「我在」提示音
         if (builtin.os.tag == .linux and wake_sound_due_ms != 0 and t_now >= wake_sound_due_ms) {
             wake_sound_due_ms = 0;
             if (wake_child_pid == 0) {
@@ -909,6 +941,9 @@ fn runMain(init: std.process.Init) !void {
             play_gen = null;
         }
         if (ox_rt.dialog_finish_request.swap(false, .acq_rel)) {
+            ox_dialog_active = false;
+            last_ox_wake_ms = 0;
+            asr_gain_env = 1.0;
             led.forceOff(io);
             router.current = .idle;
             log.print("[ox] finish_dialog -> 关闭灯环并回到待命\n", .{});

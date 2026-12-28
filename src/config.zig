@@ -21,9 +21,9 @@ pub const Config = struct {
     kws_threshold: f32 = 0.10,
     kws_score: f32 = 2.6,
     exit_playback_threshold: f32 = 0.75,
-    /// 唤醒后远场上行增益过渡起点 RMS 与上限（s32_shift=12 推荐 quiet=85 / max=10）
-    asr_gain_quiet_rms: f32 = 85.0,
-    asr_gain_max: f32 = 10.0,
+    /// 唤醒后远场上行增益过渡起点 RMS 与上限（s32_shift=12 推荐 quiet=70 / max=13.5）
+    asr_gain_quiet_rms: f32 = 70.0,
+    asr_gain_max: f32 = 13.5,
     /// 自定义唤醒词（单行分号分隔，如 `小智小智=xiao3 zhi4 xiao3 zhi4; 豆包豆包=dou4 bao1 dou4 bao1`；留空走默认词表）
     keywords: []const u8 = "",
     keywords_file: []const u8 = "",

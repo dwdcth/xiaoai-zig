@@ -749,8 +749,8 @@ pub fn computeFarFieldAsrGain(samples: []const i16, wake_playing: bool, in_post_
 
 /// 可调参 + `s32_shift` 感知的唤醒后上行 ASR 增益（热路径零堆分配）：
 /// - `wake_playing`：固定 1.5×；
-/// - `s32_shift <= 12`（安静波束 RMS≈56..72 S16）：底噪区 base=3.25×、过渡 mid=5.25×、闲置 4.0×/播歌 2.0×，
-///   确保 quiet_rms=85 时安静底噪稳低于 server-go rms_threshold=0.013；
+/// - `s32_shift <= 12`（安静波束 RMS≈56..72 S16）：底噪区 base=3.25×、过渡 mid=7.5×（跨度 18）、target=3200/rms（跨度 18）、
+///   闲置 4.0×/播歌 2.0×，确保 quiet_rms=70 时安静底噪稳低于 server-go rms_threshold=0.013，远场 RMS=72..120 迅速拉至 7.5×..13.5×；
 /// - `s32_shift == 13`：base=6.5×、mid=10.5×、闲置 8.0×/播歌 3.5×；
 /// - `max_gain_in` 网页端可调（8.0..18.0），并受 26000 S16 峰值封顶保护。
 pub fn computeFarFieldAsrGainTuned(
@@ -771,10 +771,10 @@ pub fn computeFarFieldAsrGainTuned(
             (if (hw_playing) @as(f32, 3.5) else @as(f32, 8.0));
     }
     const base_gain: f64 = if (hi_shift) 3.25 else 6.5;
-    const mid_gain: f64 = if (hi_shift) 5.25 else 10.5;
+    const mid_gain: f64 = if (hi_shift) 7.5 else 10.5;
     const max_gain: f64 = @max(mid_gain, @as(f64, std.math.clamp(max_gain_in, 8.0, 18.0)));
     const q_rms: f64 = std.math.clamp(@as(f64, quiet_rms_in), 10.0, 200.0);
-    const trans_span: f64 = if (hi_shift) 30.0 else 20.0;
+    const trans_span: f64 = if (hi_shift) 18.0 else 20.0;
     if (samples.len == 0) return @floatCast(base_gain);
     var sum_sq: f64 = 0;
     var peak: f64 = 0;
@@ -789,8 +789,10 @@ pub fn computeFarFieldAsrGainTuned(
     const desired: f64 = if (rms < q_rms + trans_span)
         base_gain + ((rms - q_rms) / trans_span) * (mid_gain - base_gain)
     else blk: {
-        const target_gain: f64 = std.math.clamp(1800.0 / rms, mid_gain, max_gain);
-        const ramp: f64 = std.math.clamp((rms - (q_rms + trans_span)) / 25.0, 0.0, 1.0);
+        const target_num: f64 = if (hi_shift) 3200.0 else 1800.0;
+        const ramp_span: f64 = if (hi_shift) 18.0 else 25.0;
+        const target_gain: f64 = std.math.clamp(target_num / rms, mid_gain, max_gain);
+        const ramp: f64 = std.math.clamp((rms - (q_rms + trans_span)) / ramp_span, 0.0, 1.0);
         break :blk mid_gain + ramp * (target_gain - mid_gain);
     };
     const peak_cap: f64 = if (peak > 1.0) std.math.clamp(26000.0 / peak, 1.0, max_gain) else max_gain;
@@ -905,14 +907,22 @@ test "KwsAgc far-field fast attack boosts weak voice and caps playback gain" {
     const loud_g = computeFarFieldAsrGain(&loud_buf, false, true, false);
     try std.testing.expect(loud_g > 4.0 and loud_g < 4.5);
 
-    // 4) s32_shift=12 (+6dB)：安静波束 rms=70 稳低于 server-go 0.013；远场 rms=160 抬升至 10.0；AGC 上限收敛至 14.0/10.0
-    var q12: [160]i16 = @splat(70);
-    const q12_g = computeFarFieldAsrGainTuned(&q12, false, true, false, 12, 85.0, 10.0);
+    // 4) s32_shift=12 (+6dB)：quiet_rms=70, max_gain=13.5 曲线验证——安静波束 rms=65 稳低于 0.013；
+    //    过渡上沿 rms=88 达 7.5×；远场 rms=110 迅速拉升至 13.5×；中近场 rms=300 回落至 3200/300≈10.67×；AGC 上限收敛至 14.0/10.0
+    var q12: [160]i16 = @splat(65);
+    const q12_g = computeFarFieldAsrGainTuned(&q12, false, true, false, 12, 70.0, 13.5);
     try std.testing.expectEqual(@as(f32, 3.25), q12_g);
-    try std.testing.expect((70.0 * q12_g) / 32768.0 < 0.013);
-    try std.testing.expectEqual(@as(f32, 4.0), computeFarFieldAsrGainTuned(&q12, false, false, false, 12, 85.0, 10.0));
-    var v12: [160]i16 = @splat(160);
-    try std.testing.expectEqual(@as(f32, 10.0), computeFarFieldAsrGainTuned(&v12, false, true, false, 12, 85.0, 10.0));
+    try std.testing.expect((65.0 * q12_g) / 32768.0 < 0.013);
+    try std.testing.expectEqual(@as(f32, 4.0), computeFarFieldAsrGainTuned(&q12, false, false, false, 12, 70.0, 13.5));
+    var m12: [160]i16 = @splat(88);
+    try std.testing.expectApproxEqAbs(@as(f32, 7.5), computeFarFieldAsrGainTuned(&m12, false, true, false, 12, 70.0, 13.5), 1e-4);
+    var v12: [160]i16 = @splat(110);
+    try std.testing.expectEqual(@as(f32, 13.5), computeFarFieldAsrGainTuned(&v12, false, true, false, 12, 70.0, 13.5));
+    var mid12: [160]i16 = @splat(300);
+    try std.testing.expectApproxEqAbs(@as(f32, 3200.0 / 300.0), computeFarFieldAsrGainTuned(&mid12, false, true, false, 12, 70.0, 13.5), 1e-3);
+    var loud12: [160]i16 = @splat(6000);
+    const loud12_g = computeFarFieldAsrGainTuned(&loud12, false, true, false, 12, 70.0, 13.5);
+    try std.testing.expect(loud12_g > 4.0 and loud12_g < 4.5);
 
     var agc12 = KwsAgc{};
     var room12: [32000]i16 = undefined;
