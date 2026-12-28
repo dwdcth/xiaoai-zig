@@ -644,19 +644,20 @@ fn runMain(init: std.process.Init) !void {
             // 12 向波束成形（自播报期间冻结 TV 方向追踪）
             _ = bf.process(pcm16_8ch[0 .. out_frames * 8], 8, ref_playing, kws_mono[0..out_frames]);
 
-            // 深度静默门控（未过 AGC 的干净波束能量 < 900 连续 20 块 ≈ 1.8s 时暂停跑 Zipformer Encoder）
+            // 深度静默门控（未过 AGC 的干净波束能量 < 180 ≈ RMS 13.4 连续 45 块 ≈ 4.05s 才休眠，
+            // 避免 3-5m 远场弱起音（mean_sq 180..900）被截断或反复硬清隐状态；chunker 休眠期保留 64 帧 = 640ms 上下文）
             var raw_energy_sq: u64 = 0;
             for (kws_mono[0..out_frames]) |s| {
                 const v: i64 = s;
                 raw_energy_sq += @intCast(v * v);
             }
             const mean_sq = raw_energy_sq / @max(out_frames, 1);
-            if (!ref_playing and aec_cooldown_chunks == 0 and mean_sq < 900) {
+            if (!ref_playing and aec_cooldown_chunks == 0 and mean_sq < 180) {
                 if (quiet_chunks < 255) quiet_chunks += 1;
             } else {
                 quiet_chunks = 0;
             }
-            const kws_sleeping = quiet_chunks >= 20;
+            const kws_sleeping = quiet_chunks >= 45;
 
             // 180ms 连说检测：若唤醒后用户没有停顿等「我在」而是直接继续说话，立刻取消本地提示音免抢嘴
             if (wake_sound_due_ms != 0 and mean_sq >= 2200) {
@@ -674,19 +675,18 @@ fn runMain(init: std.process.Init) !void {
             web_state.feedRecordingAudio(io, kws_mono[0..out_frames]);
 
             // open-xiaoai record 上行桥：永不因 wake_playing 物理关麦，确保一句话连说 0 丢字；
-            // wake_playing 期间（本地播 wakeup_wozai.wav）降为 1.5× 防「我在」冲爆 RMS=0.708；
-            // 唤醒后 6.5s 内（!wake_playing）强制锁定 10.5× 防 pause 过渡期塌陷，近讲由 0.80 tanh 保护。
+            // wake_playing 固定 1.5×；唤醒后 6.5s 内轻量峰值保护自适应拉升至 10.5×~18.0×（0.80 tanh 防爆音）。
             const in_post_wake = (last_ox_wake_ms != 0 and t_now -| last_ox_wake_ms < 6500);
             if (!cli.kws_only) {
                 @memcpy(asr_mono[0..out_frames], kws_mono[0..out_frames]);
-                const asr_gain: f32 = if (wake_playing) 1.5 else if (in_post_wake) 10.5 else if (hw_playing) 3.5 else 8.0;
+                const asr_gain = aec_agc_mod.computeFarFieldAsrGain(asr_mono[0..out_frames], wake_playing, in_post_wake, hw_playing);
                 aec_agc_mod.scalePcmS16InPlace(asr_mono[0..out_frames], asr_gain);
                 ox_rt.pushRecordPcm(asr_mono[0..out_frames]);
             }
 
-            // KWS 专用因果 AGC（首字零削波）
+            // KWS 专用因果 AGC（远场 20×/14× 快攻；播报期收紧至 14×/10× 防放大残余回声）
             if (cfg.kws_agc) {
-                kws_agc.process(kws_mono[0..out_frames]);
+                kws_agc.processMode(kws_mono[0..out_frames], aec_active);
             }
             const t_kws0 = nowMs(io);
             dsp_total_ms += t_kws0 -| t_dsp0;

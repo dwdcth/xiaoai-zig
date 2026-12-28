@@ -51,6 +51,7 @@ pub const Lx06SpatialBeamformer = struct {
     work: [HIST + MAX_CHUNK_FRAMES][NUM_MICS]f32 = undefined,
     short_e: [NUM_DIRECTIONS]f64 = undefined,
     card_floor: [NUM_DIRECTIONS]f64 = undefined,
+    doa_e: [NUM_DIRECTIONS]f64 = undefined,
 
     tv_mode: bool = false,
     tv_bucket: i32 = 0,
@@ -58,6 +59,8 @@ pub const Lx06SpatialBeamformer = struct {
     active_dir: usize = 0,
     cand_dir: usize = 0,
     cand_frames: i32 = 0,
+    doa_cand_dir: usize = 0,
+    doa_cand_frames: u8 = 0,
     eq_y: f32 = 0,
     prev_mode_card: bool = false,
     prev_dir: usize = 0,
@@ -113,12 +116,15 @@ pub const Lx06SpatialBeamformer = struct {
         self.hist = @splat(@splat(0));
         self.short_e = @splat(1e-6);
         self.card_floor = @splat(1e-6);
+        self.doa_e = @splat(1e-7);
         self.tv_mode = false;
         self.tv_bucket = 0;
         self.tv_leave_frames = 0;
         self.active_dir = 0;
         self.cand_dir = 0;
         self.cand_frames = 0;
+        self.doa_cand_dir = 0;
+        self.doa_cand_frames = 0;
         self.eq_y = 0;
         self.prev_mode_card = false;
         self.prev_dir = 0;
@@ -324,18 +330,41 @@ pub const Lx06SpatialBeamformer = struct {
 
             const use_card = self.tv_mode;
             if (!freeze_tv_tracker and !self.tv_mode) {
+                // 非 TV 远场 DOA：快攻慢放平滑 EMA + 1.2e-6 远场门限 + 4 帧（40ms）滞回，避免混响乱跳与频繁 crossfade
+                for (0..NUM_DIRECTIONS) |k| {
+                    const e = energies[k];
+                    const alpha: f64 = if (e > self.doa_e[k]) 0.35 else 0.08;
+                    self.doa_e[k] = (1.0 - alpha) * self.doa_e[k] + alpha * e;
+                }
                 var best_k: usize = 0;
-                var best_e = energies[0];
-                var min_e = energies[0];
+                var best_e = self.doa_e[0];
+                var min_e = self.doa_e[0];
                 for (1..NUM_DIRECTIONS) |k| {
-                    if (energies[k] > best_e) {
-                        best_e = energies[k];
+                    if (self.doa_e[k] > best_e) {
+                        best_e = self.doa_e[k];
                         best_k = k;
                     }
-                    if (energies[k] < min_e) min_e = energies[k];
+                    if (self.doa_e[k] < min_e) min_e = self.doa_e[k];
                 }
-                if (best_e > 8.0e-6 and best_e > min_e * 1.35) {
-                    self.active_dir = best_k;
+                if (best_e > 1.2e-6 and best_e > min_e * 1.25) {
+                    if (best_k == self.active_dir) {
+                        self.doa_cand_frames = 0;
+                    } else if (best_e > self.doa_e[self.active_dir] * 1.12) {
+                        if (best_k == self.doa_cand_dir) {
+                            if (self.doa_cand_frames < 255) self.doa_cand_frames += 1;
+                            if (self.doa_cand_frames >= 4) {
+                                self.active_dir = best_k;
+                                self.doa_cand_frames = 0;
+                            }
+                        } else {
+                            self.doa_cand_dir = best_k;
+                            self.doa_cand_frames = 1;
+                        }
+                    } else {
+                        self.doa_cand_frames = 0;
+                    }
+                } else {
+                    self.doa_cand_frames = 0;
                 }
             }
             const target_dir = self.active_dir;
@@ -486,4 +515,48 @@ test "anti-TV cardioid activates after >=2.5s directional noise and nulls TV dir
     }
     const null_depth_db = 10.0 * @log10(mic_e / @max(out_e, 1.0));
     try std.testing.expect(null_depth_db > 8.0);
+}
+
+test "far-field weak DOA (amp=800 at 180 deg) locks stably without quiet jitter" {
+    var bf = Lx06SpatialBeamformer.init();
+    var in8: [1600 * 8]i16 = @splat(0);
+    var out1: [1600]i16 = @splat(0);
+
+    // 1) 静默底噪（amp=25）不得乱跳，保持 dir=0
+    for (0..1600) |t| {
+        for (0..NUM_MICS) |m| {
+            in8[t * 8 + m] = if ((t + m) & 1 == 0) 25 else -25;
+        }
+    }
+    _ = bf.process(&in8, 8, false, &out1);
+    try std.testing.expectEqual(@as(usize, 0), bf.active_dir);
+
+    // 2) 远场弱语音（amp=800，180° 方向 k=6，1.0kHz+1.8kHz，300ms）须稳定锁定 180°
+    const th = 180.0 * std.math.pi / 180.0;
+    const ux = @cos(th);
+    const uy = @sin(th);
+    const fs_over_c = 16000.0 / 343.0;
+    var sample_idx: usize = 0;
+    for (0..3) |_| {
+        for (0..1600) |t| {
+            const tf: f64 = @floatFromInt(sample_idx + t);
+            for (0..NUM_MICS) |m| {
+                const proj = MIC_XY[m][0] * ux + MIC_XY[m][1] * uy;
+                const ts = (tf + proj * fs_over_c) / 16000.0;
+                const s = 0.55 * @sin(2.0 * std.math.pi * 1000.0 * ts) +
+                    0.45 * @sin(2.0 * std.math.pi * 1800.0 * ts);
+                in8[t * 8 + m] = @intFromFloat(@round(s * 800.0));
+            }
+        }
+        _ = bf.process(&in8, 8, false, &out1);
+        sample_idx += 1600;
+    }
+    try std.testing.expect(!bf.tv_mode);
+    // 180° 为 k=6（允许 ±1 格 = 30° 容差）
+    try std.testing.expect(bf.active_dir >= 5 and bf.active_dir <= 7);
+
+    // 3) 相位连续：连续块输出无跳变尖峰（<= 2× 稳态输入幅值）
+    var max_abs: u32 = 0;
+    for (out1) |s| max_abs = @max(max_abs, @abs(@as(i32, s)));
+    try std.testing.expect(max_abs > 100 and max_abs < 1600);
 }

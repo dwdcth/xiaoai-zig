@@ -664,9 +664,16 @@ pub const KwsAgc = struct {
     }
 
     pub fn process(self: *KwsAgc, samples: []i16) void {
+        self.processMode(samples, false);
+    }
+
+    /// 远场增强因果 AGC：`aec_active` 时适当收紧增益上限（14× / 10×），
+    /// 避免外放残余底噪被过度放大诱发误唤醒；非播报远场允许爬升至 20× / 14×。
+    pub fn processMode(self: *KwsAgc, samples: []i16, aec_active: bool) void {
         const target_rms: f64 = 0.075; // -22.5 dBFS
-        const max_gain: f64 = 12.0; // +21.5 dB
-        const quiet_max_gain: f64 = 8.0;
+        const max_gain: f64 = if (aec_active) 14.0 else 20.0;
+        const quiet_max_gain: f64 = if (aec_active) 10.0 else 14.0;
+        const quiet_env_thresh: f64 = 5.0e-7; // RMS ≈ 23.2 S16（原 2.0e-6 ≈ 46.3）
         const peak_ceiling: f64 = 26000.0;
         const knee: f64 = 26000.0;
         const headroom: f64 = 32767.0 - knee; // 6767.0
@@ -686,9 +693,10 @@ pub const KwsAgc = struct {
             const frame_energy = energy / @as(f64, @floatFromInt(n));
             const env_alpha: f64 = if (frame_energy > self.envelope) 0.50 else 0.04;
             self.envelope = (1.0 - env_alpha) * self.envelope + env_alpha * frame_energy;
-            const max_g: f64 = if (self.envelope < 2.0e-6) quiet_max_gain else max_gain;
+            const max_g: f64 = if (self.envelope < quiet_env_thresh) quiet_max_gain else max_gain;
             const desired = std.math.clamp(target_rms / @max(@sqrt(self.envelope), 1e-6), 1.0, max_g);
-            const gain_alpha: f64 = if (desired < self.gain) 0.50 else 0.04;
+            // 加快上升沿至 0.09（~100ms 到位），保留快速回落 0.50 保护首字不削波
+            const gain_alpha: f64 = if (desired < self.gain) 0.50 else 0.09;
             self.gain = (1.0 - gain_alpha) * self.gain + gain_alpha * desired;
 
             const peak_cap: f64 = if (frame_peak > 1.0) peak_ceiling / frame_peak else max_g;
@@ -707,6 +715,30 @@ pub const KwsAgc = struct {
         }
     }
 };
+
+/// 唤醒后上行 ASR 轻量峰值保护自适应增益（热路径零堆分配）：
+/// - `wake_playing`（播「我在」期间）：固定 1.5× 防回声冲爆；
+/// - `in_post_wake && !wake_playing`：远场弱语音按目标 1800 S16 (~0.055 FS) 自适应拉升至 10.5×~18.0×，
+///   同时受 26000 S16 峰值封顶保护（近讲大声自动回落避免削波）；深静音 (<10 RMS) 保持 10.5× 不放大底噪。
+/// - 非唤醒期：`hw_playing` 3.5×，静默 8.0×。
+pub fn computeFarFieldAsrGain(samples: []const i16, wake_playing: bool, in_post_wake: bool, hw_playing: bool) f32 {
+    if (wake_playing) return 1.5;
+    if (!in_post_wake) return if (hw_playing) 3.5 else 8.0;
+    if (samples.len == 0) return 10.5;
+    var sum_sq: f64 = 0;
+    var peak: f64 = 0;
+    for (samples) |s| {
+        const v: f64 = @floatFromInt(s);
+        sum_sq += v * v;
+        const av = @abs(v);
+        if (av > peak) peak = av;
+    }
+    const rms = @sqrt(sum_sq / @as(f64, @floatFromInt(samples.len)));
+    const max_gain: f64 = 18.0;
+    const desired: f64 = if (rms < 10.0) 10.5 else std.math.clamp(1800.0 / rms, 10.5, max_gain);
+    const peak_cap: f64 = if (peak > 1.0) std.math.clamp(26000.0 / peak, 1.0, max_gain) else max_gain;
+    return @floatCast(@min(desired, peak_cap));
+}
 
 // ---------------------------------------------------------------------------
 // 下行播放 tanh 软限幅（playback_gain 2.60 + 0.80 膝点，audit E.3）
@@ -771,6 +803,44 @@ test "KwsAgc prevents first-syllable hard clipping after long silence" {
     for (onset) |s| peak = @max(peak, @abs(@as(i32, s)));
     // 瞬时峰值封顶 26000 -> 零硬削波（严格低于 26500）
     try std.testing.expect(peak <= 26500 and peak > 15000);
+}
+
+test "KwsAgc far-field fast attack boosts weak voice and caps playback gain" {
+    // 1) 安静室温（2s, amp=10）预热后稳态爬升至 quiet_max_gain=14.0；随后 150ms 弱远场人声（RMS ≈ 28.3 S16）快速拉升至 >16×
+    var agc = KwsAgc{};
+    var room: [32000]i16 = undefined;
+    for (&room, 0..) |*s, i| s.* = if ((i & 1) == 0) 10 else -10;
+    agc.processMode(&room, false);
+    try std.testing.expect(agc.gain > 12.0 and agc.gain <= 14.01);
+
+    var weak: [2400]i16 = undefined;
+    for (&weak, 0..) |*s, i| {
+        const ang = 2.0 * std.math.pi * 650.0 * @as(f32, @floatFromInt(i)) / 16000.0;
+        s.* = @intFromFloat(@round(@sin(ang) * 40.0)); // RMS ≈ 28.3 S16 -> env ≈ 7.4e-7 > 5.0e-7
+    }
+    agc.processMode(&weak, false);
+    try std.testing.expect(agc.gain > 16.0 and agc.gain <= 20.0);
+
+    // 2) 播报期（aec_active=true）增益上限收紧至 14.0×（静默底噪 10.0×），防止放大残余回声
+    var agc_pb = KwsAgc{};
+    var quiet: [32000]i16 = undefined;
+    for (&quiet, 0..) |*s, i| s.* = if ((i & 1) == 0) 8 else -8;
+    agc_pb.processMode(&quiet, true);
+    try std.testing.expect(agc_pb.gain <= 10.01);
+
+    // 3) computeFarFieldAsrGain：wake_playing 锁定 1.5×，弱远场拉升至 18×，近讲大声受峰值封顶
+    var soft_buf: [160]i16 = @splat(25); // RMS=25 -> desired=18.0
+    try std.testing.expectEqual(@as(f32, 1.5), computeFarFieldAsrGain(&soft_buf, true, true, false));
+    try std.testing.expectEqual(@as(f32, 18.0), computeFarFieldAsrGain(&soft_buf, false, true, true));
+    try std.testing.expectEqual(@as(f32, 3.5), computeFarFieldAsrGain(&soft_buf, false, false, true));
+    try std.testing.expectEqual(@as(f32, 8.0), computeFarFieldAsrGain(&soft_buf, false, false, false));
+
+    var deep_quiet: [160]i16 = @splat(4);
+    try std.testing.expectEqual(@as(f32, 10.5), computeFarFieldAsrGain(&deep_quiet, false, true, false));
+
+    var loud_buf: [160]i16 = @splat(6000);
+    const loud_g = computeFarFieldAsrGain(&loud_buf, false, true, false);
+    try std.testing.expect(loud_g > 4.0 and loud_g < 4.5);
 }
 
 test "SubbandAec achieves >=15 dB echo reduction on synthetic room echo" {

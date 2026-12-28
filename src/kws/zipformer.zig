@@ -320,6 +320,17 @@ test "streaming state advances per frame" {
     try std.testing.expectEqual(@as(u32, 0), st.frame_index);
 }
 
+test "FbankChunker trimToTail preserves 640ms pre-wake context across sleep" {
+    var chunker = FbankChunker{};
+    var pcm: [16000]i16 = @splat(0);
+    for (&pcm, 0..) |*s, i| s.* = @intFromFloat(@round(@sin(2.0 * std.math.pi * 500.0 * @as(f64, @floatFromInt(i)) / 16000.0) * 1000.0));
+    _ = chunker.acceptPcmS16(&pcm);
+    chunker.trimToTail(LEFT_CONTEXT);
+    try std.testing.expectEqual(LEFT_CONTEXT, chunker.num_frames);
+    var win: [CHUNK_SIZE * fbank_mod.NUM_BINS]f32 = undefined;
+    try std.testing.expect(chunker.popChunk(&win));
+}
+
 test "FbankChunker produces 45x80 chunks stepping by 32 frames" {
     var ch = FbankChunker{};
     var pcm: [16000]i16 = undefined;
