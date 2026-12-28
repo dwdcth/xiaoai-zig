@@ -101,6 +101,7 @@ const adminHTML = `<!doctype html>
         <div class="field"><label for="asrFastCutMs">长句快切 fast_cut_silence_ms (0=禁用)</label><input id="asrFastCutMs" type="number" min="0" max="4000" step="50"></div>
         <div class="field"><label for="asrIncompleteHoldMs">未说完等待 incomplete_hold_ms (0=禁用)</label><input id="asrIncompleteHoldMs" type="number" min="0" max="5000" step="100"></div>
         <div class="field"><label for="asrRmsThresh">起音门限 rms_threshold</label><input id="asrRmsThresh" type="number" min="0.001" max="0.5" step="0.001"></div>
+        <div class="field"><label for="asrHoldRatio">句中保持比例 hold_rms_ratio</label><input id="asrHoldRatio" type="number" min="0.25" max="0.95" step="0.05"></div>
         <div class="field"><label for="asrMinSpeechMs">最短语音 min_speech_ms (ms)</label><input id="asrMinSpeechMs" type="number" min="80" max="2000" step="20"></div>
         <div class="field"><label for="asrMaxUttMs">最长录音 max_utterance_ms (ms)</label><input id="asrMaxUttMs" type="number" min="2000" max="30000" step="500"></div>
         <div class="field"><label for="asrPreRollMs">起音预卷 pre_roll_ms (ms)</label><input id="asrPreRollMs" type="number" min="0" max="1500" step="20"></div>
@@ -303,6 +304,7 @@ function fillAsrTuning(data) {
   $('asrFastCutMs').value = t.fast_cut_silence_ms != null ? t.fast_cut_silence_ms : '';
   $('asrIncompleteHoldMs').value = t.incomplete_hold_ms != null ? t.incomplete_hold_ms : '';
   $('asrRmsThresh').value = t.rms_threshold != null ? t.rms_threshold : '';
+  $('asrHoldRatio').value = t.hold_rms_ratio != null ? t.hold_rms_ratio : '';
   $('asrMinSpeechMs').value = t.min_speech_ms != null ? t.min_speech_ms : '';
   $('asrMaxUttMs').value = t.max_utterance_ms != null ? t.max_utterance_ms : '';
   $('asrPreRollMs').value = t.pre_roll_ms != null ? t.pre_roll_ms : '';
@@ -353,6 +355,7 @@ async function saveAsrTuning() {
           fast_cut_silence_ms: num('asrFastCutMs', false),
           incomplete_hold_ms: num('asrIncompleteHoldMs', false),
           rms_threshold: num('asrRmsThresh', true),
+          hold_rms_ratio: num('asrHoldRatio', true),
           min_speech_ms: num('asrMinSpeechMs', false),
           max_utterance_ms: num('asrMaxUttMs', false),
           pre_roll_ms: num('asrPreRollMs', false),

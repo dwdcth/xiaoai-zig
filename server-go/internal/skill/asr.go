@@ -231,10 +231,11 @@ const (
 	warmupMinInterval     = 1500 * time.Millisecond
 	warmupHTTPTimeout     = 2 * time.Second
 	kwsPlayingGrace       = 3500 * time.Millisecond
-	turn1CarryTTL         = 2 * time.Second
+	turn1CarryTTL         = 600 * time.Millisecond
 	turn1CarryMinSpeechMs = 100
 	turn1CarryMinPeakRMS  = 0.016
 	turn1CarryMaxBytes    = 51200 // 1.6s @ 16kHz S16LE
+	shortBlipSilenceMs    = 400
 )
 
 // NewASRSkill creates an ASRSkill. Pass a nil client to construct one with proxy and ResponseHeaderTimeout.
@@ -744,8 +745,8 @@ func (s *ASRSkill) updateNoiseFloorLocked(rms float64) {
 		alpha = 0.15
 	}
 	s.noiseFloorRMS = s.noiseFloorRMS*(1-alpha) + rms*alpha
-	if s.noiseFloorRMS < 0.003 {
-		s.noiseFloorRMS = 0.003
+	if s.noiseFloorRMS < 0.0015 {
+		s.noiseFloorRMS = 0.0015
 	} else if s.noiseFloorRMS > 0.011 {
 		s.noiseFloorRMS = 0.011
 	}
@@ -756,12 +757,12 @@ func (s *ASRSkill) isHoldActiveLocked(cfg gateway.ASRConfig, rms float64) bool {
 	if floor <= 0 {
 		floor = 0.006
 	}
-	holdFloor := math.Max(cfg.RMSThreshold*0.85, floor*1.75)
+	holdFloor := math.Max(cfg.RMSThreshold*cfg.EffectiveHoldRMSRatio(), floor*1.85)
 	if rms < holdFloor {
 		return false
 	}
 	if s.speechMs >= 320 && s.peakRMS >= 0.028 {
-		dropThresh := math.Min(0.016, s.peakRMS*0.20)
+		dropThresh := math.Min(0.012, math.Max(holdFloor, s.peakRMS*0.14))
 		if rms < dropThresh {
 			return false
 		}
@@ -770,10 +771,21 @@ func (s *ASRSkill) isHoldActiveLocked(cfg gateway.ASRConfig, rms float64) bool {
 }
 
 func (s *ASRSkill) maybeFinishUtteranceLocked(cfg gateway.ASRConfig, rms float64, now time.Time) finishResult {
+	minSpeech := cfg.MinSpeechMs
+	if s.inFollowUp && minSpeech < 280 {
+		minSpeech = 280
+	}
+	if s.bargeInActive && cfg.BargeInMinSpeechMs > 0 && cfg.BargeInMinSpeechMs < minSpeech {
+		minSpeech = cfg.BargeInMinSpeechMs
+	}
 	// Optional fast-cut for clear utterances (>=650ms) once energy drops back near floor,
 	// configurable via fast_cut_silence_ms (0 disables fast-cut and strictly honors silence_ms).
+	// Also expire sub-min_speech echo/noise blips (e.g. 160ms "我在" echo) after shortBlipSilenceMs
+	// so large silence_ms (e.g. 1050ms) never bridges a stale echo onto the user's real utterance.
 	effectiveSilenceMs := cfg.SilenceMs
-	if fastCutMs := cfg.EffectiveFastCutSilenceMs(); fastCutMs > 0 &&
+	if s.speechMs < minSpeech && shortBlipSilenceMs < effectiveSilenceMs {
+		effectiveSilenceMs = shortBlipSilenceMs
+	} else if fastCutMs := cfg.EffectiveFastCutSilenceMs(); fastCutMs > 0 &&
 		s.speechMs >= 650 && s.peakRMS >= cfg.RMSThreshold*2.2 && rms < math.Max(0.011, math.Min(0.015, s.peakRMS*0.18)) {
 		if fastCutMs < effectiveSilenceMs {
 			effectiveSilenceMs = fastCutMs
@@ -782,22 +794,19 @@ func (s *ASRSkill) maybeFinishUtteranceLocked(cfg gateway.ASRConfig, rms float64
 	if s.silenceMs < effectiveSilenceMs && s.totalMs < cfg.MaxUtteranceMs {
 		return finishResult{}
 	}
-	minSpeech := cfg.MinSpeechMs
-	if s.inFollowUp && minSpeech < 280 {
-		minSpeech = 280
-	}
-	if s.bargeInActive && cfg.BargeInMinSpeechMs > 0 && cfg.BargeInMinSpeechMs < minSpeech {
-		minSpeech = cfg.BargeInMinSpeechMs
-	}
 	var res finishResult
 	res.peakRMS = s.peakRMS
 	res.inFollowUp = s.inFollowUp
 	res.hitMaxUtterance = s.totalMs >= cfg.MaxUtteranceMs && s.silenceMs < effectiveSilenceMs
 	if s.speechMs >= minSpeech {
 		payload := s.uttBuf
-		// R3-3: trim excess trailing silence beyond 160ms when SilenceMs >= 320 to save ~35% SenseVoice frames.
-		if cfg.SilenceMs >= 320 && s.silenceMs > 160 {
-			trimMs := s.silenceMs - 160
+		// Trim excess trailing silence while keeping enough tail decay for soft final syllables.
+		keepTailMs := 160
+		if cfg.SilenceMs >= 700 {
+			keepTailMs = 240
+		}
+		if cfg.SilenceMs >= 320 && s.silenceMs > keepTailMs {
+			trimMs := s.silenceMs - keepTailMs
 			trimBytes := ((cfg.SampleRate * 2 * trimMs) / 1000) &^ 1
 			minKeepBytes := ((cfg.SampleRate * 2 * 200) / 1000) &^ 1
 			if len(payload)-trimBytes >= minKeepBytes {
@@ -1725,7 +1734,7 @@ func normalizeASRPCMWithCap(pcm []byte, maxGain float64) ([]byte, float64) {
 		}
 	}
 	rms := math.Sqrt(sumSq / float64(n))
-	if peak < 0.025 || rms < 0.015 {
+	if peak < 0.025 || rms < 0.008 {
 		return pcm, 1.0
 	}
 	gain := asrTargetRMS / rms

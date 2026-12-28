@@ -122,6 +122,7 @@ type ASRConfig struct {
 	TimeoutSec      int     `yaml:"timeout_sec" json:"timeout_sec"`
 	AutoStartRecord bool    `yaml:"auto_start_record" json:"auto_start_record"`
 	RMSThreshold               float64  `yaml:"rms_threshold" json:"rms_threshold"`
+	HoldRMSRatio               *float64 `yaml:"hold_rms_ratio,omitempty" json:"hold_rms_ratio,omitempty"`
 	SilenceMs                  int      `yaml:"silence_ms" json:"silence_ms"`
 	FastCutSilenceMs           *int     `yaml:"fast_cut_silence_ms,omitempty" json:"fast_cut_silence_ms,omitempty"`
 	MinSpeechMs                int      `yaml:"min_speech_ms" json:"min_speech_ms"`
@@ -146,6 +147,7 @@ type ASRConfig struct {
 }
 
 const (
+	DefaultHoldRMSRatio               = 0.50
 	DefaultFastCutSilenceMs           = 480
 	DefaultIncompleteHoldMs           = 1800
 	DefaultFollowUpMaxUtteranceDropMs = 7500
@@ -205,6 +207,20 @@ func (c *ASRConfig) ApplyWakeWordDefaults() {
 	c.NearWakePrefixes = NormalizeWordList(c.NearWakePrefixes, DefaultNearWakePrefixes)
 	c.PromptVerbPrefixes = NormalizeWordList(c.PromptVerbPrefixes, DefaultPromptVerbPrefixes)
 	c.IncompletePhrases = NormalizeWordList(c.IncompletePhrases, DefaultIncompletePhrases)
+}
+
+// EffectiveHoldRMSRatio returns the speech-hold hysteresis ratio relative to rms_threshold.
+func (c ASRConfig) EffectiveHoldRMSRatio() float64 {
+	if c.HoldRMSRatio != nil {
+		if *c.HoldRMSRatio < 0.25 {
+			return 0.25
+		}
+		if *c.HoldRMSRatio > 0.95 {
+			return 0.95
+		}
+		return *c.HoldRMSRatio
+	}
+	return DefaultHoldRMSRatio
 }
 
 // EffectiveFastCutSilenceMs returns the active fast-cut silence threshold in ms (0 disables fast-cut).

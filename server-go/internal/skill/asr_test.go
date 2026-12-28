@@ -2684,3 +2684,87 @@ func TestASRSkillIncompleteUtteranceHoldCoalesceAndTimeout(t *testing.T) {
 		t.Fatal("expected incomplete_hold_ms=0 to dispatch immediately")
 	}
 }
+
+func TestASRSkillShortEchoBlipExpiresAndSoftFarFieldHeldInQuietRoom(t *testing.T) {
+	now := time.Date(2026, 12, 28, 11, 40, 9, 0, time.UTC)
+	var nowMu sync.Mutex
+	adv := func(d time.Duration) { nowMu.Lock(); now = now.Add(d); nowMu.Unlock() }
+
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        "http://127.0.0.1:1",
+		Model:          "qwen3-asr",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.013,
+		SilenceMs:      1050,
+		MinSpeechMs:    200,
+		MaxUtteranceMs: 8000,
+		PreRollMs:      160,
+		SampleRate:     16000,
+		WakeWindowSec:  8,
+	}, "", http.DefaultClient)
+	asr.nowFunc = func() time.Time { nowMu.Lock(); defer nowMu.Unlock(); return now }
+	_, _ = asr.OnEvent(context.Background(), nil, gateway.NewEvent("kws", nil))
+
+	// Feed quiet room frames (rms ~0.002, amp=66) so noiseFloorRMS adapts down below 0.003.
+	quiet := makePCMFrame(1280, 66)
+	for i := 0; i < 40; i++ {
+		_ = asr.OnStream(context.Background(), nil, gateway.NewStream("record", quiet, nil))
+		adv(80 * time.Millisecond)
+	}
+
+	// 1) 160ms "我在" echo blip (rms=0.0176, amp=577) followed by 720ms quiet silence:
+	//    must expire at <= 400ms (NOT stay open until 1050ms!) and NOT contaminate speech 720ms later.
+	echoBlip := makePCMFrame(1280, 577)
+	for i := 0; i < 2; i++ {
+		_ = asr.OnStream(context.Background(), nil, gateway.NewStream("record", echoBlip, nil))
+		adv(80 * time.Millisecond)
+	}
+	for i := 0; i < 5; i++ { // 400ms silence -> blip must expire now!
+		_ = asr.OnStream(context.Background(), nil, gateway.NewStream("record", quiet, nil))
+		adv(80 * time.Millisecond)
+	}
+	asr.vadMu.Lock()
+	blipStillIn := asr.inSpeech
+	asr.vadMu.Unlock()
+	if blipStillIn {
+		t.Fatal("expected <min_speech_ms echo blip to expire after 400ms silence even when silence_ms=1050")
+	}
+
+	// Wait 640ms more quiet (> 600ms turn1CarryTTL) so echo carry also expires before real speech.
+	for i := 0; i < 8; i++ {
+		_ = asr.OnStream(context.Background(), nil, gateway.NewStream("record", quiet, nil))
+		adv(80 * time.Millisecond)
+	}
+
+	// 2) User speaks loud plosive "播" (rms=0.0447, amp=1465) followed by soft far-field "放这个" (rms=0.0094 & 0.0077):
+	//    soft syllables MUST remain held as speech (silenceMs == 0), never treated as silence!
+	loudSyllable := makePCMFrame(1280, 1465)
+	softSyllable1 := makePCMFrame(1280, 308) // rms=0.0094
+	softSyllable2 := makePCMFrame(1280, 252) // rms=0.0077
+	for _, f := range [][]byte{loudSyllable, loudSyllable, loudSyllable, loudSyllable, softSyllable1, softSyllable2} {
+		_ = asr.OnStream(context.Background(), nil, gateway.NewStream("record", f, nil))
+		adv(80 * time.Millisecond)
+	}
+	asr.vadMu.Lock()
+	heldInSpeech := asr.inSpeech
+	heldSilMs := asr.silenceMs
+	heldSpeechMs := asr.speechMs
+	asr.vadMu.Unlock()
+	if !heldInSpeech || heldSilMs != 0 || heldSpeechMs < 480 {
+		t.Fatalf("expected soft far-field syllables held as speech (inSpeech=true, silenceMs=0, speechMs>=480), got inSpeech=%v silenceMs=%d speechMs=%d", heldInSpeech, heldSilMs, heldSpeechMs)
+	}
+
+	// 3) Cresty far-field speech with overall_rms=0.0135 (<0.015) and peak=0.15 (>0.025) MUST be boosted (>1.0x).
+	buf := make([]byte, 16000*2) // 1s
+	for i := 0; i < 800; i++ {   // 50ms speech burst with amp=4915 (peak=0.15) -> overall rms ≈ 0.033; use 15ms burst -> overall rms ≈ 0.013
+		if i < 130 {
+			binary.LittleEndian.PutUint16(buf[i*2:], uint16(int16(4915)))
+		}
+	}
+	_, g := normalizeASRPCMWithCap(buf, asrMaxGainFirstTurn)
+	if g <= 1.5 {
+		t.Fatalf("expected cresty far-field speech (peak=0.15, rms~0.0135) boosted >1.5x, got %.2fx", g)
+	}
+}

@@ -186,6 +186,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 
 type asrTuningJSON struct {
 	RMSThreshold               float64 `json:"rms_threshold"`
+	HoldRMSRatio               float64 `json:"hold_rms_ratio"`
 	SilenceMs                  int     `json:"silence_ms"`
 	FastCutSilenceMs           int     `json:"fast_cut_silence_ms"`
 	MinSpeechMs                int     `json:"min_speech_ms"`
@@ -203,6 +204,7 @@ type asrTuningJSON struct {
 
 type asrTuningPatch struct {
 	RMSThreshold               *float64 `json:"rms_threshold,omitempty"`
+	HoldRMSRatio               *float64 `json:"hold_rms_ratio,omitempty"`
 	SilenceMs                  *int     `json:"silence_ms,omitempty"`
 	FastCutSilenceMs           *int     `json:"fast_cut_silence_ms,omitempty"`
 	MinSpeechMs                *int     `json:"min_speech_ms,omitempty"`
@@ -225,6 +227,7 @@ func asrTuningFromConfig(cfg *gateway.Config) asrTuningJSON {
 	}
 	return asrTuningJSON{
 		RMSThreshold:               asr.RMSThreshold,
+		HoldRMSRatio:               asr.EffectiveHoldRMSRatio(),
 		SilenceMs:                  asr.SilenceMs,
 		FastCutSilenceMs:           asr.EffectiveFastCutSilenceMs(),
 		MinSpeechMs:                asr.MinSpeechMs,
@@ -250,6 +253,13 @@ func applyASRTuningPatch(asr *gateway.ASRConfig, p *asrTuningPatch) error {
 			return fmt.Errorf("rms_threshold 须在 0.001 ~ 0.5 之间")
 		}
 		asr.RMSThreshold = *p.RMSThreshold
+	}
+	if p.HoldRMSRatio != nil {
+		if *p.HoldRMSRatio < 0.25 || *p.HoldRMSRatio > 0.95 {
+			return fmt.Errorf("hold_rms_ratio 须在 0.25 ~ 0.95 之间")
+		}
+		v := *p.HoldRMSRatio
+		asr.HoldRMSRatio = &v
 	}
 	if p.SilenceMs != nil {
 		if *p.SilenceMs < 200 || *p.SilenceMs > 4000 {
@@ -414,6 +424,9 @@ func patchASRYAML(raw []byte, asr gateway.ASRConfig, patchWakeWords, patchIncomp
 	if tuning != nil {
 		if tuning.RMSThreshold != nil {
 			setMapVal(asrNode, "rms_threshold", makeFloat(asr.RMSThreshold))
+		}
+		if tuning.HoldRMSRatio != nil {
+			setMapVal(asrNode, "hold_rms_ratio", makeFloat(asr.EffectiveHoldRMSRatio()))
 		}
 		if tuning.SilenceMs != nil {
 			setMapVal(asrNode, "silence_ms", makeInt(asr.SilenceMs))

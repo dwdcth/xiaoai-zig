@@ -357,7 +357,7 @@ func TestAdminASRTuningHotReloadPersistenceAndValidation(t *testing.T) {
 	var htmlBuf bytes.Buffer
 	_, _ = htmlBuf.ReadFrom(pageResp.Body)
 	_ = pageResp.Body.Close()
-	for _, needle := range []string{"asrSilenceMs", "asrFastCutMs", "asrIncompleteHoldMs", "asrIncompletePhrases", "saveAsrTuningBtn"} {
+	for _, needle := range []string{"asrSilenceMs", "asrFastCutMs", "asrHoldRatio", "asrIncompleteHoldMs", "asrIncompletePhrases", "saveAsrTuningBtn"} {
 		if !strings.Contains(htmlBuf.String(), needle) {
 			t.Fatalf("expected admin HTML to contain %q", needle)
 		}
@@ -400,6 +400,7 @@ func TestAdminASRTuningHotReloadPersistenceAndValidation(t *testing.T) {
 			"fast_cut_silence_ms":            0,
 			"incomplete_hold_ms":             1800,
 			"rms_threshold":                  0.014,
+			"hold_rms_ratio":                 0.45,
 			"min_speech_ms":                  220,
 			"max_utterance_ms":               9000,
 			"pre_roll_ms":                    300,
@@ -432,6 +433,7 @@ func TestAdminASRTuningHotReloadPersistenceAndValidation(t *testing.T) {
 		t.Fatalf("patch clobbered unrelated greeting: %q", reloaded.Greeting)
 	}
 	if reloaded.ASR.SilenceMs != 1050 || reloaded.ASR.EffectiveFastCutSilenceMs() != 0 ||
+		reloaded.ASR.EffectiveHoldRMSRatio() != 0.45 ||
 		reloaded.ASR.EffectiveIncompleteHoldMs() != 1800 || reloaded.ASR.EffectiveMaxClarifyExtends() != 2 ||
 		!reloaded.ASR.BargeInEnabled || strings.Join(reloaded.ASR.IncompletePhrases, ",") != "播放这个,帮我放,再来点" {
 		t.Fatalf("unexpected reloaded ASR config: %+v", reloaded.ASR)
