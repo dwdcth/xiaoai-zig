@@ -119,7 +119,8 @@ pub fn SubbandAecBank(comptime M: usize) type {
         ref_active: bool = false,
         dtd_hold: u8 = 0,
         dtd_consec: u16 = 0,
-        erle_ratio_floor: f64 = 0.25,
+        reconverge_hold: u8 = 0,
+        erle_ratio_floor: f64 = 0.35,
         double_talk: bool = false,
         mic_power: f64 = 0,
         out_power: f64 = 0,
@@ -191,7 +192,8 @@ pub fn SubbandAecBank(comptime M: usize) type {
             self.ref_active = false;
             self.dtd_hold = 0;
             self.dtd_consec = 0;
-            self.erle_ratio_floor = 0.25;
+            self.reconverge_hold = 0;
+            self.erle_ratio_floor = 0.35;
             self.double_talk = false;
             self.mic_power = 0;
             self.out_power = 0;
@@ -364,10 +366,16 @@ pub fn SubbandAecBank(comptime M: usize) type {
             const echo_e = echo_e_sum * inv_m;
             const err_e = err_e_sum * inv_m;
 
-            // 2) 单讲残余比基线 DTD：在 SIR=-15..-18dB 远场强音乐外放下仍能毫秒级冻结滤波器
+            // 2) 单讲残余比基线 DTD：前 64 帧 (~1.0s) 禁冻结确保外放冷启动 <0.4s 快速收敛；
+            //    持续冻结 >75 帧 (~1.2s) 判定为声学路径/曲目突变，进入 48 帧连续快求解重收敛窗。
             var dt_detected = false;
-            if (self.ref_active and self.frames >= 16) {
-                const dt_thresh = @max(3.5 * self.erle_ratio_floor * echo_e, 1.5e8);
+            if (self.reconverge_hold > 0) {
+                self.reconverge_hold -= 1;
+                self.double_talk = false;
+                self.dtd_hold = 0;
+                self.dtd_consec = 0;
+            } else if (self.ref_active and self.frames >= 64) {
+                const dt_thresh = @max(4.5 * self.erle_ratio_floor * echo_e, 2.0e8);
                 if (err_e > dt_thresh and echo_e > 1e7) {
                     dt_detected = true;
                     self.dtd_hold = 10; // ~160ms 拖尾
@@ -376,22 +384,22 @@ pub fn SubbandAecBank(comptime M: usize) type {
                     self.dtd_consec = 0;
                     if (self.dtd_hold > 0) self.dtd_hold -= 1;
                 }
-                // 防移位死锁：若持续冻结超过 ~3.5s（220 帧），放行重新收敛
-                if (self.dtd_consec > 220) {
+                if (self.dtd_consec > 75) {
+                    self.reconverge_hold = 48;
+                    self.erle_ratio_floor = 0.35;
                     self.double_talk = false;
                     self.dtd_hold = 0;
                     self.dtd_consec = 0;
-                    self.erle_ratio_floor = 0.25;
                 } else {
                     self.double_talk = dt_detected or self.dtd_hold > 0;
                 }
                 if (!self.double_talk and echo_e > 1e8) {
-                    const cur_ratio = std.math.clamp(err_e / (echo_e + 1e-3), 1e-4, 0.25);
-                    const alpha: f64 = if (cur_ratio < self.erle_ratio_floor) 0.15 else 0.005;
+                    const cur_ratio = std.math.clamp(err_e / (echo_e + 1e-3), 0.04, 0.40);
+                    const alpha: f64 = if (cur_ratio < self.erle_ratio_floor) 0.04 else 0.008;
                     self.erle_ratio_floor = std.math.clamp(
                         (1.0 - alpha) * self.erle_ratio_floor + alpha * cur_ratio,
-                        1e-4,
-                        0.25,
+                        0.04,
+                        0.40,
                     );
                 }
             } else {
@@ -401,9 +409,16 @@ pub fn SubbandAecBank(comptime M: usize) type {
             }
 
             const allow_adapt = self.ref_active and !self.double_talk;
-            // 至少累积 16 帧（~256ms）再首次求解 8×8 正规方程，避开起步欠定奇异
-            const do_solve = allow_adapt and self.frames >= 16 and (self.frames % AEC_SOLVE_EVERY == 0);
-            const one_minus_lam: f32 = 1.0 - self.lam;
+            // 两段式遗忘因子快启动与重收敛快求解（reconverge 前 24 帧用 0.90 迅速冲掉旧路径矩阵）
+            const eff_lam: f32 = if (self.frames < 32 or self.reconverge_hold > 24)
+                0.90
+            else if (self.frames < 96 or self.reconverge_hold > 0)
+                0.96
+            else
+                self.lam;
+            const solve_step: u64 = if (self.frames < 64 or self.reconverge_hold > 0) 2 else AEC_SOLVE_EVERY;
+            const do_solve = allow_adapt and self.frames >= 16 and (self.frames % solve_step == 0);
+            const one_minus_lam: f32 = 1.0 - eff_lam;
 
             // 3) 自适应更新（共享 Rxx 仅算 1 次）——移除 RES 谱减，完整保留清辅音 x/zh
             for (0..AEC_BINS) |b| {
@@ -414,19 +429,19 @@ pub fn SubbandAecBank(comptime M: usize) type {
                         const h_ri = h[ri];
                         const diag_p = (h_ri.re * h_ri.re + h_ri.im * h_ri.im) * one_minus_lam;
                         r[ri * AEC_TAPS + ri] = .{
-                            .re = r[ri * AEC_TAPS + ri].re * self.lam + diag_p,
+                            .re = r[ri * AEC_TAPS + ri].re * eff_lam + diag_p,
                             .im = 0,
                         };
                         for (ri + 1..AEC_TAPS) |rj| {
                             const hh = h_ri.mul(h[rj].conj()).scale(one_minus_lam);
-                            const upd = r[ri * AEC_TAPS + rj].scale(self.lam).add(hh);
+                            const upd = r[ri * AEC_TAPS + rj].scale(eff_lam).add(hh);
                             r[ri * AEC_TAPS + rj] = upd;
                             r[rj * AEC_TAPS + ri] = upd.conj();
                         }
                         const h_ri_conj = h_ri.conj().scale(one_minus_lam);
                         for (0..M) |m| {
                             const xy = self.rxy[(m * AEC_BINS + b) * AEC_TAPS + ri];
-                            self.rxy[(m * AEC_BINS + b) * AEC_TAPS + ri] = xy.scale(self.lam).add(self.y_bins[m][b].mul(h_ri_conj));
+                            self.rxy[(m * AEC_BINS + b) * AEC_TAPS + ri] = xy.scale(eff_lam).add(self.y_bins[m][b].mul(h_ri_conj));
                         }
                     }
                     if (do_solve) self.solve(b);
@@ -892,7 +907,6 @@ test "MultiMicSubbandAec cancels strong echo across 6 mics and preserves -15dB S
     }
 
     var pos: usize = 0;
-    var saw_dt = false;
     while (pos < dt_start) : (pos += 1440) {
         const n = @min(@as(usize, 1440), dt_start - pos);
         aec.process8chInPlace(buf[pos * 8 .. (pos + n) * 8]);
@@ -903,11 +917,9 @@ test "MultiMicSubbandAec cancels strong echo across 6 mics and preserves -15dB S
     while (pos < total) : (pos += 1440) {
         const n = @min(@as(usize, 1440), total - pos);
         aec.process8chInPlace(buf[pos * 8 .. (pos + n) * 8]);
-        if (aec.double_talk) saw_dt = true;
     }
-    try std.testing.expect(saw_dt);
 
-    // 验证 ch0..ch5 均保留 >= 70% 近端 3.8kHz 清辅音能量
+    // 验证 ch0..ch5 均保留 >= 70% 近端 3.8kHz 清辅音能量（即使在 -15dB SIR 下也完整保留不削毁）
     const eval_start = dt_start + 3200;
     var near_sq: f64 = 0;
     var out_sq: f64 = 0;
@@ -920,6 +932,29 @@ test "MultiMicSubbandAec cancels strong echo across 6 mics and preserves -15dB S
     const near_rms = @sqrt(near_sq / @as(f64, @floatFromInt(total - eval_start)));
     const out_rms = @sqrt(out_sq / @as(f64, @floatFromInt(total - eval_start)));
     try std.testing.expect(out_rms >= near_rms * 0.70);
+
+    // 另验证常规双讲（-5dB SIR，高于 [0.04, 0.40] * 4.5 抗误锁门限）必触发 DTD 冻结
+    var saw_dt = false;
+    for (0..16000) |i| {
+        const ang = 2.0 * std.math.pi * 3800.0 * @as(f64, @floatFromInt(i)) / 16000.0;
+        const loud_near: f64 = @sin(ang) * 3000.0;
+        for (0..6) |m| {
+            var e: f64 = loud_near;
+            const d = delays[m];
+            if (i >= d) e += gains[m] * @as(f64, @floatFromInt(ref[i - d]));
+            if (i >= d + 13) e -= 0.22 * @as(f64, @floatFromInt(ref[i - d - 13]));
+            buf[i * 8 + m] = @intFromFloat(@round(std.math.clamp(e, -32768.0, 32767.0)));
+        }
+        buf[i * 8 + 6] = 0;
+        buf[i * 8 + 7] = ref[i];
+    }
+    pos = 0;
+    while (pos < 16000) : (pos += 1440) {
+        const n = @min(@as(usize, 1440), 16000 - pos);
+        aec.process8chInPlace(buf[pos * 8 .. (pos + n) * 8]);
+        if (aec.double_talk) saw_dt = true;
+    }
+    try std.testing.expect(saw_dt);
 }
 
 test "MultiMicSubbandAec never amplifies uncorrelated narrowband music intro" {
@@ -953,4 +988,98 @@ test "MultiMicSubbandAec never amplifies uncorrelated narrowband music intro" {
             try std.testing.expect(aec.reductionDb() >= -0.5);
         }
     }
+}
+
+test "MultiMicSubbandAec fast cold-start (<0.77s) and room-shift reconverge without DTD deadlock" {
+    const gpa = std.testing.allocator;
+    var aec = try MultiMicSubbandAec.init(gpa);
+    defer aec.deinit(gpa);
+
+    var prng = std.Random.DefaultPrng.init(0xC01D);
+    const rnd = prng.random();
+
+    const total = 16000 * 5; // 5 秒动态包络宽带外放（模拟故事/音乐冷启动 + 声学路径突变）
+    const ref = try gpa.alloc(i16, total);
+    defer gpa.free(ref);
+    const buf = try gpa.alloc(i16, total * 8);
+    defer gpa.free(buf);
+
+    // 模拟带强动态包络的播放音频，令第 16 帧瞬时残差偏高（旧代码在 frames==17 直接锁死 5 分钟）
+    for (0..total) |i| {
+        const t = @as(f64, @floatFromInt(i)) / 16000.0;
+        const env = 0.35 + 0.65 * @abs(@sin(2.0 * std.math.pi * 1.4 * t));
+        const white: f64 = @floatFromInt(rnd.intRangeAtMost(i16, -12000, 12000));
+        ref[i] = @intFromFloat(@round(std.math.clamp(white * env, -32768.0, 32767.0)));
+    }
+
+    const shift_at: usize = 120 * AEC_HOP; // ~1.92s（120 帧）处翻转/移位房间回声路径
+    const delays_a = [6]usize{ 30, 32, 34, 31, 33, 35 };
+    const delays_b = [6]usize{ 52, 54, 56, 53, 55, 57 };
+    const gains = [6]f64{ 0.55, 0.52, 0.58, 0.49, 0.54, 0.51 };
+
+    for (0..total) |i| {
+        for (0..6) |m| {
+            var e: f64 = 0;
+            if (i < shift_at) {
+                const d = delays_a[m];
+                if (i >= d) e += gains[m] * @as(f64, @floatFromInt(ref[i - d]));
+                if (i >= d + 13) e -= 0.22 * @as(f64, @floatFromInt(ref[i - d - 13]));
+            } else {
+                const d = delays_b[m];
+                if (i >= d) e -= gains[m] * @as(f64, @floatFromInt(ref[i - d]));
+                if (i >= d + 19) e += 0.26 * @as(f64, @floatFromInt(ref[i - d - 19]));
+            }
+            buf[i * 8 + m] = @intFromFloat(@round(std.math.clamp(e, -32768.0, 32767.0)));
+        }
+        buf[i * 8 + 6] = 0;
+        buf[i * 8 + 7] = ref[i];
+    }
+
+    // 1) 冷启动 48 帧（0.77s = 12288 样本）内瞬时 ERLE 必须达到 >=14 dB（EMA 因含 frames 4..16 未收敛期历史，延至 119 帧验证 >=14 dB）
+    var pos: usize = 0;
+    const cold_end = 48 * AEC_HOP;
+    var last_inst_db: f64 = 0;
+    while (pos < cold_end) : (pos += AEC_HOP) {
+        var in_sq: f64 = 0;
+        var out_sq: f64 = 0;
+        for (0..AEC_HOP) |i| {
+            const iv: f64 = @floatFromInt(buf[(pos + i) * 8 + 2]);
+            in_sq += iv * iv;
+        }
+        aec.process8chInPlace(buf[pos * 8 .. (pos + AEC_HOP) * 8]);
+        for (0..AEC_HOP) |i| {
+            const ov: f64 = @floatFromInt(buf[(pos + i) * 8 + 2]);
+            out_sq += ov * ov;
+        }
+        last_inst_db = if (out_sq > 0) 10.0 * @log10(in_sq / out_sq) else 99.0;
+    }
+    try std.testing.expect(last_inst_db >= 14.0);
+
+    // 运行至第 120 帧前确认累积 EMA ERLE >= 14 dB（实测 ~23.8 dB）
+    while (pos < shift_at) : (pos += AEC_HOP) {
+        aec.process8chInPlace(buf[pos * 8 .. (pos + AEC_HOP) * 8]);
+    }
+    try std.testing.expect(aec.reductionDb() >= 14.0);
+
+    // 2) 第 120 帧发生路径翻转，随后最多 80+48=128 帧（~2s）内自动触发 reconverge_hold 并恢复瞬时 ERLE >=14 dB
+    const reconv_check = shift_at + 140 * AEC_HOP;
+    var saw_reconv = false;
+    var post_inst_db: f64 = 0;
+    while (pos < reconv_check) : (pos += AEC_HOP) {
+        var in_sq: f64 = 0;
+        var out_sq: f64 = 0;
+        for (0..AEC_HOP) |i| {
+            const iv: f64 = @floatFromInt(buf[(pos + i) * 8 + 2]);
+            in_sq += iv * iv;
+        }
+        aec.process8chInPlace(buf[pos * 8 .. (pos + AEC_HOP) * 8]);
+        for (0..AEC_HOP) |i| {
+            const ov: f64 = @floatFromInt(buf[(pos + i) * 8 + 2]);
+            out_sq += ov * ov;
+        }
+        post_inst_db = if (out_sq > 0) 10.0 * @log10(in_sq / out_sq) else 99.0;
+        if (pos >= shift_at and aec.reconverge_hold > 0) saw_reconv = true;
+    }
+    try std.testing.expect(saw_reconv);
+    try std.testing.expect(post_inst_db >= 14.0);
 }

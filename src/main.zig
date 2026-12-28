@@ -737,8 +737,8 @@ fn runMain(init: std.process.Init) !void {
                                     spk_match.is_registered,
                                 );
                                 if (hit.score < min_score) {
-                                    log.print("[kws] 播报期低分误触发拦截 @{s} score={d:.3} < {d:.2} (reg={any}, f0={d:.1}Hz)\n", .{
-                                        hit.phrase, hit.score, min_score, spk_match.is_registered, spk_match.f0_median_hz,
+                                    log.print("[kws] 低分误触发拦截 @{s} score={d:.3} < {d:.2} (aec={any}, reg={any}, f0={d:.1}Hz)\n", .{
+                                        hit.phrase, hit.score, min_score, aec_active, spk_match.is_registered, spk_match.f0_median_hz,
                                     });
                                     kws_dec.reset();
                                     continue;

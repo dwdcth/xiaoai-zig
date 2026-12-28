@@ -135,16 +135,12 @@ pub const Router = struct {
     }
 };
 
-/// 播报期（aec_active）KWS 唤醒最低置信度门限：
-/// 「小智小智」本身是 8 音素四字叠词，远场外放双讲时受混响与声纹 f0 漂移影响较大，
-/// 不再因未命中声纹卡到 0.45 误杀真实唤醒：
-/// - 静默期（!aec_active）：返回 0.0，沿用常规 kws_threshold；
-/// - 播报期且已录入并匹配声纹：0.18；
-/// - 播报期未匹配声纹或无声纹库：统一 0.22。
+/// 全态分级 KWS 唤醒最低置信度门限（配合解码器底线 kws_threshold = 0.16）：
+/// - 已录入并匹配主人声纹（has_voiceprints && speaker_registered）：无论静默/外放均 0.16 放行；
+/// - 未匹配声纹 / 访客 / 无声纹库：静默期 0.21，外放期（aec_active）0.23，挡住故事旁白与电视串音。
 pub fn playbackWakeMinScore(aec_active: bool, has_voiceprints: bool, speaker_registered: bool) f32 {
-    if (!aec_active) return 0.0;
-    if (!has_voiceprints) return 0.22;
-    return if (speaker_registered) 0.18 else 0.22;
+    if (has_voiceprints and speaker_registered) return 0.16;
+    return if (aec_active) 0.23 else 0.21;
 }
 
 // ---------------------------------------------------------------------------
@@ -202,22 +198,19 @@ test "router full coexistence lifecycle: wake -> barge-in -> native yield 2s -> 
     try std.testing.expect(e5.close_session and e5.interrupt_playback);
 }
 
-test "playbackWakeMinScore relaxed gate avoids false rejects during playback" {
-    // 静默期不抬高门限
-    try std.testing.expectEqual(@as(f32, 0.0), playbackWakeMinScore(false, true, false));
-    try std.testing.expectEqual(@as(f32, 0.0), playbackWakeMinScore(false, false, false));
+test "playbackWakeMinScore tiered owner vs guest gates across idle and playback" {
+    // 已注册主人声纹：无论静默还是外放均 0.16 放行
+    try std.testing.expectEqual(@as(f32, 0.16), playbackWakeMinScore(false, true, true));
+    try std.testing.expectEqual(@as(f32, 0.16), playbackWakeMinScore(true, true, true));
+    try std.testing.expect(0.170 >= playbackWakeMinScore(true, true, true));
 
-    // 播报期无声纹库：统一 0.22
-    try std.testing.expectEqual(@as(f32, 0.22), playbackWakeMinScore(true, false, false));
+    // 无声纹库 / 未匹配访客：静默期 0.21，外放期 0.23
+    try std.testing.expectEqual(@as(f32, 0.21), playbackWakeMinScore(false, false, false));
+    try std.testing.expectEqual(@as(f32, 0.21), playbackWakeMinScore(false, true, false));
+    try std.testing.expectEqual(@as(f32, 0.23), playbackWakeMinScore(true, false, false));
+    try std.testing.expectEqual(@as(f32, 0.23), playbackWakeMinScore(true, true, false));
 
-    // 播报期有声纹库：已识别声纹 0.18，未匹配声纹 0.22（实机 0.293 / 0.368 必须放行）
-    const reg_min = playbackWakeMinScore(true, true, true);
-    try std.testing.expectEqual(@as(f32, 0.18), reg_min);
-    try std.testing.expect(0.200 >= reg_min);
-
-    const guest_min = playbackWakeMinScore(true, true, false);
-    try std.testing.expectEqual(@as(f32, 0.22), guest_min);
-    try std.testing.expect(0.293 >= guest_min);
-    try std.testing.expect(0.368 >= guest_min);
-    try std.testing.expect(0.150 < guest_min);
+    try std.testing.expect(0.200 < playbackWakeMinScore(false, true, false));
+    try std.testing.expect(0.220 < playbackWakeMinScore(true, true, false));
+    try std.testing.expect(0.293 >= playbackWakeMinScore(true, true, false));
 }
