@@ -68,6 +68,9 @@ func TestParsePlayIntentAndChineseNumerals(t *testing.T) {
 	if got := Normalize("，停止！"); got != "停止" {
 		t.Fatalf("Normalize = %q, want 停止", got)
 	}
+	if got := NormalizedForMatch("播放《凤凰传奇》的音乐。"); got != "播放凤凰传奇的音乐" {
+		t.Fatalf("NormalizedForMatch = %q, want 播放凤凰传奇的音乐", got)
+	}
 	if artist, ok := ParseArtistIntent("周杰伦的歌"); !ok || artist != "周杰伦" {
 		t.Fatalf("ParseArtistIntent = %q ok=%v", artist, ok)
 	}

@@ -20,9 +20,17 @@ func Normalize(s string) string {
 	return strings.Trim(s, trimPunctuationCutset)
 }
 
-// NormalizedForMatch 用于匹配的规范化：去除空格
+var matchNoiseReplacer = strings.NewReplacer(
+	" ", "",
+	"《", "", "》", "",
+	"“", "", "”", "",
+	"「", "", "」", "",
+	"\"", "",
+)
+
+// NormalizedForMatch 用于匹配的规范化：去除空格及书名号/引号（如 Qwen3-ASR 输出的《》）
 func NormalizedForMatch(s string) string {
-	return strings.ReplaceAll(Normalize(s), " ", "")
+	return matchNoiseReplacer.Replace(Normalize(s))
 }
 
 // instructionEventData 兼容 Go client {Type:"NewLine", Line:"..."} 与 Rust client {NewLine:"..."}
