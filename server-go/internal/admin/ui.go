@@ -94,6 +94,34 @@ const adminHTML = `<!doctype html>
 
   <section id="tab-config" class="panel active">
     <div class="card">
+      <h2>语音断句（VAD）、防抢切与防偷听参数（热更新，保存即刻生效）</h2>
+      <p class="subtitle" style="margin-bottom:10px;">控制句尾停顿判停、长句快切、未说完短句（如“播放这个”）合并等待、播报打断与追问窗防偷听护栏，保存后立即热生效并写回 config.yaml。</p>
+      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(195px,1fr));margin-bottom:10px;">
+        <div class="field"><label for="asrSilenceMs">句尾判停 silence_ms (ms)</label><input id="asrSilenceMs" type="number" min="200" max="4000" step="50"></div>
+        <div class="field"><label for="asrFastCutMs">长句快切 fast_cut_silence_ms (0=禁用)</label><input id="asrFastCutMs" type="number" min="0" max="4000" step="50"></div>
+        <div class="field"><label for="asrIncompleteHoldMs">未说完等待 incomplete_hold_ms (0=禁用)</label><input id="asrIncompleteHoldMs" type="number" min="0" max="5000" step="100"></div>
+        <div class="field"><label for="asrRmsThresh">起音门限 rms_threshold</label><input id="asrRmsThresh" type="number" min="0.001" max="0.5" step="0.001"></div>
+        <div class="field"><label for="asrMinSpeechMs">最短语音 min_speech_ms (ms)</label><input id="asrMinSpeechMs" type="number" min="80" max="2000" step="20"></div>
+        <div class="field"><label for="asrMaxUttMs">最长录音 max_utterance_ms (ms)</label><input id="asrMaxUttMs" type="number" min="2000" max="30000" step="500"></div>
+        <div class="field"><label for="asrPreRollMs">起音预卷 pre_roll_ms (ms)</label><input id="asrPreRollMs" type="number" min="0" max="1500" step="20"></div>
+        <div class="field"><label for="asrWakeWinSec">追问收音窗 wake_window_sec (s)</label><input id="asrWakeWinSec" type="number" min="0" max="60" step="1"></div>
+        <div class="field"><label for="asrKwsSuppressMs">唤醒抑制 kws_suppress_ms (ms)</label><input id="asrKwsSuppressMs" type="number" min="0" max="3000" step="50"></div>
+        <div class="field"><label for="asrBargeIn">播报打断 barge_in_enabled</label><select id="asrBargeIn"><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="field"><label for="asrBargeInRms">打断门限 barge_in_rms_threshold</label><input id="asrBargeInRms" type="number" min="0.005" max="0.5" step="0.005"></div>
+        <div class="field"><label for="asrBargeInMinMs">打断最短语音 barge_in_min_speech_ms (ms)</label><input id="asrBargeInMinMs" type="number" min="80" max="2000" step="20"></div>
+        <div class="field"><label for="asrFollowUpDropMs">追问触顶丢弃 follow_up_max_utterance_drop_ms (0=禁用)</label><input id="asrFollowUpDropMs" type="number" min="0" max="30000" step="500"></div>
+        <div class="field"><label for="asrMaxClarify">反问续窗上限 max_clarify_extends (次)</label><input id="asrMaxClarify" type="number" min="0" max="5" step="1"></div>
+      </div>
+      <div class="field" style="margin-bottom:10px;">
+        <label for="asrIncompletePhrases">未说完悬空词表 (incomplete_phrases，逗号或换行分隔，留空回退默认)</label>
+        <textarea id="asrIncompletePhrases" rows="3" placeholder="播放这个, 播放那个, 帮我放, 我想听, 来一首"></textarea>
+      </div>
+      <div class="row">
+        <button id="saveAsrTuningBtn" class="btn" type="button">保存 VAD 与防抢切参数并实时生效</button>
+      </div>
+      <div id="asrTuningStatus" class="status"></div>
+    </div>
+    <div class="card">
       <h2>唤醒与前缀容错词（热更新，保存即刻生效）</h2>
       <p class="subtitle" style="margin-bottom:10px;">每组词支持中文/英文逗号或换行分隔，留空自动回退默认值。</p>
       <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(240px,1fr));margin-bottom:10px;">
@@ -269,6 +297,25 @@ function parseWordList(raw) {
   return (raw || '').split(/[,，\n\r]+/).map((s) => s.trim()).filter(Boolean);
 }
 
+function fillAsrTuning(data) {
+  const t = data.asr_tuning || {};
+  $('asrSilenceMs').value = t.silence_ms != null ? t.silence_ms : '';
+  $('asrFastCutMs').value = t.fast_cut_silence_ms != null ? t.fast_cut_silence_ms : '';
+  $('asrIncompleteHoldMs').value = t.incomplete_hold_ms != null ? t.incomplete_hold_ms : '';
+  $('asrRmsThresh').value = t.rms_threshold != null ? t.rms_threshold : '';
+  $('asrMinSpeechMs').value = t.min_speech_ms != null ? t.min_speech_ms : '';
+  $('asrMaxUttMs').value = t.max_utterance_ms != null ? t.max_utterance_ms : '';
+  $('asrPreRollMs').value = t.pre_roll_ms != null ? t.pre_roll_ms : '';
+  $('asrWakeWinSec').value = t.wake_window_sec != null ? t.wake_window_sec : '';
+  $('asrKwsSuppressMs').value = t.kws_suppress_ms != null ? t.kws_suppress_ms : '';
+  $('asrBargeIn').value = t.barge_in_enabled ? 'true' : 'false';
+  $('asrBargeInRms').value = t.barge_in_rms_threshold != null ? t.barge_in_rms_threshold : '';
+  $('asrBargeInMinMs').value = t.barge_in_min_speech_ms != null ? t.barge_in_min_speech_ms : '';
+  $('asrFollowUpDropMs').value = t.follow_up_max_utterance_drop_ms != null ? t.follow_up_max_utterance_drop_ms : '';
+  $('asrMaxClarify').value = t.max_clarify_extends != null ? t.max_clarify_extends : '';
+  $('asrIncompletePhrases').value = (data.incomplete_phrases || []).join(', ');
+}
+
 function fillWakeWords(data) {
   $('wkEchoes').value = (data.wake_prompt_echoes || []).join(', ');
   $('wkPrefixes').value = (data.wake_prefix_tokens || []).join(', ');
@@ -281,10 +328,54 @@ async function loadConfig() {
     const data = await api('/admin/api/config');
     $('configPath').textContent = data.path || '(in-memory)';
     $('configText').value = data.content || '';
+    fillAsrTuning(data);
     fillWakeWords(data);
     setStatus($('configStatus'), data.message || '已读取', true);
   } catch (e) {
     setStatus($('configStatus'), e.message, false);
+  }
+}
+
+async function saveAsrTuning() {
+  $('saveAsrTuningBtn').disabled = true;
+  try {
+    const num = (id, isFloat) => {
+      const v = isFloat ? parseFloat($(id).value) : parseInt($(id).value, 10);
+      if (Number.isNaN(v)) throw new Error('参数 ' + id + ' 必须是有效数字');
+      return v;
+    };
+    const data = await api('/admin/api/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        asr_tuning: {
+          silence_ms: num('asrSilenceMs', false),
+          fast_cut_silence_ms: num('asrFastCutMs', false),
+          incomplete_hold_ms: num('asrIncompleteHoldMs', false),
+          rms_threshold: num('asrRmsThresh', true),
+          min_speech_ms: num('asrMinSpeechMs', false),
+          max_utterance_ms: num('asrMaxUttMs', false),
+          pre_roll_ms: num('asrPreRollMs', false),
+          wake_window_sec: num('asrWakeWinSec', false),
+          kws_suppress_ms: num('asrKwsSuppressMs', false),
+          barge_in_enabled: $('asrBargeIn').value === 'true',
+          barge_in_rms_threshold: num('asrBargeInRms', true),
+          barge_in_min_speech_ms: num('asrBargeInMinMs', false),
+          follow_up_max_utterance_drop_ms: num('asrFollowUpDropMs', false),
+          max_clarify_extends: num('asrMaxClarify', false)
+        },
+        incomplete_phrases: parseWordList($('asrIncompletePhrases').value)
+      })
+    });
+    if (data.content) $('configText').value = data.content;
+    fillAsrTuning(data);
+    fillWakeWords(data);
+    setStatus($('asrTuningStatus'), data.message || '已实时生效', true);
+    await loadStatus();
+  } catch (e) {
+    setStatus($('asrTuningStatus'), e.message, false);
+  } finally {
+    $('saveAsrTuningBtn').disabled = false;
   }
 }
 
@@ -302,6 +393,7 @@ async function saveWakeWords() {
       })
     });
     if (data.content) $('configText').value = data.content;
+    fillAsrTuning(data);
     fillWakeWords(data);
     setStatus($('wakeWordsStatus'), data.message || '已实时生效', true);
     await loadStatus();
@@ -320,6 +412,7 @@ async function saveConfig() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: $('configText').value })
     });
+    fillAsrTuning(data);
     fillWakeWords(data);
     setStatus($('configStatus'), data.message || '已保存', true);
     await loadStatus();
@@ -490,6 +583,7 @@ document.querySelectorAll('nav.tabs button').forEach((btn) => {
 });
 
 $('refreshAllBtn').onclick = () => loadStatus();
+$('saveAsrTuningBtn').onclick = () => saveAsrTuning();
 $('saveWakeWordsBtn').onclick = () => saveWakeWords();
 $('saveCfgBtn').onclick = () => saveConfig();
 $('reloadCfgBtn').onclick = () => loadConfig();

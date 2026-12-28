@@ -2421,3 +2421,266 @@ func TestASRSkillBargeInUtteranceAfterFirstMarkedFollowUp(t *testing.T) {
 		t.Fatal("expected wake window closed on barge-in max-utterance chatter")
 	}
 }
+
+func TestASRSkillFastCutConfigurableAndDisableable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": "播放青花瓷。"})
+	}))
+	defer srv.Close()
+
+	intPtr := func(v int) *int { return &v }
+	speech := makePCMFrame(1280, 3000) // 80ms
+	silent := makePCMFrame(1280, 0)    // 80ms
+
+	// 1) fast_cut_silence_ms=0 disables fast-cut: must wait full silence_ms=1040 (13 frames), NOT 480ms.
+	asrOff := NewASRSkill(gateway.ASRConfig{
+		Enabled:          true,
+		BaseURL:          srv.URL,
+		Model:            "qwen3-asr",
+		Language:         "zh",
+		TimeoutSec:       5,
+		RMSThreshold:     0.013,
+		SilenceMs:        1040,
+		FastCutSilenceMs: intPtr(0),
+		MinSpeechMs:      200,
+		MaxUtteranceMs:   8000,
+		SampleRate:       16000,
+	}, "", srv.Client())
+	for i := 0; i < 10; i++ { // 800ms speech >= 650ms
+		_ = asrOff.OnStream(context.Background(), nil, gateway.NewStream("record", speech, nil))
+	}
+	for i := 0; i < 10; i++ { // 800ms silence (< 1040ms) must stay inSpeech
+		_ = asrOff.OnStream(context.Background(), nil, gateway.NewStream("record", silent, nil))
+	}
+	asrOff.vadMu.Lock()
+	stillIn := asrOff.inSpeech
+	asrOff.vadMu.Unlock()
+	if !stillIn {
+		t.Fatal("expected fast_cut_silence_ms=0 to NOT cut at 800ms when silence_ms=1040")
+	}
+	for i := 0; i < 3; i++ { // +240ms = 1040ms -> cuts now
+		_ = asrOff.OnStream(context.Background(), nil, gateway.NewStream("record", silent, nil))
+	}
+	asrOff.vadMu.Lock()
+	stillIn = asrOff.inSpeech
+	asrOff.vadMu.Unlock()
+	if stillIn {
+		t.Fatal("expected utterance to cut at silence_ms=1040")
+	}
+
+	// 2) fast_cut_silence_ms=720 with silence_ms=1040: must NOT cut at 480ms (6 frames), MUST cut at 720ms (9 frames).
+	asrCustom := NewASRSkill(gateway.ASRConfig{
+		Enabled:          true,
+		BaseURL:          srv.URL,
+		Model:            "qwen3-asr",
+		Language:         "zh",
+		TimeoutSec:       5,
+		RMSThreshold:     0.013,
+		SilenceMs:        1040,
+		FastCutSilenceMs: intPtr(720),
+		MinSpeechMs:      200,
+		MaxUtteranceMs:   8000,
+		SampleRate:       16000,
+	}, "", srv.Client())
+	for i := 0; i < 10; i++ {
+		_ = asrCustom.OnStream(context.Background(), nil, gateway.NewStream("record", speech, nil))
+	}
+	for i := 0; i < 6; i++ { // 480ms < 720ms
+		_ = asrCustom.OnStream(context.Background(), nil, gateway.NewStream("record", silent, nil))
+	}
+	asrCustom.vadMu.Lock()
+	stillIn = asrCustom.inSpeech
+	asrCustom.vadMu.Unlock()
+	if !stillIn {
+		t.Fatal("expected fast_cut_silence_ms=720 to NOT cut at 480ms")
+	}
+	for i := 0; i < 3; i++ { // 720ms -> cuts now
+		_ = asrCustom.OnStream(context.Background(), nil, gateway.NewStream("record", silent, nil))
+	}
+	asrCustom.vadMu.Lock()
+	stillIn = asrCustom.inSpeech
+	asrCustom.vadMu.Unlock()
+	if stillIn {
+		t.Fatal("expected fast_cut_silence_ms=720 to cut at 720ms")
+	}
+}
+
+func TestASRSkillIncompleteUtteranceHoldCoalesceAndTimeout(t *testing.T) {
+	var mu sync.Mutex
+	transcript := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		tx := transcript
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": tx})
+	}))
+	defer srv.Close()
+
+	intPtr := func(v int) *int { return &v }
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:          true,
+		BaseURL:          srv.URL,
+		Model:            "qwen3-asr",
+		Language:         "zh",
+		TimeoutSec:       5,
+		RMSThreshold:     0.013,
+		SilenceMs:        1050,
+		MinSpeechMs:      200,
+		MaxUtteranceMs:   8000,
+		SampleRate:       16000,
+		SpeakerID:        "default",
+		WakeWindowSec:    8,
+		IncompleteHoldMs: intPtr(220),
+	}, "", srv.Client())
+
+	gotCh := make(chan device.InstructionEvent, 8)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		gotCh <- device.ParseInstructionEvent(*ev.Data)
+		return nil
+	})
+	ctx := context.Background()
+	kws := json.RawMessage(`{"Type":"Keyword","Keyword":"小智小智"}`)
+	pcm := makePCMFrame(16000, 1200)
+
+	// 1) Exact incident reproduction: "播放这个" + pause + "《西游记》的故事。" -> coalesced Turn-1 event.
+	_, _ = asr.OnEvent(ctx, nil, gateway.NewEvent("kws", &kws))
+	mu.Lock()
+	transcript = "播放这个。"
+	mu.Unlock()
+	asr.processJob(ctx, asrJob{pcm: pcm, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06, inFollowUp: false})
+	select {
+	case ev := <-gotCh:
+		t.Fatalf("expected '播放这个。' to be held, got immediate dispatch %+v", ev)
+	case <-time.After(60 * time.Millisecond):
+	}
+	// Simulate user already speaking continuation when hold timer fires -> must defer, NOT flush early!
+	asr.vadMu.Lock()
+	asr.inSpeech = true
+	asr.vadMu.Unlock()
+	time.Sleep(240 * time.Millisecond)
+	select {
+	case ev := <-gotCh:
+		t.Fatalf("expected hold timer deferred while inSpeech=true, got %+v", ev)
+	default:
+	}
+	asr.vadMu.Lock()
+	asr.inSpeech = false
+	asr.vadMu.Unlock()
+	mu.Lock()
+	transcript = "《西游记》的故事。"
+	mu.Unlock()
+	asr.processJob(ctx, asrJob{pcm: pcm, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06, inFollowUp: false})
+	select {
+	case ev := <-gotCh:
+		if ev.Text != "播放这个《西游记》的故事。" || ev.IsFollowUp {
+			t.Fatalf("expected coalesced Turn-1 '播放这个《西游记》的故事。' (IsFollowUp=false), got %+v", ev)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for coalesced utterance")
+	}
+
+	// 2) Fresh full command continuation replaces dangling fragment without duplicating verb.
+	_, _ = asr.OnEvent(ctx, nil, gateway.NewEvent("kws", &kws))
+	mu.Lock()
+	transcript = "播放这个"
+	mu.Unlock()
+	asr.processJob(ctx, asrJob{pcm: pcm, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06})
+	mu.Lock()
+	transcript = "播放《西游记》。"
+	mu.Unlock()
+	asr.processJob(ctx, asrJob{pcm: pcm, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06})
+	ev2 := <-gotCh
+	if ev2.Text != "播放《西游记》。" {
+		t.Fatalf("expected fresh command replacement '播放《西游记》。', got %q", ev2.Text)
+	}
+
+	// 3) Song title starting with single-char verb ("听海。") must merge instead of replacing.
+	_, _ = asr.OnEvent(ctx, nil, gateway.NewEvent("kws", &kws))
+	mu.Lock()
+	transcript = "播放这个"
+	mu.Unlock()
+	asr.processJob(ctx, asrJob{pcm: pcm, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06})
+	mu.Lock()
+	transcript = "听海。"
+	mu.Unlock()
+	asr.processJob(ctx, asrJob{pcm: pcm, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06})
+	ev3 := <-gotCh
+	if ev3.Text != "播放这个听海。" {
+		t.Fatalf("expected single-char verb song title merged to '播放这个听海。', got %q", ev3.Text)
+	}
+
+	// 4) Complete commands pass through immediately with 0ms hold.
+	for _, complete := range []string{"播放《青花瓷》。", "换一首", "暂停"} {
+		_, _ = asr.OnEvent(ctx, nil, gateway.NewEvent("kws", &kws))
+		mu.Lock()
+		transcript = complete
+		mu.Unlock()
+		asr.processJob(ctx, asrJob{pcm: pcm, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06})
+		select {
+		case ev := <-gotCh:
+			if ev.Text != complete {
+				t.Fatalf("expected immediate %q, got %q", complete, ev.Text)
+			}
+		default:
+			t.Fatalf("expected %q dispatched immediately without hold", complete)
+		}
+	}
+
+	// 5) Hold timeout flushes the dangling utterance if user stays silent.
+	_, _ = asr.OnEvent(ctx, nil, gateway.NewEvent("kws", &kws))
+	mu.Lock()
+	transcript = "帮我放"
+	mu.Unlock()
+	asr.processJob(ctx, asrJob{pcm: pcm, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06})
+	select {
+	case ev := <-gotCh:
+		if ev.Text != "帮我放" || ev.IsFollowUp {
+			t.Fatalf("expected flushed '帮我放' (IsFollowUp=false), got %+v", ev)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for held incomplete utterance to flush")
+	}
+
+	// 6) ReloadConfig hot-reloads custom incomplete_phrases and incomplete_hold_ms=0 disables holding.
+	reloadCfg := gateway.DefaultConfig()
+	reloadCfg.ASR = asr.cfg
+	reloadCfg.ASR.IncompletePhrases = []string{"再来点"}
+	if err := asr.ReloadConfig(reloadCfg); err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
+	_, _ = asr.OnEvent(ctx, nil, gateway.NewEvent("kws", &kws))
+	mu.Lock()
+	transcript = "再来点"
+	mu.Unlock()
+	asr.processJob(ctx, asrJob{pcm: pcm, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06})
+	select {
+	case ev := <-gotCh:
+		t.Fatalf("expected custom incomplete phrase '再来点' held, got %+v", ev)
+	case <-time.After(50 * time.Millisecond):
+	}
+	mu.Lock()
+	transcript = "周杰伦"
+	mu.Unlock()
+	asr.processJob(ctx, asrJob{pcm: pcm, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06})
+	if ev := <-gotCh; ev.Text != "再来点周杰伦" {
+		t.Fatalf("expected custom incomplete phrase coalesced to '再来点周杰伦', got %q", ev.Text)
+	}
+
+	reloadCfg.ASR.IncompleteHoldMs = intPtr(0)
+	if err := asr.ReloadConfig(reloadCfg); err != nil {
+		t.Fatalf("ReloadConfig disable: %v", err)
+	}
+	_, _ = asr.OnEvent(ctx, nil, gateway.NewEvent("kws", &kws))
+	mu.Lock()
+	transcript = "播放这个"
+	mu.Unlock()
+	asr.processJob(ctx, asrJob{pcm: pcm, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06})
+	select {
+	case ev := <-gotCh:
+		if ev.Text != "播放这个" {
+			t.Fatalf("expected immediate '播放这个' when hold disabled, got %q", ev.Text)
+		}
+	default:
+		t.Fatal("expected incomplete_hold_ms=0 to dispatch immediately")
+	}
+}

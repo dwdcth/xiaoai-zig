@@ -123,9 +123,21 @@ type finishResult struct {
 
 type wakeWordRules struct {
 	echoSet            map[string]struct{}
+	incompleteSet      map[string]struct{}
 	wakePrefixTokens   []string
 	nearWakeUnits      []string
 	promptVerbPrefixes []string
+}
+
+type pendingIncompleteUtterance struct {
+	seq        uint64
+	text       string
+	speakerID  string
+	isFollowUp bool
+	sess       *device.Session
+	createdAt  time.Time
+	deadline   time.Time
+	timer      *time.Timer
 }
 
 func sortByRuneLenDesc(in []string) []string {
@@ -144,8 +156,16 @@ func compileWakeWordRules(cfg gateway.ASRConfig) wakeWordRules {
 			echoSet[core] = struct{}{}
 		}
 	}
+	incList := gateway.NormalizeWordList(cfg.IncompletePhrases, gateway.DefaultIncompletePhrases)
+	incSet := make(map[string]struct{}, len(incList))
+	for _, w := range incList {
+		if core := stripPunctAndSpace(w); core != "" {
+			incSet[core] = struct{}{}
+		}
+	}
 	return wakeWordRules{
 		echoSet:            echoSet,
+		incompleteSet:      incSet,
 		wakePrefixTokens:   sortByRuneLenDesc(gateway.NormalizeWordList(cfg.WakePrefixTokens, gateway.DefaultWakePrefixTokens)),
 		nearWakeUnits:      sortByRuneLenDesc(gateway.NormalizeWordList(cfg.NearWakePrefixes, gateway.DefaultNearWakePrefixes)),
 		promptVerbPrefixes: sortByRuneLenDesc(gateway.NormalizeWordList(cfg.PromptVerbPrefixes, gateway.DefaultPromptVerbPrefixes)),
@@ -193,10 +213,13 @@ type ASRSkill struct {
 	lastSess          *device.Session
 	suppressUntil   time.Time // wall-clock guard after wake prompt / KWS transition
 	lastWarmupAt    time.Time
-	carryBuf        []byte
-	carrySpeechMs   int
-	carryPeakRMS    float64
-	carryAt         time.Time
+	carryBuf          []byte
+	carrySpeechMs     int
+	carryPeakRMS      float64
+	carryAt           time.Time
+	activeJobs        int
+	nextPendingSeq    uint64
+	pendingIncomplete *pendingIncompleteUtterance
 
 	jobs   chan asrJob
 	ctx    context.Context
@@ -209,11 +232,9 @@ const (
 	warmupHTTPTimeout     = 2 * time.Second
 	kwsPlayingGrace       = 3500 * time.Millisecond
 	turn1CarryTTL         = 2 * time.Second
-	turn1CarryMinSpeechMs      = 100
-	turn1CarryMinPeakRMS       = 0.016
-	turn1CarryMaxBytes         = 51200 // 1.6s @ 16kHz S16LE
-	followUpMaxUtteranceDropMs = 7500
-	maxClarifyExtendsPerWake   = 1
+	turn1CarryMinSpeechMs = 100
+	turn1CarryMinPeakRMS  = 0.016
+	turn1CarryMaxBytes    = 51200 // 1.6s @ 16kHz S16LE
 )
 
 // NewASRSkill creates an ASRSkill. Pass a nil client to construct one with proxy and ResponseHeaderTimeout.
@@ -351,6 +372,7 @@ func (s *ASRSkill) ExtendWakeWindow() {
 func (s *ASRSkill) ExtendWakeWindowForClarify(isFollowUp bool) bool {
 	s.mu.RLock()
 	winSec := s.cfg.WakeWindowSec
+	maxClarify := s.cfg.EffectiveMaxClarifyExtends()
 	nowFn := s.nowFunc
 	s.mu.RUnlock()
 	now := time.Now()
@@ -358,7 +380,7 @@ func (s *ASRSkill) ExtendWakeWindowForClarify(isFollowUp bool) bool {
 		now = nowFn()
 	}
 	s.vadMu.Lock()
-	if s.suppressExtend || s.inFollowUp || isFollowUp || s.clarifyExtendUsed >= maxClarifyExtendsPerWake {
+	if s.suppressExtend || s.inFollowUp || isFollowUp || s.clarifyExtendUsed >= maxClarify {
 		s.closeWakeWindowLocked(now)
 		s.vadMu.Unlock()
 		log.Println("😴 [asr] wake window closed (clarify/fallback limit reached; waiting for wake word)")
@@ -383,6 +405,7 @@ func (s *ASRSkill) extendWakeWindowLocked(now time.Time, winSec int) {
 	s.peakRMS = 0
 	s.windowMaxRMS = 0
 	s.clearCarryLocked()
+	s.clearPendingIncompleteLocked()
 	until := now.Add(postTTSSuppressDuration)
 	if until.After(s.suppressUntil) {
 		s.suppressUntil = until
@@ -408,6 +431,7 @@ func (s *ASRSkill) closeWakeWindowLocked(now time.Time) bool {
 	s.peakRMS = 0
 	s.windowMaxRMS = 0
 	s.clearCarryLocked()
+	s.clearPendingIncompleteLocked()
 	until := now.Add(postTTSSuppressDuration)
 	if until.After(s.suppressUntil) {
 		s.suppressUntil = until
@@ -482,6 +506,9 @@ func (s *ASRSkill) Shutdown() error {
 	}
 	s.clearSuppress()
 	s.resetVAD()
+	s.vadMu.Lock()
+	s.clearPendingIncompleteLocked()
+	s.vadMu.Unlock()
 	return nil
 }
 
@@ -567,6 +594,7 @@ func (s *ASRSkill) OnEvent(_ context.Context, sess *device.Session, event gatewa
 		s.peakRMS = 0
 		s.windowMaxRMS = 0
 		s.clearCarryLocked()
+		s.clearPendingIncompleteLocked()
 		if effSuppressMs > 0 {
 			s.suppressUntil = now.Add(time.Duration(effSuppressMs) * time.Millisecond)
 		} else {
@@ -601,6 +629,7 @@ func (s *ASRSkill) Stop() {
 	s.vadMu.Lock()
 	s.lastKwsAt = time.Time{}
 	s.windowMaxRMS = 0
+	s.clearPendingIncompleteLocked()
 	s.vadMu.Unlock()
 }
 
@@ -630,6 +659,67 @@ func (s *ASRSkill) clearCarryLocked() {
 	s.carrySpeechMs = 0
 	s.carryPeakRMS = 0
 	s.carryAt = time.Time{}
+}
+
+func (s *ASRSkill) clearPendingIncompleteLocked() {
+	if s.pendingIncomplete != nil {
+		if s.pendingIncomplete.timer != nil {
+			s.pendingIncomplete.timer.Stop()
+		}
+		s.pendingIncomplete = nil
+	}
+}
+
+func (s *ASRSkill) takePendingIncompleteLocked() *pendingIncompleteUtterance {
+	p := s.pendingIncomplete
+	if p != nil {
+		if p.timer != nil {
+			p.timer.Stop()
+		}
+		s.pendingIncomplete = nil
+	}
+	return p
+}
+
+func (s *ASRSkill) onIncompleteHoldTimeout(seq uint64) {
+	now := s.now()
+	s.vadMu.Lock()
+	p := s.pendingIncomplete
+	if p == nil || p.seq != seq {
+		s.vadMu.Unlock()
+		return
+	}
+	// If the user already started speaking the continuation or an ASR job is still transcribing,
+	// defer flushing up to the safety deadline so we can coalesce instead of cutting them off.
+	if (s.inSpeech || s.activeJobs > 0 || len(s.jobs) > 0) && now.Before(p.deadline) {
+		p.timer = time.AfterFunc(200*time.Millisecond, func() {
+			s.onIncompleteHoldTimeout(seq)
+		})
+		s.vadMu.Unlock()
+		return
+	}
+	s.pendingIncomplete = nil
+	s.kwsUtteranceCount++
+	s.vadMu.Unlock()
+
+	waitedMs := now.Sub(p.createdAt).Milliseconds()
+	log.Printf("⏰ [asr] incomplete hold expired (%dms), dispatching %q (follow_up=%v)", waitedMs, p.text, p.isFollowUp)
+	s.mu.RLock()
+	dispatch := s.dispatch
+	baseCtx := s.ctx
+	s.mu.RUnlock()
+	if dispatch == nil {
+		return
+	}
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	} else if baseCtx.Err() != nil {
+		return
+	}
+	ev := buildASRInstructionEvent(p.text, p.speakerID, p.isFollowUp)
+	if err := dispatch(baseCtx, p.sess, ev); err != nil && baseCtx.Err() == nil {
+		log.Printf("⚠️ [asr] dispatch held instruction failed: %v", err)
+	}
 }
 
 func (s *ASRSkill) wakeRulesSnapshot() wakeWordRules {
@@ -680,12 +770,13 @@ func (s *ASRSkill) isHoldActiveLocked(cfg gateway.ASRConfig, rms float64) bool {
 }
 
 func (s *ASRSkill) maybeFinishUtteranceLocked(cfg gateway.ASRConfig, rms float64, now time.Time) finishResult {
-	// Fast-cut clear utterances (>=650ms) down to 480ms once energy drops back near floor,
-	// avoiding unnecessary waiting after the user finishes speaking.
+	// Optional fast-cut for clear utterances (>=650ms) once energy drops back near floor,
+	// configurable via fast_cut_silence_ms (0 disables fast-cut and strictly honors silence_ms).
 	effectiveSilenceMs := cfg.SilenceMs
-	if s.speechMs >= 650 && s.peakRMS >= cfg.RMSThreshold*2.2 && rms < math.Max(0.011, math.Min(0.015, s.peakRMS*0.18)) {
-		if 480 < effectiveSilenceMs {
-			effectiveSilenceMs = 480
+	if fastCutMs := cfg.EffectiveFastCutSilenceMs(); fastCutMs > 0 &&
+		s.speechMs >= 650 && s.peakRMS >= cfg.RMSThreshold*2.2 && rms < math.Max(0.011, math.Min(0.015, s.peakRMS*0.18)) {
+		if fastCutMs < effectiveSilenceMs {
+			effectiveSilenceMs = fastCutMs
 		}
 	}
 	if s.silenceMs < effectiveSilenceMs && s.totalMs < cfg.MaxUtteranceMs {
@@ -1019,6 +1110,17 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 }
 
 func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
+	s.vadMu.Lock()
+	s.activeJobs++
+	s.vadMu.Unlock()
+	defer func() {
+		s.vadMu.Lock()
+		if s.activeJobs > 0 {
+			s.activeJobs--
+		}
+		s.vadMu.Unlock()
+	}()
+
 	maxGain := asrMaxGainFirstTurn
 	if job.inFollowUp {
 		maxGain = asrMaxGainFollowUp
@@ -1049,6 +1151,7 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 	s.vadMu.Unlock()
 	effectiveFollowUp := job.inFollowUp || (uttCount >= 1 && !hasWake)
 
+	dropMs := job.cfg.EffectiveFollowUpMaxUtteranceDropMs()
 	if !effectiveFollowUp {
 		if isWakeOrPromptEchoWithRules(text, rules) {
 			log.Printf("🔇 [asr] ignored wake/prompt echo (%dms audio -> %dms, rms=%.3f, gain=%.1fx) %q", durMs, elapsedMs, job.peakRMS, gain, text)
@@ -1061,7 +1164,7 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 				return
 			}
 		}
-	} else if (job.hitMaxUtterance || durMs >= followUpMaxUtteranceDropMs) && !hasWake {
+	} else if dropMs > 0 && (job.hitMaxUtterance || durMs >= dropMs) && !hasWake {
 		log.Printf("🔇 [asr] dropped follow-up max-utterance chatter (%dms audio -> %dms, rms=%.3f, gain=%.1fx, hit_max=%v, utt=%d) %q; closing wake window", durMs, elapsedMs, job.peakRMS, gain, job.hitMaxUtterance, uttCount, text)
 		s.CloseWakeWindow()
 		if job.sess != nil {
@@ -1084,6 +1187,66 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 		log.Printf("🔇 [asr] filtered follow-up noise (%dms audio -> %dms, rms=%.3f, gain=%.1fx) %q", durMs, elapsedMs, job.peakRMS, gain, text)
 		return
 	}
+
+	speakerID := firstNonEmptyStr(job.speakerID, job.cfg.SpeakerID)
+
+	// Coalesce with any pending incomplete utterance held earlier (e.g. "播放这个" + "《西游记》的故事。").
+	s.vadMu.Lock()
+	prev := s.takePendingIncompleteLocked()
+	s.vadMu.Unlock()
+	merged := false
+	if prev != nil {
+		merged = true
+		effectiveFollowUp = prev.isFollowUp
+		if speakerID == "" {
+			speakerID = prev.speakerID
+		}
+		if isCancelOrResetContinuation(text, ctrlFn) || startsWithFreshCommand(text, rules) {
+			log.Printf("🔄 [asr] replaced pending incomplete %q with %q", prev.text, text)
+		} else {
+			combined := joinIncompleteUtterance(prev.text, text)
+			log.Printf("🔗 [asr] coalesced incomplete utterance %q + %q -> %q", prev.text, text, combined)
+			text = combined
+		}
+	}
+
+	// If this is a dangling/incomplete command fragment (e.g. "播放这个", "帮我放", "我想听"),
+	// hold it briefly so a thinking pause doesn't split the user's command in half.
+	holdMs := job.cfg.EffectiveIncompleteHoldMs()
+	if !merged && holdMs > 0 && !job.hitMaxUtterance && !isExemptControlText(text, ctrlFn) && isIncompleteUtteranceWithRules(text, rules) {
+		now := s.now()
+		holdDur := time.Duration(holdMs) * time.Millisecond
+		maxWaitMs := holdMs + job.cfg.MaxUtteranceMs + 2000
+		if maxWaitMs < holdMs+4000 {
+			maxWaitMs = holdMs + 4000
+		}
+		s.vadMu.Lock()
+		s.nextPendingSeq++
+		seq := s.nextPendingSeq
+		if job.cfg.WakeWindowSec > 0 {
+			minWakeUntil := now.Add(holdDur + 3*time.Second)
+			if minWakeUntil.After(s.wakeUntil) {
+				s.wakeUntil = minWakeUntil
+			}
+		}
+		p := &pendingIncompleteUtterance{
+			seq:        seq,
+			text:       text,
+			speakerID:  speakerID,
+			isFollowUp: effectiveFollowUp,
+			sess:       job.sess,
+			createdAt:  now,
+			deadline:   now.Add(time.Duration(maxWaitMs) * time.Millisecond),
+		}
+		p.timer = time.AfterFunc(holdDur, func() {
+			s.onIncompleteHoldTimeout(seq)
+		})
+		s.pendingIncomplete = p
+		s.vadMu.Unlock()
+		log.Printf("⏳ [asr] holding incomplete utterance %q for %dms waiting continuation (follow_up=%v)", text, holdMs, effectiveFollowUp)
+		return
+	}
+
 	s.vadMu.Lock()
 	s.kwsUtteranceCount++
 	s.vadMu.Unlock()
@@ -1095,7 +1258,6 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 	if dispatch == nil {
 		return
 	}
-	speakerID := firstNonEmptyStr(job.speakerID, job.cfg.SpeakerID)
 	ev := buildASRInstructionEvent(text, speakerID, effectiveFollowUp)
 	if err := dispatch(ctx, job.sess, ev); err != nil && ctx.Err() == nil {
 		log.Printf("⚠️ [asr] dispatch instruction failed: %v", err)
@@ -1256,6 +1418,105 @@ func containsWakeWord(text string, rules wakeWordRules) bool {
 		}
 	}
 	return false
+}
+
+var (
+	incompleteCompleteExceptions = map[string]struct{}{
+		"换一首": {}, "换一个": {}, "换首歌": {}, "再来一首": {}, "播下一首": {}, "下一首": {}, "上一首": {},
+	}
+	incompleteLeadVerbs = []string{
+		"帮我播放", "给我播放", "帮我放", "帮我播", "给我放", "给我播", "我想听", "我要听",
+		"帮我查", "给我讲", "播放", "来一首", "来个", "切到", "切换到", "换成", "换到",
+		"打开", "放", "播", "听", "查", "讲",
+	}
+	incompleteDanglingTails = []string{
+		"这个", "那个", "一下", "一个", "一首", "这", "那", "首", "个", "嗯", "呃", "啊",
+	}
+	freshCommandPrefixes = []string{
+		"帮我播放", "给我播放", "帮我放", "帮我播", "给我放", "给我播",
+		"我想听", "我要听", "帮我查", "给我讲", "播放", "来一首", "来个",
+		"切到", "切换到", "换成", "换到", "打开",
+	}
+)
+
+// isIncompleteUtteranceWithRules reports whether text looks like an unfinished command fragment
+// (e.g. "播放这个", "帮我放", "我想听") that should wait briefly for the user's continuation.
+func isIncompleteUtteranceWithRules(text string, rules wakeWordRules) bool {
+	core := stripPunctAndSpace(text)
+	if core == "" {
+		return false
+	}
+	if _, complete := incompleteCompleteExceptions[core]; complete {
+		return false
+	}
+	if _, hit := rules.incompleteSet[core]; hit {
+		return true
+	}
+	if utf8.RuneCountInString(core) > 8 {
+		return false
+	}
+	// Strip optional polite lead "请" / "你" / "给我" / "帮我"
+	trimmed := core
+	for _, lead := range []string{"请你", "请", "你"} {
+		if strings.HasPrefix(trimmed, lead) && len(trimmed) > len(lead) {
+			trimmed = trimmed[len(lead):]
+			break
+		}
+	}
+	if _, hit := rules.incompleteSet[trimmed]; hit {
+		return true
+	}
+	hasVerb := false
+	for _, v := range incompleteLeadVerbs {
+		if strings.HasPrefix(trimmed, v) {
+			hasVerb = true
+			break
+		}
+	}
+	if !hasVerb {
+		return false
+	}
+	for _, tail := range incompleteDanglingTails {
+		if strings.HasSuffix(trimmed, tail) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCancelOrResetContinuation(text string, ctrlFn func(string) bool) bool {
+	if isExemptControlText(text, ctrlFn) {
+		return true
+	}
+	switch stripPunctAndSpace(text) {
+	case "算了", "不用了", "取消", "没事", "没事了":
+		return true
+	}
+	return false
+}
+
+func startsWithFreshCommand(text string, rules wakeWordRules) bool {
+	core := stripPunctAndSpace(text)
+	if core == "" {
+		return false
+	}
+	for _, p := range freshCommandPrefixes {
+		if strings.HasPrefix(core, p) && len(core) > len(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func joinIncompleteUtterance(prefix, cont string) string {
+	left := strings.TrimRightFunc(strings.TrimSpace(prefix), func(r rune) bool {
+		return unicode.IsSpace(r) || r == '。' || r == '，' || r == ',' || r == '！' || r == '!' || r == '？' || r == '?' || r == '.' || r == '…' || r == '、'
+	})
+	right := strings.TrimSpace(cont)
+	if left == "" {
+		return right
+	}
+	return left + right
 }
 
 func pcmRMS(pcm []byte) float64 {

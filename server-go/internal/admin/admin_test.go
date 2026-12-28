@@ -332,3 +332,108 @@ func TestAdminSameOriginCSRFGuard(t *testing.T) {
 		t.Fatalf("expected 200 for Origin-less PUT, got %d greeting=%q", cliResp.StatusCode, cfgMgr.Config().Greeting)
 	}
 }
+
+func TestAdminASRTuningHotReloadPersistenceAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	initialYAML := "server:\n  host: 127.0.0.1\n  port: 4399\ngreeting: keep-me\nasr:\n  enabled: true\n  silence_ms: 680\n"
+	if err := os.WriteFile(cfgPath, []byte(initialYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := gateway.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr := gateway.NewConfigManager(cfgPath, cfg)
+	adm := NewServer(Dependencies{ConfigManager: cfgMgr})
+	ts := httptest.NewServer(adm)
+	defer ts.Close()
+
+	// 1. UI HTML includes the new VAD / anti-cut controls.
+	pageResp, err := http.Get(ts.URL + "/admin/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var htmlBuf bytes.Buffer
+	_, _ = htmlBuf.ReadFrom(pageResp.Body)
+	_ = pageResp.Body.Close()
+	for _, needle := range []string{"asrSilenceMs", "asrFastCutMs", "asrIncompleteHoldMs", "asrIncompletePhrases", "saveAsrTuningBtn"} {
+		if !strings.Contains(htmlBuf.String(), needle) {
+			t.Fatalf("expected admin HTML to contain %q", needle)
+		}
+	}
+
+	// 2. GET /admin/api/config exposes resolved asr_tuning and incomplete_phrases defaults.
+	getResp, err := http.Get(ts.URL + "/admin/api/config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var getData struct {
+		ASRTuning         asrTuningJSON `json:"asr_tuning"`
+		IncompletePhrases []string      `json:"incomplete_phrases"`
+	}
+	_ = json.NewDecoder(getResp.Body).Decode(&getData)
+	_ = getResp.Body.Close()
+	if getData.ASRTuning.SilenceMs != 680 || getData.ASRTuning.FastCutSilenceMs != gateway.DefaultFastCutSilenceMs ||
+		getData.ASRTuning.IncompleteHoldMs != gateway.DefaultIncompleteHoldMs || len(getData.IncompletePhrases) == 0 {
+		t.Fatalf("unexpected initial asr_tuning/incomplete_phrases: %+v / len=%d", getData.ASRTuning, len(getData.IncompletePhrases))
+	}
+
+	// 3. Invalid out-of-range tuning rejected with 400 and does not mutate config.
+	badPatch, _ := json.Marshal(map[string]any{
+		"asr_tuning": map[string]any{"silence_ms": 50},
+	})
+	badReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/admin/api/config", bytes.NewReader(badPatch))
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest || cfgMgr.Config().ASR.SilenceMs != 680 {
+		t.Fatalf("expected 400 and unchanged silence_ms=680, got code=%d silence=%d", badResp.StatusCode, cfgMgr.Config().ASR.SilenceMs)
+	}
+
+	// 4. Valid tuning patch (including explicit 0 to disable fast-cut) persists to YAML & survives reload.
+	patchBody, _ := json.Marshal(map[string]any{
+		"asr_tuning": map[string]any{
+			"silence_ms":                     1050,
+			"fast_cut_silence_ms":            0,
+			"incomplete_hold_ms":             1800,
+			"rms_threshold":                  0.014,
+			"min_speech_ms":                  220,
+			"max_utterance_ms":               9000,
+			"pre_roll_ms":                    300,
+			"wake_window_sec":                10,
+			"kws_suppress_ms":                100,
+			"barge_in_enabled":               true,
+			"barge_in_rms_threshold":         0.07,
+			"barge_in_min_speech_ms":         300,
+			"follow_up_max_utterance_drop_ms": 7500,
+			"max_clarify_extends":            2,
+		},
+		"incomplete_phrases": []string{"播放这个", "帮我放", "再来点"},
+	})
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/admin/api/config", bytes.NewReader(patchBody))
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on valid asr_tuning patch, got %d", putResp.StatusCode)
+	}
+
+	// Reload from disk to verify explicit 0 and unrelated keys survived intact.
+	reloaded, err := gateway.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig after patch: %v", err)
+	}
+	if reloaded.Greeting != "keep-me" {
+		t.Fatalf("patch clobbered unrelated greeting: %q", reloaded.Greeting)
+	}
+	if reloaded.ASR.SilenceMs != 1050 || reloaded.ASR.EffectiveFastCutSilenceMs() != 0 ||
+		reloaded.ASR.EffectiveIncompleteHoldMs() != 1800 || reloaded.ASR.EffectiveMaxClarifyExtends() != 2 ||
+		!reloaded.ASR.BargeInEnabled || strings.Join(reloaded.ASR.IncompletePhrases, ",") != "播放这个,帮我放,再来点" {
+		t.Fatalf("unexpected reloaded ASR config: %+v", reloaded.ASR)
+	}
+}

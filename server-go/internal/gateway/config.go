@@ -121,24 +121,36 @@ type ASRConfig struct {
 	Language        string  `yaml:"language" json:"language"`
 	TimeoutSec      int     `yaml:"timeout_sec" json:"timeout_sec"`
 	AutoStartRecord bool    `yaml:"auto_start_record" json:"auto_start_record"`
-	RMSThreshold    float64 `yaml:"rms_threshold" json:"rms_threshold"`
-	SilenceMs       int     `yaml:"silence_ms" json:"silence_ms"`
-	MinSpeechMs     int     `yaml:"min_speech_ms" json:"min_speech_ms"`
-	MaxUtteranceMs  int     `yaml:"max_utterance_ms" json:"max_utterance_ms"`
-	PreRollMs           int     `yaml:"pre_roll_ms" json:"pre_roll_ms"`
-	SampleRate          int     `yaml:"sample_rate" json:"sample_rate"`
-	SpeakerID           string  `yaml:"speaker_id,omitempty" json:"speaker_id,omitempty"`
-	WakeWindowSec       int     `yaml:"wake_window_sec" json:"wake_window_sec"`
-	KwsSuppressMs       int     `yaml:"kws_suppress_ms" json:"kws_suppress_ms"`
-	BargeInEnabled             bool    `yaml:"barge_in_enabled" json:"barge_in_enabled"`
+	RMSThreshold               float64  `yaml:"rms_threshold" json:"rms_threshold"`
+	SilenceMs                  int      `yaml:"silence_ms" json:"silence_ms"`
+	FastCutSilenceMs           *int     `yaml:"fast_cut_silence_ms,omitempty" json:"fast_cut_silence_ms,omitempty"`
+	MinSpeechMs                int      `yaml:"min_speech_ms" json:"min_speech_ms"`
+	MaxUtteranceMs             int      `yaml:"max_utterance_ms" json:"max_utterance_ms"`
+	PreRollMs                  int      `yaml:"pre_roll_ms" json:"pre_roll_ms"`
+	SampleRate                 int      `yaml:"sample_rate" json:"sample_rate"`
+	SpeakerID                  string   `yaml:"speaker_id,omitempty" json:"speaker_id,omitempty"`
+	WakeWindowSec              int      `yaml:"wake_window_sec" json:"wake_window_sec"`
+	KwsSuppressMs              int      `yaml:"kws_suppress_ms" json:"kws_suppress_ms"`
+	BargeInEnabled             bool     `yaml:"barge_in_enabled" json:"barge_in_enabled"`
 	BargeInRMSThreshold        float64  `yaml:"barge_in_rms_threshold" json:"barge_in_rms_threshold"`
 	BargeInMinSpeechMs         int      `yaml:"barge_in_min_speech_ms" json:"barge_in_min_speech_ms"`
+	IncompleteHoldMs           *int     `yaml:"incomplete_hold_ms,omitempty" json:"incomplete_hold_ms,omitempty"`
+	FollowUpMaxUtteranceDropMs *int     `yaml:"follow_up_max_utterance_drop_ms,omitempty" json:"follow_up_max_utterance_drop_ms,omitempty"`
+	MaxClarifyExtends          *int     `yaml:"max_clarify_extends,omitempty" json:"max_clarify_extends,omitempty"`
 	IgnoreFirmwareInstructions *bool    `yaml:"ignore_firmware_instructions,omitempty" json:"ignore_firmware_instructions,omitempty"`
 	WakePromptEchoes           []string `yaml:"wake_prompt_echoes,omitempty" json:"wake_prompt_echoes"`
 	WakePrefixTokens           []string `yaml:"wake_prefix_tokens,omitempty" json:"wake_prefix_tokens"`
 	NearWakePrefixes           []string `yaml:"near_wake_prefixes,omitempty" json:"near_wake_prefixes"`
 	PromptVerbPrefixes         []string `yaml:"prompt_verb_prefixes,omitempty" json:"prompt_verb_prefixes"`
+	IncompletePhrases          []string `yaml:"incomplete_phrases,omitempty" json:"incomplete_phrases"`
 }
+
+const (
+	DefaultFastCutSilenceMs           = 480
+	DefaultIncompleteHoldMs           = 1800
+	DefaultFollowUpMaxUtteranceDropMs = 7500
+	DefaultMaxClarifyExtends          = 1
+)
 
 var (
 	// DefaultWakePromptEchoes are standalone prompt/wake echoes discarded on turn 1.
@@ -149,6 +161,20 @@ var (
 	DefaultNearWakePrefixes = []string{"小智", "小子", "小车", "小治", "小志", "小知", "小爱"}
 	// DefaultPromptVerbPrefixes are command/query verb prefixes allowed after a near-homophone wake or prompt echo.
 	DefaultPromptVerbPrefixes = []string{"播放", "放", "暂停", "继续", "停止", "打开", "关闭", "查", "讲", "听", "来一首", "来个", "我想听", "帮我播", "帮我放", "下一首", "上一首"}
+	// DefaultIncompletePhrases are dangling command/demonstrative fragments held briefly to coalesce with the user's continuation.
+	DefaultIncompletePhrases = []string{
+		"播放", "放", "播", "听",
+		"播放这个", "播放那个", "放这个", "放那个", "播这个", "播那个", "听这个", "听那个",
+		"播放一个", "播放个", "放一个", "放个", "播一个", "播个", "放一首",
+		"帮我放", "帮我播", "帮我播放", "帮我放这个", "帮我放那个", "帮我播这个", "帮我播那个", "帮我播放这个", "帮我播放那个",
+		"给我放", "给我播", "给我播放", "给我放这个", "给我放那个",
+		"我想听", "我要听", "我想听这个", "我想听那个", "我想听一首", "我想听一个",
+		"来一首", "来首", "来个", "来一个",
+		"切到", "切换到", "换成", "换到", "打开",
+		"帮我查", "帮我查一下", "查一下", "搜一下", "找一下",
+		"讲个", "讲一个", "讲一下", "给我讲个", "给我讲一个",
+		"定个", "定一个", "提醒我", "把这个", "把那个",
+	}
 )
 
 // NormalizeWordList trims entries, drops blanks, deduplicates preserving order, and falls back to def when empty.
@@ -172,12 +198,57 @@ func NormalizeWordList(in, def []string) []string {
 	return out
 }
 
-// ApplyWakeWordDefaults fills any empty wake/prefix tolerance lists with package defaults.
+// ApplyWakeWordDefaults fills any empty wake/prefix/incomplete tolerance lists with package defaults.
 func (c *ASRConfig) ApplyWakeWordDefaults() {
 	c.WakePromptEchoes = NormalizeWordList(c.WakePromptEchoes, DefaultWakePromptEchoes)
 	c.WakePrefixTokens = NormalizeWordList(c.WakePrefixTokens, DefaultWakePrefixTokens)
 	c.NearWakePrefixes = NormalizeWordList(c.NearWakePrefixes, DefaultNearWakePrefixes)
 	c.PromptVerbPrefixes = NormalizeWordList(c.PromptVerbPrefixes, DefaultPromptVerbPrefixes)
+	c.IncompletePhrases = NormalizeWordList(c.IncompletePhrases, DefaultIncompletePhrases)
+}
+
+// EffectiveFastCutSilenceMs returns the active fast-cut silence threshold in ms (0 disables fast-cut).
+func (c ASRConfig) EffectiveFastCutSilenceMs() int {
+	if c.FastCutSilenceMs != nil {
+		if *c.FastCutSilenceMs <= 0 {
+			return 0
+		}
+		return *c.FastCutSilenceMs
+	}
+	return DefaultFastCutSilenceMs
+}
+
+// EffectiveIncompleteHoldMs returns how long obviously incomplete utterances wait for continuation (0 disables).
+func (c ASRConfig) EffectiveIncompleteHoldMs() int {
+	if c.IncompleteHoldMs != nil {
+		if *c.IncompleteHoldMs <= 0 {
+			return 0
+		}
+		return *c.IncompleteHoldMs
+	}
+	return DefaultIncompleteHoldMs
+}
+
+// EffectiveFollowUpMaxUtteranceDropMs returns the follow-up max-utterance chatter drop threshold in ms (0 disables).
+func (c ASRConfig) EffectiveFollowUpMaxUtteranceDropMs() int {
+	if c.FollowUpMaxUtteranceDropMs != nil {
+		if *c.FollowUpMaxUtteranceDropMs <= 0 {
+			return 0
+		}
+		return *c.FollowUpMaxUtteranceDropMs
+	}
+	return DefaultFollowUpMaxUtteranceDropMs
+}
+
+// EffectiveMaxClarifyExtends returns the max clarifying/fallback wake-window extensions allowed per kws wake.
+func (c ASRConfig) EffectiveMaxClarifyExtends() int {
+	if c.MaxClarifyExtends != nil {
+		if *c.MaxClarifyExtends < 0 {
+			return 0
+		}
+		return *c.MaxClarifyExtends
+	}
+	return DefaultMaxClarifyExtends
 }
 
 // ShouldIgnoreFirmwareInstructions reports whether non-"asr" firmware instruction.log events
@@ -313,6 +384,7 @@ func DefaultConfig() *Config {
 			WakePrefixTokens:    append([]string(nil), DefaultWakePrefixTokens...),
 			NearWakePrefixes:    append([]string(nil), DefaultNearWakePrefixes...),
 			PromptVerbPrefixes:  append([]string(nil), DefaultPromptVerbPrefixes...),
+			IncompletePhrases:   append([]string(nil), DefaultIncompletePhrases...),
 		},
 		TTS: TTSConfig{
 			Enabled:    false,

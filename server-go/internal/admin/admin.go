@@ -184,6 +184,155 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+type asrTuningJSON struct {
+	RMSThreshold               float64 `json:"rms_threshold"`
+	SilenceMs                  int     `json:"silence_ms"`
+	FastCutSilenceMs           int     `json:"fast_cut_silence_ms"`
+	MinSpeechMs                int     `json:"min_speech_ms"`
+	MaxUtteranceMs             int     `json:"max_utterance_ms"`
+	PreRollMs                  int     `json:"pre_roll_ms"`
+	WakeWindowSec              int     `json:"wake_window_sec"`
+	KwsSuppressMs              int     `json:"kws_suppress_ms"`
+	BargeInEnabled             bool    `json:"barge_in_enabled"`
+	BargeInRMSThreshold        float64 `json:"barge_in_rms_threshold"`
+	BargeInMinSpeechMs         int     `json:"barge_in_min_speech_ms"`
+	IncompleteHoldMs           int     `json:"incomplete_hold_ms"`
+	FollowUpMaxUtteranceDropMs int     `json:"follow_up_max_utterance_drop_ms"`
+	MaxClarifyExtends          int     `json:"max_clarify_extends"`
+}
+
+type asrTuningPatch struct {
+	RMSThreshold               *float64 `json:"rms_threshold,omitempty"`
+	SilenceMs                  *int     `json:"silence_ms,omitempty"`
+	FastCutSilenceMs           *int     `json:"fast_cut_silence_ms,omitempty"`
+	MinSpeechMs                *int     `json:"min_speech_ms,omitempty"`
+	MaxUtteranceMs             *int     `json:"max_utterance_ms,omitempty"`
+	PreRollMs                  *int     `json:"pre_roll_ms,omitempty"`
+	WakeWindowSec              *int     `json:"wake_window_sec,omitempty"`
+	KwsSuppressMs              *int     `json:"kws_suppress_ms,omitempty"`
+	BargeInEnabled             *bool    `json:"barge_in_enabled,omitempty"`
+	BargeInRMSThreshold        *float64 `json:"barge_in_rms_threshold,omitempty"`
+	BargeInMinSpeechMs         *int     `json:"barge_in_min_speech_ms,omitempty"`
+	IncompleteHoldMs           *int     `json:"incomplete_hold_ms,omitempty"`
+	FollowUpMaxUtteranceDropMs *int     `json:"follow_up_max_utterance_drop_ms,omitempty"`
+	MaxClarifyExtends          *int     `json:"max_clarify_extends,omitempty"`
+}
+
+func asrTuningFromConfig(cfg *gateway.Config) asrTuningJSON {
+	var asr gateway.ASRConfig
+	if cfg != nil {
+		asr = cfg.ASR
+	}
+	return asrTuningJSON{
+		RMSThreshold:               asr.RMSThreshold,
+		SilenceMs:                  asr.SilenceMs,
+		FastCutSilenceMs:           asr.EffectiveFastCutSilenceMs(),
+		MinSpeechMs:                asr.MinSpeechMs,
+		MaxUtteranceMs:             asr.MaxUtteranceMs,
+		PreRollMs:                  asr.PreRollMs,
+		WakeWindowSec:              asr.WakeWindowSec,
+		KwsSuppressMs:              asr.KwsSuppressMs,
+		BargeInEnabled:             asr.BargeInEnabled,
+		BargeInRMSThreshold:        asr.BargeInRMSThreshold,
+		BargeInMinSpeechMs:         asr.BargeInMinSpeechMs,
+		IncompleteHoldMs:           asr.EffectiveIncompleteHoldMs(),
+		FollowUpMaxUtteranceDropMs: asr.EffectiveFollowUpMaxUtteranceDropMs(),
+		MaxClarifyExtends:          asr.EffectiveMaxClarifyExtends(),
+	}
+}
+
+func applyASRTuningPatch(asr *gateway.ASRConfig, p *asrTuningPatch) error {
+	if p == nil {
+		return nil
+	}
+	if p.RMSThreshold != nil {
+		if *p.RMSThreshold < 0.001 || *p.RMSThreshold > 0.5 {
+			return fmt.Errorf("rms_threshold 须在 0.001 ~ 0.5 之间")
+		}
+		asr.RMSThreshold = *p.RMSThreshold
+	}
+	if p.SilenceMs != nil {
+		if *p.SilenceMs < 200 || *p.SilenceMs > 4000 {
+			return fmt.Errorf("silence_ms 须在 200 ~ 4000 ms 之间")
+		}
+		asr.SilenceMs = *p.SilenceMs
+	}
+	if p.FastCutSilenceMs != nil {
+		if *p.FastCutSilenceMs < 0 || *p.FastCutSilenceMs > 4000 {
+			return fmt.Errorf("fast_cut_silence_ms 须在 0 ~ 4000 ms 之间（0 表示禁用）")
+		}
+		v := *p.FastCutSilenceMs
+		asr.FastCutSilenceMs = &v
+	}
+	if p.MinSpeechMs != nil {
+		if *p.MinSpeechMs < 80 || *p.MinSpeechMs > 2000 {
+			return fmt.Errorf("min_speech_ms 须在 80 ~ 2000 ms 之间")
+		}
+		asr.MinSpeechMs = *p.MinSpeechMs
+	}
+	if p.MaxUtteranceMs != nil {
+		if *p.MaxUtteranceMs < 2000 || *p.MaxUtteranceMs > 30000 {
+			return fmt.Errorf("max_utterance_ms 须在 2000 ~ 30000 ms 之间")
+		}
+		asr.MaxUtteranceMs = *p.MaxUtteranceMs
+	}
+	if p.PreRollMs != nil {
+		if *p.PreRollMs < 0 || *p.PreRollMs > 1500 {
+			return fmt.Errorf("pre_roll_ms 须在 0 ~ 1500 ms 之间")
+		}
+		asr.PreRollMs = *p.PreRollMs
+	}
+	if p.WakeWindowSec != nil {
+		if *p.WakeWindowSec < 0 || *p.WakeWindowSec > 60 {
+			return fmt.Errorf("wake_window_sec 须在 0 ~ 60 秒之间")
+		}
+		asr.WakeWindowSec = *p.WakeWindowSec
+	}
+	if p.KwsSuppressMs != nil {
+		if *p.KwsSuppressMs < 0 || *p.KwsSuppressMs > 3000 {
+			return fmt.Errorf("kws_suppress_ms 须在 0 ~ 3000 ms 之间")
+		}
+		asr.KwsSuppressMs = *p.KwsSuppressMs
+	}
+	if p.BargeInEnabled != nil {
+		asr.BargeInEnabled = *p.BargeInEnabled
+	}
+	if p.BargeInRMSThreshold != nil {
+		if *p.BargeInRMSThreshold < 0.005 || *p.BargeInRMSThreshold > 0.5 {
+			return fmt.Errorf("barge_in_rms_threshold 须在 0.005 ~ 0.5 之间")
+		}
+		asr.BargeInRMSThreshold = *p.BargeInRMSThreshold
+	}
+	if p.BargeInMinSpeechMs != nil {
+		if *p.BargeInMinSpeechMs < 80 || *p.BargeInMinSpeechMs > 2000 {
+			return fmt.Errorf("barge_in_min_speech_ms 须在 80 ~ 2000 ms 之间")
+		}
+		asr.BargeInMinSpeechMs = *p.BargeInMinSpeechMs
+	}
+	if p.IncompleteHoldMs != nil {
+		if *p.IncompleteHoldMs < 0 || *p.IncompleteHoldMs > 5000 {
+			return fmt.Errorf("incomplete_hold_ms 须在 0 ~ 5000 ms 之间（0 表示禁用）")
+		}
+		v := *p.IncompleteHoldMs
+		asr.IncompleteHoldMs = &v
+	}
+	if p.FollowUpMaxUtteranceDropMs != nil {
+		if *p.FollowUpMaxUtteranceDropMs < 0 || *p.FollowUpMaxUtteranceDropMs > 30000 {
+			return fmt.Errorf("follow_up_max_utterance_drop_ms 须在 0 ~ 30000 ms 之间（0 表示禁用）")
+		}
+		v := *p.FollowUpMaxUtteranceDropMs
+		asr.FollowUpMaxUtteranceDropMs = &v
+	}
+	if p.MaxClarifyExtends != nil {
+		if *p.MaxClarifyExtends < 0 || *p.MaxClarifyExtends > 5 {
+			return fmt.Errorf("max_clarify_extends 须在 0 ~ 5 之间")
+		}
+		v := *p.MaxClarifyExtends
+		asr.MaxClarifyExtends = &v
+	}
+	return nil
+}
+
 func asrWakeFields(cfg *gateway.Config) map[string][]string {
 	var asr gateway.ASRConfig
 	if cfg != nil {
@@ -195,10 +344,11 @@ func asrWakeFields(cfg *gateway.Config) map[string][]string {
 		"wake_prefix_tokens":   asr.WakePrefixTokens,
 		"near_wake_prefixes":   asr.NearWakePrefixes,
 		"prompt_verb_prefixes": asr.PromptVerbPrefixes,
+		"incomplete_phrases":   asr.IncompletePhrases,
 	}
 }
 
-func patchASRWakeWordsYAML(raw []byte, asr gateway.ASRConfig) ([]byte, error) {
+func patchASRYAML(raw []byte, asr gateway.ASRConfig, patchWakeWords, patchIncomplete bool, tuning *asrTuningPatch) ([]byte, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return nil, err
@@ -243,10 +393,68 @@ func patchASRWakeWordsYAML(raw []byte, asr gateway.ASRConfig) ([]byte, error) {
 		}
 		return n
 	}
-	setMapVal(asrNode, "wake_prompt_echoes", makeSeq(asr.WakePromptEchoes))
-	setMapVal(asrNode, "wake_prefix_tokens", makeSeq(asr.WakePrefixTokens))
-	setMapVal(asrNode, "near_wake_prefixes", makeSeq(asr.NearWakePrefixes))
-	setMapVal(asrNode, "prompt_verb_prefixes", makeSeq(asr.PromptVerbPrefixes))
+	makeInt := func(v int) *yaml.Node {
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.Itoa(v)}
+	}
+	makeFloat := func(v float64) *yaml.Node {
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!float", Value: strconv.FormatFloat(v, 'f', -1, 64)}
+	}
+	makeBool := func(v bool) *yaml.Node {
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: strconv.FormatBool(v)}
+	}
+	if patchWakeWords {
+		setMapVal(asrNode, "wake_prompt_echoes", makeSeq(asr.WakePromptEchoes))
+		setMapVal(asrNode, "wake_prefix_tokens", makeSeq(asr.WakePrefixTokens))
+		setMapVal(asrNode, "near_wake_prefixes", makeSeq(asr.NearWakePrefixes))
+		setMapVal(asrNode, "prompt_verb_prefixes", makeSeq(asr.PromptVerbPrefixes))
+	}
+	if patchIncomplete {
+		setMapVal(asrNode, "incomplete_phrases", makeSeq(asr.IncompletePhrases))
+	}
+	if tuning != nil {
+		if tuning.RMSThreshold != nil {
+			setMapVal(asrNode, "rms_threshold", makeFloat(asr.RMSThreshold))
+		}
+		if tuning.SilenceMs != nil {
+			setMapVal(asrNode, "silence_ms", makeInt(asr.SilenceMs))
+		}
+		if tuning.FastCutSilenceMs != nil {
+			setMapVal(asrNode, "fast_cut_silence_ms", makeInt(asr.EffectiveFastCutSilenceMs()))
+		}
+		if tuning.MinSpeechMs != nil {
+			setMapVal(asrNode, "min_speech_ms", makeInt(asr.MinSpeechMs))
+		}
+		if tuning.MaxUtteranceMs != nil {
+			setMapVal(asrNode, "max_utterance_ms", makeInt(asr.MaxUtteranceMs))
+		}
+		if tuning.PreRollMs != nil {
+			setMapVal(asrNode, "pre_roll_ms", makeInt(asr.PreRollMs))
+		}
+		if tuning.WakeWindowSec != nil {
+			setMapVal(asrNode, "wake_window_sec", makeInt(asr.WakeWindowSec))
+		}
+		if tuning.KwsSuppressMs != nil {
+			setMapVal(asrNode, "kws_suppress_ms", makeInt(asr.KwsSuppressMs))
+		}
+		if tuning.BargeInEnabled != nil {
+			setMapVal(asrNode, "barge_in_enabled", makeBool(asr.BargeInEnabled))
+		}
+		if tuning.BargeInRMSThreshold != nil {
+			setMapVal(asrNode, "barge_in_rms_threshold", makeFloat(asr.BargeInRMSThreshold))
+		}
+		if tuning.BargeInMinSpeechMs != nil {
+			setMapVal(asrNode, "barge_in_min_speech_ms", makeInt(asr.BargeInMinSpeechMs))
+		}
+		if tuning.IncompleteHoldMs != nil {
+			setMapVal(asrNode, "incomplete_hold_ms", makeInt(asr.EffectiveIncompleteHoldMs()))
+		}
+		if tuning.FollowUpMaxUtteranceDropMs != nil {
+			setMapVal(asrNode, "follow_up_max_utterance_drop_ms", makeInt(asr.EffectiveFollowUpMaxUtteranceDropMs()))
+		}
+		if tuning.MaxClarifyExtends != nil {
+			setMapVal(asrNode, "max_clarify_extends", makeInt(asr.EffectiveMaxClarifyExtends()))
+		}
+	}
 	return yaml.Marshal(&doc)
 }
 
@@ -272,15 +480,18 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 		}
 		content = string(data)
 	}
-	wf := asrWakeFields(s.deps.ConfigManager.Config())
+	curCfg := s.deps.ConfigManager.Config()
+	wf := asrWakeFields(curCfg)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"path":                 path,
 		"content":              content,
 		"message":              "配置已读取",
+		"asr_tuning":           asrTuningFromConfig(curCfg),
 		"wake_prompt_echoes":   wf["wake_prompt_echoes"],
 		"wake_prefix_tokens":   wf["wake_prefix_tokens"],
 		"near_wake_prefixes":   wf["near_wake_prefixes"],
 		"prompt_verb_prefixes": wf["prompt_verb_prefixes"],
+		"incomplete_phrases":   wf["incomplete_phrases"],
 	})
 }
 
@@ -294,11 +505,13 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxAdminRequestBytes)
 	var req struct {
-		Content            string    `json:"content"`
-		WakePromptEchoes   *[]string `json:"wake_prompt_echoes,omitempty"`
-		WakePrefixTokens   *[]string `json:"wake_prefix_tokens,omitempty"`
-		NearWakePrefixes   *[]string `json:"near_wake_prefixes,omitempty"`
-		PromptVerbPrefixes *[]string `json:"prompt_verb_prefixes,omitempty"`
+		Content            string          `json:"content"`
+		ASRTuning          *asrTuningPatch `json:"asr_tuning,omitempty"`
+		WakePromptEchoes   *[]string       `json:"wake_prompt_echoes,omitempty"`
+		WakePrefixTokens   *[]string       `json:"wake_prefix_tokens,omitempty"`
+		NearWakePrefixes   *[]string       `json:"near_wake_prefixes,omitempty"`
+		PromptVerbPrefixes *[]string       `json:"prompt_verb_prefixes,omitempty"`
+		IncompletePhrases  *[]string       `json:"incomplete_phrases,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求 JSON 格式不正确")
@@ -307,6 +520,10 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 
 	hasWakePatch := req.WakePromptEchoes != nil || req.WakePrefixTokens != nil ||
 		req.NearWakePrefixes != nil || req.PromptVerbPrefixes != nil
+	hasIncompletePatch := req.IncompletePhrases != nil
+	hasTuningPatch := req.ASRTuning != nil
+	hasStructuredPatch := hasWakePatch || hasIncompletePatch || hasTuningPatch
+
 	path := s.deps.ConfigManager.Path()
 	var nextCfg *gateway.Config
 	var writeBytes []byte
@@ -319,9 +536,13 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("配置 YAML 解析失败：%v", err))
 			return
 		}
-	} else if hasWakePatch {
+	} else if hasStructuredPatch {
 		cur := s.deps.ConfigManager.Config()
 		updatedASR := cur.ASR
+		if err := applyASRTuningPatch(&updatedASR, req.ASRTuning); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if req.WakePromptEchoes != nil {
 			updatedASR.WakePromptEchoes = gateway.NormalizeWordList(*req.WakePromptEchoes, gateway.DefaultWakePromptEchoes)
 		}
@@ -334,6 +555,9 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		if req.PromptVerbPrefixes != nil {
 			updatedASR.PromptVerbPrefixes = gateway.NormalizeWordList(*req.PromptVerbPrefixes, gateway.DefaultPromptVerbPrefixes)
 		}
+		if req.IncompletePhrases != nil {
+			updatedASR.IncompletePhrases = gateway.NormalizeWordList(*req.IncompletePhrases, gateway.DefaultIncompletePhrases)
+		}
 		updatedASR.ApplyWakeWordDefaults()
 		if path != "" {
 			diskBytes, rerr := os.ReadFile(path)
@@ -341,9 +565,9 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInternalServerError, fmt.Sprintf("读取配置文件失败：%v", rerr))
 				return
 			}
-			writeBytes, err = patchASRWakeWordsYAML(diskBytes, updatedASR)
+			writeBytes, err = patchASRYAML(diskBytes, updatedASR, hasWakePatch, hasIncompletePatch, req.ASRTuning)
 			if err != nil {
-				writeError(w, http.StatusInternalServerError, fmt.Sprintf("更新 YAML 容错词失败：%v", err))
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("更新 YAML 参数失败：%v", err))
 				return
 			}
 			nextCfg, err = gateway.LoadConfigFromBytes(writeBytes)
@@ -377,8 +601,12 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	msg := fmt.Sprintf("配置已保存并热更新（hooks=%d）", res.HooksApplied)
-	if hasWakePatch && strings.TrimSpace(req.Content) == "" {
-		msg = fmt.Sprintf("唤醒与前缀容错词已保存并实时生效（hooks=%d）", res.HooksApplied)
+	if strings.TrimSpace(req.Content) == "" {
+		if hasTuningPatch || hasIncompletePatch {
+			msg = fmt.Sprintf("VAD 与防抢切参数已保存并实时生效（hooks=%d）", res.HooksApplied)
+		} else if hasWakePatch {
+			msg = fmt.Sprintf("唤醒与前缀容错词已保存并实时生效（hooks=%d）", res.HooksApplied)
+		}
 	}
 	if res.RestartRequired {
 		msg += "；检测到 server/proxy/llm/memory/admin 变更，部分字段建议重启进程以确保完全生效"
@@ -390,10 +618,12 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		"message":              msg,
 		"hooks_applied":        res.HooksApplied,
 		"restart_required":     res.RestartRequired,
+		"asr_tuning":           asrTuningFromConfig(nextCfg),
 		"wake_prompt_echoes":   wf["wake_prompt_echoes"],
 		"wake_prefix_tokens":   wf["wake_prefix_tokens"],
 		"near_wake_prefixes":   wf["near_wake_prefixes"],
 		"prompt_verb_prefixes": wf["prompt_verb_prefixes"],
+		"incomplete_phrases":   wf["incomplete_phrases"],
 	})
 }
 
