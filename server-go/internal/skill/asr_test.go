@@ -1661,9 +1661,13 @@ func TestASRSkillTieredVADAndWakePromptEchoHandling(t *testing.T) {
 		t.Fatalf("music Start: %v", err)
 	}
 	defer func() { _ = ms.Shutdown() }()
-	handled, err := ms.OnEvent(ctx, sess, strippedEv)
-	if err != nil || !handled {
-		t.Fatalf("expected MusicSkill to handle %q, got handled=%v err=%v", gotText, handled, err)
+	// Wave 20: natural-language play commands bypass Layer-0 exact reflex and flow into Eino MusicPlugin (ExecuteText).
+	if handled, err := ms.OnEvent(ctx, sess, strippedEv); err != nil || handled {
+		t.Fatalf("expected MusicSkill reflex layer to pass through %q, got handled=%v err=%v", gotText, handled, err)
+	}
+	handled, _ := ms.ExecuteText(gotText)
+	if !handled {
+		t.Fatalf("expected MusicSkill.ExecuteText to handle %q", gotText)
 	}
 
 	// 3) Follow-up (inFollowUp == true): low noise RMS=0.015 (amp=490 < 0.019) MUST be rejected by VAD.

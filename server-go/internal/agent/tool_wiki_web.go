@@ -23,6 +23,27 @@ const (
 	maxWebOutRunes  = 2400
 )
 
+// ToolContext carries per-turn speaker context into web/encyclopedia helpers.
+type ToolContext struct {
+	SpeakerID  string
+	SessionKey string
+}
+
+// Tool is the lightweight interface retained for reusable web/encyclopedia helpers.
+type Tool interface {
+	Definition() provider.ToolDefinition
+	Slow() bool
+	Execute(ctx context.Context, tc ToolContext, rawArgs json.RawMessage) (string, error)
+}
+
+func softTrimRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
+}
+
 // WebToolConfig configures optional search providers and proxy transport.
 type WebToolConfig struct {
 	SearchProvider string // auto | tavily | brave | searxng

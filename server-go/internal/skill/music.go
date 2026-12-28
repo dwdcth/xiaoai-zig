@@ -6,8 +6,10 @@ import (
 	"log"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"yinxiang/server-go/internal/device"
 	"yinxiang/server-go/internal/gateway"
@@ -324,7 +326,124 @@ func (s *MusicSkill) PlaybackStatusSummary() string {
 	return detail
 }
 
-// OnEvent forwards instruction and playing events to the music module, returning handled=true when consumed.
+// PlaySong invokes typed single-track playback for Eino MusicPlugin.
+func (s *MusicSkill) PlaySong(query, artist string) (bool, string) {
+	s.mu.RLock()
+	mod := s.mod
+	s.mu.RUnlock()
+	if mod == nil {
+		return false, "音乐模块未启用"
+	}
+	return mod.EinoPlaySong(query, artist)
+}
+
+// PlayArtist invokes typed artist playback for Eino MusicPlugin.
+func (s *MusicSkill) PlayArtist(artist string) (bool, string) {
+	s.mu.RLock()
+	mod := s.mod
+	s.mu.RUnlock()
+	if mod == nil {
+		return false, "音乐模块未启用"
+	}
+	return mod.EinoPlayArtist(artist)
+}
+
+// PlayStory invokes typed story/episode playback for Eino MusicPlugin.
+func (s *MusicSkill) PlayStory(series string, episode int, continueLast bool) (bool, string) {
+	s.mu.RLock()
+	mod := s.mod
+	s.mu.RUnlock()
+	if mod == nil {
+		return false, "音乐模块未启用"
+	}
+	return mod.EinoPlayStory(series, episode, continueLast)
+}
+
+// Control invokes typed player control actions for Eino MusicPlugin.
+func (s *MusicSkill) Control(action string, volume *int) (bool, string) {
+	s.mu.RLock()
+	mod := s.mod
+	s.mu.RUnlock()
+	if mod == nil {
+		return false, "音乐模块未启用"
+	}
+	return mod.EinoControl(action, volume)
+}
+
+// LiveState returns a 0ms live playback status line for System Prompt injection.
+func (s *MusicSkill) LiveState(recentPauseWindow time.Duration) string {
+	s.mu.RLock()
+	mod := s.mod
+	s.mu.RUnlock()
+	if mod == nil {
+		return ""
+	}
+	return mod.EinoLiveState(recentPauseWindow)
+}
+
+// WasPausedWithin reports whether playback entered pause within window.
+func (s *MusicSkill) WasPausedWithin(window time.Duration) bool {
+	s.mu.RLock()
+	mod := s.mod
+	s.mu.RUnlock()
+	if mod == nil {
+		return false
+	}
+	return mod.WasPausedWithin(window)
+}
+
+// ResumeIfPaused resumes wake-paused playback cleanly after an informational turn finishes.
+func (s *MusicSkill) ResumeIfPaused() bool {
+	s.mu.RLock()
+	mod := s.mod
+	s.mu.RUnlock()
+	if mod == nil {
+		return false
+	}
+	return mod.ResumeIfPaused()
+}
+
+var exactReflexAlias = map[string]string{
+	"暂停":    "暂停",
+	"暂停播放":  "暂停",
+	"继续":    "继续播放",
+	"继续播放":  "继续播放",
+	"停止":    "停止",
+	"停止播放":  "停止",
+	"下一首":   "下一首",
+	"上一首":   "上一首",
+	"下一曲":   "下一首",
+	"上一曲":   "上一首",
+	"下一集":   "下一集",
+	"上一集":   "上一集",
+	"大点声":   "声音大一点",
+	"小点声":   "声音小一点",
+	"声音大一点": "声音大一点",
+	"声音小一点": "声音小一点",
+}
+
+func normalizeExactReflex(text string) string {
+	var b strings.Builder
+	b.Grow(len(text))
+	for _, r := range text {
+		if unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// IsExactReflexCommand reports whether text (after trimming whitespace and punctuation)
+// is 100% equal to one of the zero-ambiguity Layer-0 physical playback commands.
+func IsExactReflexCommand(text string) bool {
+	_, ok := exactReflexAlias[normalizeExactReflex(text)]
+	return ok
+}
+
+// OnEvent handles "playing" telemetry and Layer-0 exact short physical reflex commands ONLY.
+// Natural-language music queries ("播放凤凰传奇的歌", "播放的什么歌？", "不要播放周杰伦", etc.)
+// always return handled=false so they flow into the Eino agent layer.
 func (s *MusicSkill) OnEvent(_ context.Context, sess *device.Session, event gateway.Event) (bool, error) {
 	s.mu.Lock()
 	if sess != nil && sess != s.sess {
@@ -340,10 +459,36 @@ func (s *MusicSkill) OnEvent(_ context.Context, sess *device.Session, event gate
 	if mod == nil {
 		return false, nil
 	}
-	handled := mod.OnEvent(event.Event, event.Data)
-	if handled && event.Event == "instruction" {
-		s.notifyDialogClose()
+	if event.Event == "instruction" && event.Data != nil {
+		ev := device.ParseInstructionEvent(*event.Data)
+		norm := normalizeExactReflex(ev.Text)
+		canonical, ok := exactReflexAlias[norm]
+		if !ok {
+			return false, nil
+		}
+		if (norm == "停止" || norm == "停止播放") && !mod.HasSession() {
+			return false, nil
+		}
+		lineObj := map[string]any{
+			"header": map[string]string{
+				"namespace": "SpeechRecognizer",
+				"name":      "RecognizeResult",
+			},
+			"payload": map[string]any{
+				"is_final": true,
+				"results":  []map[string]string{{"text": canonical}},
+			},
+		}
+		lineBytes, _ := json.Marshal(lineObj)
+		wrapBytes, _ := json.Marshal(map[string]string{"NewLine": string(lineBytes)})
+		raw := json.RawMessage(wrapBytes)
+		handled := mod.OnEvent("instruction", &raw)
+		if handled {
+			s.notifyDialogClose()
+		}
+		return handled, nil
 	}
+	handled := mod.OnEvent(event.Event, event.Data)
 	return handled, nil
 }
 

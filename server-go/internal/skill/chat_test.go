@@ -358,8 +358,8 @@ func TestRouterSuppressesChatOnWeatherAndStopAndFiltersStreams(t *testing.T) {
 	for time.Now().Before(deadline) && musicSk.Status().IndexedCount < 1 {
 		time.Sleep(15 * time.Millisecond)
 	}
-	if err := router.DispatchEvent(ctx, sess, makeInstr("播放晴天")); err != nil {
-		t.Fatalf("DispatchEvent play: %v", err)
+	if handled, summary := musicSk.ExecuteText("播放晴天"); !handled {
+		t.Fatalf("ExecuteText play failed: %s", summary)
 	}
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && !musicSk.Status().Playing {

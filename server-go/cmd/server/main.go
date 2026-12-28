@@ -16,12 +16,70 @@ import (
 	"yinxiang/server-go/internal/admin"
 	"yinxiang/server-go/internal/agent"
 	"yinxiang/server-go/internal/device"
+	"yinxiang/server-go/internal/einoagent"
 	"yinxiang/server-go/internal/gateway"
 	"yinxiang/server-go/internal/httpx"
 	"yinxiang/server-go/internal/memory"
 	"yinxiang/server-go/internal/provider"
 	"yinxiang/server-go/internal/skill"
 )
+
+type weatherFetcherAdapter struct {
+	mu      sync.RWMutex
+	proxy   string
+	timeout time.Duration
+	fetcher *skill.OpenMeteoFetcher
+}
+
+func newWeatherFetcherAdapter(proxy string, timeoutSec int) *weatherFetcherAdapter {
+	if timeoutSec <= 0 {
+		timeoutSec = 8
+	}
+	timeout := time.Duration(timeoutSec) * time.Second
+	return &weatherFetcherAdapter{
+		proxy:   strings.TrimSpace(proxy),
+		timeout: timeout,
+		fetcher: skill.NewOpenMeteoFetcher(proxy, timeout),
+	}
+}
+
+func (a *weatherFetcherAdapter) Update(proxy string, timeoutSec int) {
+	if timeoutSec <= 0 {
+		timeoutSec = 8
+	}
+	nextProxy := strings.TrimSpace(proxy)
+	nextTimeout := time.Duration(timeoutSec) * time.Second
+	a.mu.RLock()
+	same := a.proxy == nextProxy && a.timeout == nextTimeout
+	a.mu.RUnlock()
+	if same {
+		return
+	}
+	next := skill.NewOpenMeteoFetcher(nextProxy, nextTimeout)
+	a.mu.Lock()
+	a.proxy = nextProxy
+	a.timeout = nextTimeout
+	a.fetcher = next
+	a.mu.Unlock()
+}
+
+func (a *weatherFetcherAdapter) Fetch(ctx context.Context, city string, dayOffset int) (einoagent.WeatherReport, error) {
+	a.mu.RLock()
+	f := a.fetcher
+	a.mu.RUnlock()
+	rep, err := f.Fetch(ctx, city, dayOffset)
+	if err != nil {
+		return einoagent.WeatherReport{}, err
+	}
+	return einoagent.WeatherReport{
+		City:        rep.City,
+		DayLabel:    rep.DayLabel,
+		Condition:   rep.Condition,
+		TempMinC:    rep.TempMinC,
+		TempMaxC:    rep.TempMaxC,
+		CurrentTemp: rep.CurrentTemp,
+	}, nil
+}
 
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to YAML config file")
@@ -32,6 +90,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("❌ resolve config path: %v", err)
 	}
+	baseDir := filepath.Dir(resolvedPath)
 
 	cfg, err := gateway.LoadConfig(resolvedPath)
 	if err != nil {
@@ -39,27 +98,44 @@ func main() {
 	}
 
 	var memStore *memory.Store
+	dataDir := filepath.Join(baseDir, "data")
 	if cfg.Memory.Enabled {
 		dbPath := cfg.Memory.DBPath
 		if dbPath != ":memory:" && !filepath.IsAbs(dbPath) {
-			dbPath = filepath.Join(filepath.Dir(resolvedPath), dbPath)
+			dbPath = filepath.Join(baseDir, dbPath)
 		}
 		memStore, err = memory.Open(dbPath)
 		if err != nil {
 			log.Fatalf("❌ init memory store: %v", err)
 		}
 		defer func() { _ = memStore.Close() }()
+		if dbPath != ":memory:" {
+			dataDir = filepath.Dir(memStore.Path())
+		}
 		log.Printf("🧠 memory store opened: %s", memStore.Path())
 	}
 
+	soulStore, err := einoagent.NewSoulStore(dataDir)
+	if err != nil {
+		log.Fatalf("❌ init soul store: %v", err)
+	}
+	log.Printf("🪪 soul persona ready: %s", soulStore.SoulPath())
+
 	var sess *device.Session
 	musicSkill := skill.NewMusicSkill(cfg.Music, nil)
-	musicSkill.SetConfigBaseDir(filepath.Dir(resolvedPath))
+	musicSkill.SetConfigBaseDir(baseDir)
 	if err := musicSkill.ReloadConfig(cfg); err != nil {
 		log.Fatalf("❌ resolve music config: %v", err)
 	}
 
-	llmProvider, llmInfo, err := buildLLMProvider(cfg, memStore, musicSkill)
+	weatherAdapter := newWeatherFetcherAdapter(cfg.Proxy, cfg.Weather.TimeoutSec)
+	skillsDir := filepath.Join(baseDir, "skills")
+
+	cfgMgr := gateway.NewConfigManager(resolvedPath, cfg)
+
+	llmProvider, llmInfo, einoAg, err := buildLLMProvider(
+		context.Background(), cfgMgr, cfg, memStore, soulStore, musicSkill, weatherAdapter, skillsDir,
+	)
 	if err != nil {
 		log.Fatalf("❌ init llm provider: %v", err)
 	}
@@ -67,6 +143,7 @@ func main() {
 	var providerMu sync.RWMutex
 	activeLLM := llmProvider
 	activeProvider := llmInfo
+	activeEino := einoAg
 	defer func() {
 		providerMu.RLock()
 		cur := activeLLM
@@ -76,7 +153,6 @@ func main() {
 		}
 	}()
 
-	cfgMgr := gateway.NewConfigManager(resolvedPath, cfg)
 	chatSkill := skill.NewChatSkill(cfg, llmProvider, llmInfo.Model)
 	chatSkill.SetMemory(memStore)
 	if pcmTTS, err := buildPCMTTS(cfg); err != nil {
@@ -85,10 +161,11 @@ func main() {
 		chatSkill.SetPCMTTS(pcmTTS)
 	}
 
-	weatherSkill := skill.NewWeatherSkill(cfg.Weather, cfg.Proxy, nil)
 	asrSkill := skill.NewASRSkill(cfg.ASR, cfg.Proxy, nil)
 
-	router := skill.NewRouter(asrSkill, musicSkill, weatherSkill, chatSkill)
+	// Layer 0 exact reflex (ASR + Music exact short commands) -> Eino brain (ChatSkill).
+	// Weather regex interceptor removed; weather is now handled by Eino WeatherPlugin.
+	router := skill.NewRouter(asrSkill, musicSkill, chatSkill)
 	router.SetConfigGetter(cfgMgr.Config)
 	asrSkill.SetControlChecker(func(text string) bool {
 		c := cfgMgr.Config()
@@ -96,19 +173,24 @@ func main() {
 		if dec == gateway.InstructionDecisionInterruptOnly || dec == gateway.InstructionDecisionExit {
 			return true
 		}
-		if strings.Contains(text, "播放") || strings.Contains(text, "声音") || strings.Contains(text, "音量") ||
-			strings.Contains(text, "暂停") || strings.Contains(text, "继续") || strings.Contains(text, "下一首") ||
-			strings.Contains(text, "上一首") || strings.Contains(text, "停止") {
-			return true
-		}
-		return false
+		return skill.IsExactReflexCommand(text)
 	})
 	asrSkill.SetDispatcher(router.DispatchEvent)
 	asrSkill.SetBargeInHandler(chatSkill.InterruptAsync)
 	chatSkill.SetOnReplyFinished(asrSkill.ExtendWakeWindow)
 	chatSkill.SetOnDialogExit(asrSkill.CloseWakeWindow)
 	musicSkill.SetOnDialogClose(asrSkill.CloseWakeWindow)
-	weatherSkill.SetOnDialogClose(asrSkill.CloseWakeWindow)
+
+	combinedSkills := func() []string {
+		names := router.Names()
+		providerMu.RLock()
+		ea := activeEino
+		providerMu.RUnlock()
+		if ea != nil {
+			names = append(names, ea.SkillNames()...)
+		}
+		return names
+	}
 
 	var greetingMu sync.Mutex
 	var greetingCancel context.CancelFunc
@@ -186,7 +268,7 @@ func main() {
 				defer providerMu.RUnlock()
 				return activeProvider
 			},
-			SkillsFunc: router.Names,
+			SkillsFunc: combinedSkills,
 			MusicFunc:  musicSkill.Status,
 		})
 		srv.Mount("/admin", adm, true)
@@ -194,18 +276,32 @@ func main() {
 	}
 
 	cfgMgr.OnReload(func(oldCfg, newCfg *gateway.Config) error {
+		weatherAdapter.Update(newCfg.Proxy, newCfg.Weather.TimeoutSec)
+
 		var nextLLM provider.LLMProvider
 		var nextInfo admin.ProviderInfo
+		var nextEino *einoagent.EinoAgent
 		llmChanged := oldCfg.LLM != newCfg.LLM ||
 			oldCfg.Agent != newCfg.Agent ||
-			oldCfg.Proxy != newCfg.Proxy
+			oldCfg.Proxy != newCfg.Proxy ||
+			oldCfg.Weather.DefaultCity != newCfg.Weather.DefaultCity
 		if llmChanged {
 			var err error
-			nextLLM, nextInfo, err = buildLLMProvider(newCfg, memStore, musicSkill)
+			nextLLM, nextInfo, nextEino, err = buildLLMProvider(
+				context.Background(), cfgMgr, newCfg, memStore, soulStore, musicSkill, weatherAdapter, skillsDir,
+			)
 			if err != nil {
 				return err
 			}
+		} else {
+			providerMu.RLock()
+			ea := activeEino
+			providerMu.RUnlock()
+			if ea != nil {
+				ea.ReloadExternalSkills()
+			}
 		}
+
 		ttsChanged := oldCfg.TTS != newCfg.TTS || oldCfg.Proxy != newCfg.Proxy
 		var nextTTS provider.PCMStreamTTS
 		if ttsChanged {
@@ -233,6 +329,7 @@ func main() {
 			prevLLM := activeLLM
 			activeLLM = nextLLM
 			activeProvider = nextInfo
+			activeEino = nextEino
 			providerMu.Unlock()
 			if closer, ok := prevLLM.(provider.LLMCloser); ok {
 				_ = closer.Close()
@@ -275,16 +372,22 @@ func main() {
 					log.Printf("⚠️ SIGHUP config reload failed: %v", err)
 					continue
 				}
+				providerMu.RLock()
+				ea := activeEino
+				providerMu.RUnlock()
+				if ea != nil {
+					ea.ReloadExternalSkills()
+				}
 				log.Printf("♻️ config reloaded via SIGHUP (hooks=%d, restart_required=%v)", res.HooksApplied, res.RestartRequired)
 			}
 		}
 	}()
 
-	log.Printf("🚀 yinxiang server-go starting")
+	log.Printf("🚀 yinxiang server-go starting (CloudWeGo Eino kernel)")
 	log.Printf("   listen: %s", cfg.Server.Addr())
 	log.Printf("   llm: provider=%s model=%s endpoint=%s", llmInfo.Name, llmInfo.Model, llmInfo.Endpoint)
 	log.Printf("   skills: %v (admin=%v asr=%v tts=%v agent=%v music=%v weather=%v memory=%v)",
-		router.Names(), cfg.Admin.Enabled, cfg.ASR.Enabled, cfg.TTS.Enabled, cfg.Agent.Enabled, cfg.Music.Enabled, cfg.Weather.Enabled, cfg.Memory.Enabled)
+		combinedSkills(), cfg.Admin.Enabled, cfg.ASR.Enabled, cfg.TTS.Enabled, cfg.Agent.Enabled, cfg.Music.Enabled, cfg.Weather.Enabled, cfg.Memory.Enabled)
 	log.Printf("   keywords: call_ai=%v interrupt=%v match=%s kws=%v",
 		cfg.CallAIKeywords, cfg.Interrupt.Keywords, cfg.Interrupt.MatchMode, cfg.Interrupt.KwsInterrupt)
 
@@ -329,99 +432,90 @@ func buildPCMTTS(cfg *gateway.Config) (provider.PCMStreamTTS, error) {
 	}, nil
 }
 
-func buildLLMProvider(cfg *gateway.Config, memStore *memory.Store, musicSkill *skill.MusicSkill) (provider.LLMProvider, admin.ProviderInfo, error) {
+func buildLLMProvider(
+	ctx context.Context,
+	cfgMgr *gateway.ConfigManager,
+	cfg *gateway.Config,
+	memStore *memory.Store,
+	soulStore *einoagent.SoulStore,
+	musicSkill *skill.MusicSkill,
+	weatherFetcher einoagent.WeatherFetcher,
+	skillsDir string,
+) (provider.LLMProvider, admin.ProviderInfo, *einoagent.EinoAgent, error) {
 	if strings.EqualFold(strings.TrimSpace(cfg.LLM.Provider), "echo") {
 		echo := provider.NewEchoProvider(provider.EchoConfig{
 			Model: cfg.LLM.Model,
 		})
-		return echo, providerInfoFrom(echo.Name(), echo), nil
+		return echo, providerInfoFrom(echo.Name(), echo), nil, nil
 	}
 
-	primaryTimeout := 0
-	var fallbackLLM provider.LLMProvider
-	if fbURL := strings.TrimSpace(cfg.Agent.FallbackBaseURL); fbURL != "" {
-		primaryTimeout = cfg.Agent.FallbackTimeoutSec
-		if primaryTimeout <= 0 {
-			primaryTimeout = 4
-		}
-		fbModel := strings.TrimSpace(cfg.Agent.FallbackModel)
-		if fbModel == "" {
-			fbModel = "local-npu"
-		}
-		fb, ferr := provider.NewOpenAIProvider(provider.OpenAIConfig{
-			Provider:   "local-npu",
-			BaseURL:    fbURL,
-			APIKey:     cfg.Agent.FallbackAPIKey,
-			Model:      fbModel,
-			TimeoutSec: 30,
-		})
-		if ferr != nil {
-			log.Printf("⚠️ init fallback LLM failed (%s): %v", fbURL, ferr)
-		} else {
-			fallbackLLM = fb
-		}
-	}
-
-	oa, err := provider.NewOpenAIProvider(provider.OpenAIConfig{
-		Provider:   cfg.LLM.Provider,
-		BaseURL:    cfg.LLM.BaseURL,
-		APIKey:     cfg.LLM.APIKey,
-		Model:      cfg.LLM.Model,
-		Proxy:      cfg.Proxy,
-		TimeoutSec: primaryTimeout,
+	bundle, err := einoagent.NewModelBundle(ctx, einoagent.ModelBundleConfig{
+		Provider:           cfg.LLM.Provider,
+		BaseURL:            cfg.LLM.BaseURL,
+		APIKey:             cfg.LLM.APIKey,
+		Model:              cfg.LLM.Model,
+		Proxy:              cfg.Proxy,
+		FallbackBaseURL:    cfg.Agent.FallbackBaseURL,
+		FallbackAPIKey:     cfg.Agent.FallbackAPIKey,
+		FallbackModel:      cfg.Agent.FallbackModel,
+		FallbackTimeoutSec: cfg.Agent.FallbackTimeoutSec,
 	})
 	if err != nil {
-		if c, ok := fallbackLLM.(provider.LLMCloser); ok {
-			_ = c.Close()
-		}
-		return nil, admin.ProviderInfo{}, err
+		return nil, admin.ProviderInfo{}, nil, err
 	}
 
-	var coreLLM provider.LLMProvider = oa
-	if cfg.Agent.Enabled || fallbackLLM != nil {
-		reg := agent.NewRegistry()
-		if cfg.Agent.Enabled {
-			if cfg.Agent.EnableMusicTool && musicSkill != nil {
-				reg.Register(agent.NewMusicTool(musicSkill))
-			}
-			if cfg.Agent.EnableMemoryTool && memStore != nil {
-				reg.Register(agent.NewRememberFactTool(memStore))
-				reg.Register(agent.NewSearchMemoryTool(memStore))
-			}
-			if cfg.Agent.EnableReminderTool && memStore != nil {
-				reg.Register(agent.NewReminderTool(memStore))
-			}
-			if cfg.Agent.EnableWebTool {
-				wcfg := agent.WebToolConfig{
-					SearchProvider: cfg.Agent.SearchProvider,
-					SearchAPIKey:   cfg.Agent.SearchAPIKey,
-					SearxngURL:     cfg.Agent.SearxngURL,
-					Proxy:          cfg.Proxy,
-				}
-				reg.Register(agent.NewEncyclopediaTool(wcfg))
-				reg.Register(agent.NewWebSearchTool(wcfg))
-				reg.Register(agent.NewWebFetchTool(wcfg))
-			}
+	var plugins []einoagent.SkillPlugin
+	if musicSkill != nil {
+		mp, err := einoagent.NewMusicPlugin(musicSkill)
+		if err != nil {
+			return nil, admin.ProviderInfo{}, nil, err
 		}
-		ap, aerr := agent.NewAgentProvider(agent.Config{
-			Primary:        oa,
-			Fallback:       fallbackLLM,
-			Registry:       reg,
-			Memory:         memStore,
-			EnableReminder: cfg.Agent.Enabled && cfg.Agent.EnableReminderTool,
-			MaxSteps:       cfg.Agent.MaxSteps,
-			ToolFillerText: cfg.Agent.ToolFillerText,
-			ModelLabel:     oa.Model(),
-		})
-		if aerr != nil {
-			_ = oa.Close()
-			if c, ok := fallbackLLM.(provider.LLMCloser); ok {
-				_ = c.Close()
-			}
-			return nil, admin.ProviderInfo{}, aerr
-		}
-		coreLLM = ap
+		plugins = append(plugins, mp)
 	}
+	if weatherFetcher != nil {
+		wp, err := einoagent.NewWeatherPlugin(weatherFetcher, cfg.Weather.DefaultCity)
+		if err != nil {
+			return nil, admin.ProviderInfo{}, nil, err
+		}
+		plugins = append(plugins, wp)
+	}
+	if memStore != nil {
+		rp, err := einoagent.NewReminderPlugin(memStore)
+		if err != nil {
+			return nil, admin.ProviderInfo{}, nil, err
+		}
+		plugins = append(plugins, rp)
+	}
+	if memStore != nil || soulStore != nil {
+		mip, err := einoagent.NewMemoryIdentityPlugin(memStore, soulStore)
+		if err != nil {
+			return nil, admin.ProviderInfo{}, nil, err
+		}
+		plugins = append(plugins, mip)
+	}
+	webP, err := einoagent.NewWebPlugin(agent.WebToolConfig{
+		SearchProvider: cfg.Agent.SearchProvider,
+		SearchAPIKey:   cfg.Agent.SearchAPIKey,
+		SearxngURL:     cfg.Agent.SearxngURL,
+		Proxy:          cfg.Proxy,
+	})
+	if err != nil {
+		return nil, admin.ProviderInfo{}, nil, err
+	}
+	plugins = append(plugins, webP)
 
-	return coreLLM, providerInfoFrom(coreLLM.Name(), coreLLM), nil
+	ea, err := einoagent.NewEinoAgent(einoagent.Config{
+		Bundle:         bundle,
+		ConfigGetter:   cfgMgr.Config,
+		Memory:         memStore,
+		Soul:           soulStore,
+		BuiltinPlugins: plugins,
+		SkillsDir:      skillsDir,
+		MaxSteps:       cfg.Agent.MaxSteps,
+		EnableReminder: cfg.Agent.Enabled && cfg.Agent.EnableReminderTool,
+	})
+	if err != nil {
+		return nil, admin.ProviderInfo{}, nil, err
+	}
+	return ea, providerInfoFrom(ea.Name(), ea), ea, nil
 }

@@ -2,7 +2,11 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"log"
+	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -128,4 +132,125 @@ func (s *ReminderService) Tick(ctx context.Context) {
 			log.Printf("⚠️ [reminder] speak failed id=%d: %v", r.ID, err)
 		}
 	}
+}
+
+var (
+	relReminderRe    = regexp.MustCompile(`^([0-9零一二两三四五六七八九十百]+)\s*(秒钟?|分钟?|小时)后?(?:提醒我|叫我|闹钟)\s*(.+)$`)
+	listReminderRe   = regexp.MustCompile(`^(?:查看|看看|有哪些|我的|列出).{0,4}提醒`)
+	cancelReminderRe = regexp.MustCompile(`^(?:取消|删除|清除)(?:所有|全部)?(?:我的)?(.{0,12})提醒`)
+)
+
+// TryHandleFastPathReminder handles unambiguous Chinese countdown/list/cancel reminder utterances
+// directly in SQLite so they work with 0ms LLM latency even when a model skips tool calling.
+func TryHandleFastPathReminder(ctx context.Context, store *memory.Store, speakerID, text string, now time.Time) (reply string, handled bool) {
+	if store == nil {
+		return "", false
+	}
+	clean := strings.Trim(strings.TrimSpace(text), "。！？!?，, ")
+	if clean == "" {
+		return "", false
+	}
+
+	if m := relReminderRe.FindStringSubmatch(clean); len(m) == 4 {
+		num, ok := parseChineseNumber(m[1])
+		if !ok || num <= 0 {
+			return "", false
+		}
+		unit := m[2]
+		mult := 1
+		switch {
+		case strings.HasPrefix(unit, "分"):
+			mult = 60
+		case strings.HasPrefix(unit, "小时"):
+			mult = 3600
+		}
+		delaySec := num * mult
+		if delaySec > 7*24*3600 {
+			return "", false
+		}
+		content := strings.TrimSpace(m[3])
+		if content == "" {
+			return "", false
+		}
+		if _, err := store.CreateReminder(ctx, memory.Reminder{
+			SpeakerID: speakerID,
+			Content:   content,
+			FireAt:    now.Add(time.Duration(delaySec) * time.Second),
+		}); err != nil {
+			return "", false
+		}
+		return fmt.Sprintf("好的，%s%s后提醒你%s。", m[1], unit, content), true
+	}
+
+	if listReminderRe.MatchString(clean) {
+		items, err := store.ListReminders(ctx, speakerID, 5)
+		if err != nil {
+			return "", false
+		}
+		if len(items) == 0 {
+			return "你现在没有待触发的提醒。", true
+		}
+		var b strings.Builder
+		b.WriteString("你现在有")
+		b.WriteString(strconv.Itoa(len(items)))
+		b.WriteString("个提醒：")
+		for i, r := range items {
+			if i > 0 {
+				b.WriteString("，")
+			}
+			b.WriteString(r.FireAt.Format("15点04分"))
+			b.WriteString(r.Content)
+		}
+		b.WriteString("。")
+		return b.String(), true
+	}
+
+	if m := cancelReminderRe.FindStringSubmatch(clean); len(m) == 2 {
+		match := strings.TrimSpace(strings.TrimSuffix(m[1], "的"))
+		n, err := store.CancelReminder(ctx, speakerID, 0, match)
+		if err != nil {
+			return "", false
+		}
+		if n == 0 {
+			return "没找到匹配的提醒。", true
+		}
+		return fmt.Sprintf("好的，已取消%d个提醒。", n), true
+	}
+
+	return "", false
+}
+
+func parseChineseNumber(s string) (int, bool) {
+	if v, err := strconv.Atoi(s); err == nil {
+		return v, true
+	}
+	digits := map[rune]int{
+		'零': 0, '一': 1, '二': 2, '两': 2, '三': 3,
+		'四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
+	}
+	total := 0
+	curr := 0
+	for _, r := range s {
+		switch r {
+		case '十':
+			if curr == 0 {
+				curr = 1
+			}
+			total += curr * 10
+			curr = 0
+		case '百':
+			if curr == 0 {
+				curr = 1
+			}
+			total += curr * 100
+			curr = 0
+		default:
+			d, ok := digits[r]
+			if !ok {
+				return 0, false
+			}
+			curr = d
+		}
+	}
+	return total + curr, true
 }

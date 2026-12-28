@@ -1,0 +1,18 @@
+{
+  "name": "device_health",
+  "description": "查询服务端主机运行状态、内存占用、系统负载与运行时长",
+  "enabled": true,
+  "tags": ["状态", "内存", "负载", "系统", "健康", "主机", "运行多久"],
+  "command": ["python3", "run.py"],
+  "timeout_ms": 5000,
+  "direct_return": false,
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "detail": {
+        "type": "string",
+        "description": "查看维度，默认 summary"
+      }
+    }
+  }
+}

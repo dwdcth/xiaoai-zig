@@ -69,12 +69,15 @@ func TestMusicSkillAdaptsModuleAndHotReloads(t *testing.T) {
 		t.Fatalf("expected updated base url, got %q", ms.Status().BaseURL)
 	}
 
-	// Sending "播放晴天" with empty library triggers Speak via device.Session RPC.
+	// Wave 20: natural-language "播放晴天" bypasses Layer-0 reflex and is dispatched via ExecuteText / Eino MusicPlugin.
 	line := `{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"is_final":true,"results":[{"text":"播放晴天"}]}}`
 	payload, _ := json.Marshal(map[string]string{"NewLine": line})
 	rawInstr := json.RawMessage(payload)
-	if _, err := ms.OnEvent(ctx, sess, gateway.NewEvent("instruction", &rawInstr)); err != nil {
-		t.Fatalf("OnEvent instruction: %v", err)
+	if handled, err := ms.OnEvent(ctx, sess, gateway.NewEvent("instruction", &rawInstr)); err != nil || handled {
+		t.Fatalf("expected OnEvent reflex pass-through for 播放晴天, handled=%v err=%v", handled, err)
+	}
+	if handled, summary := ms.ExecuteText("播放晴天"); !handled {
+		t.Fatalf("ExecuteText(播放晴天) failed: %s", summary)
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -178,51 +181,58 @@ func TestMusicSkillFullVoiceControlSet(t *testing.T) {
 		return false
 	}
 
-	// 1. 播放 (pinyin initials "qt" hits "晴天")
-	sendInstr("播放qt")
+	sendCmd := func(text string) {
+		t.Helper()
+		if handled, summary := ms.ExecuteText(text); !handled {
+			t.Fatalf("ExecuteText(%q) failed: %s", text, summary)
+		}
+	}
+
+	// 1. 播放 (pinyin initials "qt" hits "晴天") via Eino/ExecuteText
+	sendCmd("播放qt")
 	waitFor("play qt", func() bool { return ms.Status().Playing && hasScript("player_play_url") })
 
-	// 2. 暂停
+	// 2. 暂停 (Layer-0 exact reflex)
 	sendInstr("暂停")
 	waitFor("pause", func() bool { return ms.Status().Paused })
 
-	// 3. 继续
+	// 3. 继续 (Layer-0 exact reflex)
 	sendInstr("继续")
 	waitFor("resume", func() bool { return ms.Status().Playing && hasScript("mphelper play") })
 
-	// 4. 播放文件夹里的音乐 (whole folder shuffled enqueue)
-	sendInstr("播放文件夹里的音乐")
+	// 4. 播放文件夹里的音乐 (whole folder shuffled enqueue) via ExecuteText
+	sendCmd("播放文件夹里的音乐")
 	waitFor("folder shuffle", func() bool { return ms.Status().Mode == "shuffle" && ms.Status().QueueLen == 1 })
 
-	// 5. 下一首
+	// 5. 下一首 (Layer-0 exact reflex)
 	sendInstr("下一首")
 	waitFor("next", func() bool { return ms.Status().Playing && ms.Status().QueueLen == 0 })
 
-	// 6. 上一首
+	// 6. 上一首 (Layer-0 exact reflex)
 	sendInstr("上一首")
 	waitFor("previous", func() bool { return ms.Status().Playing && ms.Status().QueueLen == 1 })
 
 	// 7. 单曲循环
-	sendInstr("单曲循环")
+	sendCmd("单曲循环")
 	waitFor("repeat_one", func() bool { return ms.Status().Mode == "repeat_one" })
 
 	// 8. 列表循环
-	sendInstr("列表循环")
+	sendCmd("列表循环")
 	waitFor("repeat_all", func() bool { return ms.Status().Mode == "repeat_all" })
 
 	// 9. 随机
-	sendInstr("随机")
+	sendCmd("随机")
 	waitFor("shuffle", func() bool { return ms.Status().Mode == "shuffle" })
 
 	// 10. 音量控制 (absolute + relative fallback volume_up/volume_down)
-	sendInstr("音量调到50")
+	sendCmd("音量调到50")
 	waitFor("volume_set 50", func() bool { return hasScript("mphelper volume_set 50") })
-	sendInstr("大声点")
+	sendInstr("大点声")
 	waitFor("volume_up", func() bool { return hasScript("mphelper volume_up") })
-	sendInstr("音量调小")
+	sendInstr("小点声")
 	waitFor("volume_down", func() bool { return hasScript("mphelper volume_down") })
 
-	// 11. 停止
+	// 11. 停止 (Layer-0 exact reflex)
 	sendInstr("停止播放")
 	waitFor("stop", func() bool { return !ms.Status().Playing && ms.Status().CurrentSong == "" })
 }
@@ -373,12 +383,9 @@ func TestMusicSkillClosesWakeWindowAndSuppressesExtend(t *testing.T) {
 	}
 	asr.vadMu.Unlock()
 
-	line := `{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"is_final":true,"results":[{"text":"播放神奇校车第二集"}]}}`
-	payload, _ := json.Marshal(map[string]string{"NewLine": line})
-	rawInstr := json.RawMessage(payload)
-	handled, err := ms.OnEvent(ctx, sess, gateway.NewEvent("instruction", &rawInstr))
-	if err != nil || !handled {
-		t.Fatalf("expected MusicSkill to handle instruction, handled=%v err=%v", handled, err)
+	handled, summary := ms.ExecuteText("播放神奇校车第二集")
+	if !handled {
+		t.Fatalf("expected MusicSkill.ExecuteText to handle instruction, summary=%q", summary)
 	}
 
 	// Wake window must be closed immediately AND stay closed even if ExtendWakeWindow runs afterwards.

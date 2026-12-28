@@ -688,7 +688,9 @@ port = %d
 		return code == http.StatusOK && strings.Contains(body, `"indexed_count":1`)
 	})
 	nodeA.clearObserved()
-	_ = instrFile.appendLine(formatInstructionLine("SpeechRecognizer", "RecognizeResult", true, "播放晴天", "e2e-zig"))
+	// Wave 20: natural-language "播放晴天" bypasses Layer-0 reflex and executes via Eino MusicPlugin (ExecuteText);
+	// exact reflex commands like "暂停" continue flowing over instruction.log -> MusicSkill.OnEvent.
+	_, _ = nodeA.musicSk.ExecuteText("播放晴天")
 	var playURL string
 	gotMusicURL := nodeA.waitFor(6*time.Second, func() bool {
 		reqs, _ := nodeA.observedSnapshot()

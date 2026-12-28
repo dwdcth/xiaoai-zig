@@ -898,6 +898,7 @@ func (c *ChatSkill) streamAndPlay(
 		}
 	}
 
+	var silentOK bool
 	var recvErr error
 	for {
 		if err := ctx.Err(); err != nil {
@@ -924,6 +925,11 @@ func (c *ChatSkill) streamAndPlay(
 			break
 		}
 		if chunk.Content == "" {
+			continue
+		}
+		if strings.TrimSpace(chunk.Content) == "[SILENT_OK]" {
+			silentOK = true
+			cancelCueTimer()
 			continue
 		}
 
@@ -956,12 +962,42 @@ func (c *ChatSkill) streamAndPlay(
 	close(sentenceCh)
 
 	playErr := <-errCh
+	notifyTurn := func(interrupted bool) {
+		if tn, ok := llm.(interface {
+			NotifyTurnFinished(ctx context.Context, speakerID, userText string, interrupted bool)
+		}); ok {
+			tn.NotifyTurnFinished(context.Background(), speakerID, userText, interrupted)
+		}
+	}
 	if recvErr != nil {
+		notifyTurn(true)
 		return fullReply.String(), recvErr
 	}
 	if playErr != nil {
+		notifyTurn(true)
 		return fullReply.String(), playErr
 	}
+
+	if silentOK && fullReply.Len() == 0 && strings.TrimSpace(sentenceBuf.String()) == "" {
+		log.Printf("🤫 [chat] silent tool completion (ttft=%dms), closing dialog without TTS", time.Since(tStart).Milliseconds())
+		c.mu.RLock()
+		onExit := c.onDialogExit
+		c.mu.RUnlock()
+		if onExit != nil {
+			onExit()
+		}
+		if sess != nil {
+			go func(target *device.Session) {
+				if err := target.FinishDialog(); err != nil {
+					log.Printf("⚠️ [chat] finish_dialog failed after SILENT_OK: %v", err)
+				}
+			}(sess)
+		}
+		notifyTurn(false)
+		return "", nil
+	}
+
+	notifyTurn(false)
 
 	c.mu.RLock()
 	onDone := c.onReplyFinished
