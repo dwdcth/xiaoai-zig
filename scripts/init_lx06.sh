@@ -21,8 +21,12 @@ BIN_PATH="$APP_DIR/xiaoai-zig"
 CFG_PATH="${CFG_PATH:-$APP_DIR/config.ini}"
 PID_FILE="$TMP_DIR/guardian.pid"
 CHILD_PID_FILE="$TMP_DIR/xiaoai-zig.pid"
+ROTATOR_PID_FILE="$TMP_DIR/logrotator.pid"
 LOG_FILE="$TMP_DIR/xiaoai-zig.log"
-MAX_LOG_BYTES=4194304   # 4 MiB 单日志轮转上限
+MAX_LOG_BYTES=1048576   # 1 MiB 单段轮转上限（纯内存 tmpfs）
+LOG_ROTATE_INTERVAL=600 # 每 10 分钟强制切段
+LOG_RETAIN_SECS=1800    # 严格只保留最近 30 分钟
+LOG_CHECK_INTERVAL=300  # 每 5 分钟巡检一次（几乎零 CPU）
 
 # 可选在线权重拉取（第 3 级探测）：设置后在本地缺失权重时自动 curl + sha256sum 校验
 WEIGHTS_URL="${WEIGHTS_URL:-}"
@@ -34,12 +38,63 @@ log() {
     printf '[%s] [init_lx06] %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 'boot')" "$1" >> "$LOG_FILE" 2>/dev/null || true
 }
 
+prune_old_logs() {
+    now=$(date +%s 2>/dev/null || echo 0)
+    cutoff=$((now - LOG_RETAIN_SECS))
+    for f in "$TMP_DIR"/xiaoai-zig.log.*; do
+        [ -f "$f" ] || continue
+        ts=${f##*.}
+        case "$ts" in
+            ''|*[!0-9]*) rm -f "$f" 2>/dev/null || true ;;
+            *)
+                if [ "$now" -gt "$LOG_RETAIN_SECS" ] && [ "$ts" -lt "$cutoff" ]; then
+                    rm -f "$f" 2>/dev/null || true
+                fi
+                ;;
+        esac
+    done
+    # 兜底上限：最多保留最新 3 个历史分片（合计 <= 4 MiB tmpfs）
+    cnt=0
+    for f in $(ls -1r "$TMP_DIR"/xiaoai-zig.log.* 2>/dev/null); do
+        [ -f "$f" ] || continue
+        cnt=$((cnt + 1))
+        [ "$cnt" -gt 3 ] && rm -f "$f" 2>/dev/null || true
+    done
+}
+
 rotate_log() {
+    mode="${1:-check}" # check | time
     [ -f "$LOG_FILE" ] || return 0
+    prune_old_logs
     sz=$(wc -c < "$LOG_FILE" 2>/dev/null | tr -d ' ')
-    [ -n "$sz" ] && [ "$sz" -ge "$MAX_LOG_BYTES" ] && {
-        mv -f "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || : > "$LOG_FILE"
-    }
+    [ -z "$sz" ] && sz=0
+    do_rotate=0
+    if [ "$sz" -ge "$MAX_LOG_BYTES" ]; then
+        do_rotate=1
+    elif [ "$mode" = "time" ] && [ "$sz" -gt 0 ]; then
+        do_rotate=1
+    fi
+    if [ "$do_rotate" -eq 1 ]; then
+        now=$(date +%s 2>/dev/null || echo 0)
+        # copytruncate：保持 xiaoai-zig 打开的 O_APPEND fd 有效，零丢日志、零 tmpfs 泄漏
+        cp "$LOG_FILE" "${LOG_FILE}.${now}" 2>/dev/null || true
+        : > "$LOG_FILE"
+        prune_old_logs
+    fi
+}
+
+log_rotator_loop() {
+    last_rot=$(date +%s 2>/dev/null || echo 0)
+    while true; do
+        sleep "$LOG_CHECK_INTERVAL"
+        now=$(date +%s 2>/dev/null || echo 0)
+        if [ $((now - last_rot)) -ge "$LOG_ROTATE_INTERVAL" ]; then
+            rotate_log time
+            last_rot=$now
+        else
+            rotate_log check
+        fi
+    done
 }
 
 unxz_file() {
@@ -160,6 +215,10 @@ run_guardian() {
     fail_count=0
     window_start=$(date +%s 2>/dev/null || echo 0)
 
+    stop_rotator
+    log_rotator_loop </dev/null >/dev/null 2>&1 &
+    echo "$!" > "$ROTATOR_PID_FILE"
+
     while true; do
         rotate_log
         start_ts=$(date +%s 2>/dev/null || echo 0)
@@ -201,7 +260,16 @@ run_guardian() {
     rm -f "$PID_FILE"
 }
 
+stop_rotator() {
+    if [ -f "$ROTATOR_PID_FILE" ]; then
+        rpid=$(cat "$ROTATOR_PID_FILE" 2>/dev/null || echo "")
+        [ -n "$rpid" ] && kill "$rpid" 2>/dev/null || true
+        rm -f "$ROTATOR_PID_FILE"
+    fi
+}
+
 stop_child() {
+    stop_rotator
     if [ -f "$CHILD_PID_FILE" ]; then
         cpid=$(cat "$CHILD_PID_FILE" 2>/dev/null || echo "")
         [ -n "$cpid" ] && kill "$cpid" 2>/dev/null || true
