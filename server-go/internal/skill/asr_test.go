@@ -1076,3 +1076,48 @@ func TestASRSkillCloseWakeWindowStopsListeningUntilNextKws(t *testing.T) {
 		t.Fatalf("expected exactly 1 utterance after fresh kws, got %v", gotTexts)
 	}
 }
+
+func TestNormalizeASRPCMBoostsQuietWithoutClippingOrNoiseExplosion(t *testing.T) {
+	// 1. Quiet speech (~0.022 RMS, peak ~0.044) is boosted near 0.14 RMS, capped at 6x.
+	quiet := makePCMFrame(1600, 720) // peak=0.022, rms=0.022
+	norm, gain := normalizeASRPCM(quiet)
+	if gain < 5.9 || gain > 6.01 {
+		t.Fatalf("expected gain capped at ~6x for very quiet speech, got %.2fx", gain)
+	}
+	if gotRMS := pcmRMS(norm); gotRMS < 0.12 || gotRMS > 0.15 {
+		t.Fatalf("expected boosted rms ~0.132, got %.4f", gotRMS)
+	}
+
+	// 2. High-crest quiet audio (low RMS 0.02, peak 0.25) is capped by peak headroom (0.85/0.25 = 3.4x).
+	cresty := make([]byte, 3200)
+	binary.LittleEndian.PutUint16(cresty[0:], uint16(8192)) // peak=0.25
+	for i := 1; i < 1600; i++ {
+		v := int16(500)
+		if i%2 == 1 {
+			v = -500
+		}
+		binary.LittleEndian.PutUint16(cresty[i*2:], uint16(v))
+	}
+	normCresty, gCresty := normalizeASRPCM(cresty)
+	if gCresty > 3.45 || gCresty < 3.3 {
+		t.Fatalf("expected peak-limited gain ~3.4x, got %.2fx", gCresty)
+	}
+	s0 := int16(binary.LittleEndian.Uint16(normCresty[0:]))
+	if s0 > 28000 || s0 < 27000 {
+		t.Fatalf("expected peak kept near 0.85 (~27852), got %d", s0)
+	}
+
+	// 3. Already-loud audio (amp=8000, RMS ~0.244) is untouched (gain=1.0).
+	loud := makePCMFrame(1600, 8000)
+	normLoud, gLoud := normalizeASRPCM(loud)
+	if gLoud != 1.0 || string(normLoud) != string(loud) {
+		t.Fatalf("expected loud audio untouched, got gain=%.2fx", gLoud)
+	}
+
+	// 4. Near-silence floor (amp=40, peak ~0.0012) is untouched (gain=1.0).
+	floor := makePCMFrame(1600, 40)
+	_, gFloor := normalizeASRPCM(floor)
+	if gFloor != 1.0 {
+		t.Fatalf("expected silence floor untouched, got gain=%.2fx", gFloor)
+	}
+}

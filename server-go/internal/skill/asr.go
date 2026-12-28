@@ -719,25 +719,26 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 }
 
 func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
+	pcm, gain := normalizeASRPCM(job.pcm)
 	if dumpPath := strings.TrimSpace(os.Getenv("ASR_DUMP_WAV")); dumpPath != "" {
 		dumpWAVAtomic(dumpPath, job.pcm, job.cfg.SampleRate)
 	}
 	t0 := time.Now()
-	rawText, err := s.transcribe(ctx, job.cfg, job.pcm)
+	rawText, err := s.transcribe(ctx, job.cfg, pcm)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("⚠️ [asr] transcribe failed: %v", err)
 		}
 		return
 	}
-	durMs := (len(job.pcm) / 2) * 1000 / job.cfg.SampleRate
+	durMs := (len(pcm) / 2) * 1000 / job.cfg.SampleRate
 	elapsedMs := time.Since(t0).Milliseconds()
 	text := cleanTranscript(rawText)
 	if text == "" {
-		log.Printf("🔇 [asr] empty transcript (%dms audio -> %dms, rms=%.3f, raw=%q)", durMs, elapsedMs, job.peakRMS, rawText)
+		log.Printf("🔇 [asr] empty transcript (%dms audio -> %dms, rms=%.3f, gain=%.1fx, raw=%q)", durMs, elapsedMs, job.peakRMS, gain, rawText)
 		return
 	}
-	log.Printf("🎙️ [asr] (%dms audio -> %dms, rms=%.3f) %q", durMs, elapsedMs, job.peakRMS, text)
+	log.Printf("🎙️ [asr] (%dms audio -> %dms, rms=%.3f, gain=%.1fx) %q", durMs, elapsedMs, job.peakRMS, gain, text)
 
 	s.mu.RLock()
 	dispatch := s.dispatch
@@ -862,6 +863,56 @@ func pcmRMS(pcm []byte) float64 {
 		sumSq += s * s
 	}
 	return math.Sqrt(sumSq / float64(n))
+}
+
+const (
+	asrTargetRMS = 0.14
+	asrMaxPeak   = 0.85
+	asrMaxGain   = 6.0
+)
+
+// normalizeASRPCM applies bounded linear gain to quiet utterances before sending them
+// to ASR, keeping peak below 0.85 to avoid clipping and capping gain at 6x so room
+// noise floors are not blown up. Very quiet buffers (silence/hum) are left untouched.
+func normalizeASRPCM(pcm []byte) ([]byte, float64) {
+	n := len(pcm) / 2
+	if n == 0 {
+		return pcm, 1.0
+	}
+	var sumSq float64
+	var peak float64
+	for i := 0; i < n; i++ {
+		s := float64(int16(binary.LittleEndian.Uint16(pcm[i*2:]))) / 32768.0
+		sumSq += s * s
+		if a := math.Abs(s); a > peak {
+			peak = a
+		}
+	}
+	rms := math.Sqrt(sumSq / float64(n))
+	if peak < 0.005 || rms < 0.002 {
+		return pcm, 1.0
+	}
+	gain := asrTargetRMS / rms
+	if maxPeakGain := asrMaxPeak / peak; maxPeakGain < gain {
+		gain = maxPeakGain
+	}
+	if gain > asrMaxGain {
+		gain = asrMaxGain
+	}
+	if gain <= 1.08 {
+		return pcm, 1.0
+	}
+	out := make([]byte, len(pcm))
+	for i := 0; i < n; i++ {
+		s := math.Round(float64(int16(binary.LittleEndian.Uint16(pcm[i*2:]))) * gain)
+		if s > 32767 {
+			s = 32767
+		} else if s < -32768 {
+			s = -32768
+		}
+		binary.LittleEndian.PutUint16(out[i*2:], uint16(int16(s)))
+	}
+	return out, gain
 }
 
 func writeWAVHeader(w io.Writer, pcmLen, sampleRate int) error {

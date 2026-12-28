@@ -68,6 +68,54 @@ func lxBaseName(name string) string {
 //   - 只包含歌手：低分（适用于"播放周杰伦"这种只说歌手的情况）
 //
 // 此外对用户没说的"伴奏/DJ/Live/翻唱"等版本降权，搜索结果原始排名作为很小的并列打破项。
+func lcsLength(a, b []rune) int {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	prev := make([]int, len(b)+1)
+	cur := make([]int, len(b)+1)
+	for i := 1; i <= len(a); i++ {
+		for j := 1; j <= len(b); j++ {
+			if a[i-1] == b[j-1] {
+				cur[j] = prev[j-1] + 1
+			} else if prev[j] >= cur[j-1] {
+				cur[j] = prev[j]
+			} else {
+				cur[j] = cur[j-1]
+			}
+		}
+		prev, cur = cur, prev
+		clear(cur)
+	}
+	return prev[len(b)]
+}
+
+func bigramRecall(kw, cand []rune) float64 {
+	if len(kw) < 2 || len(cand) < 2 {
+		return 0
+	}
+	candBigrams := make(map[string]struct{}, len(cand)-1)
+	for i := 0; i+1 < len(cand); i++ {
+		candBigrams[string(cand[i:i+2])] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(kw)-1)
+	hits := 0
+	for i := 0; i+1 < len(kw); i++ {
+		bg := string(kw[i : i+2])
+		if _, dup := seen[bg]; dup {
+			continue
+		}
+		seen[bg] = struct{}{}
+		if _, ok := candBigrams[bg]; ok {
+			hits++
+		}
+	}
+	if len(seen) == 0 {
+		return 0
+	}
+	return float64(hits) / float64(len(seen))
+}
+
 func scoreLXCandidate(keyword, name, singer string, rank int) int {
 	kw := lxNormalize(keyword)
 	if kw == "" {
@@ -78,16 +126,43 @@ func scoreLXCandidate(keyword, name, singer string, rank int) int {
 	base := lxBaseName(name)
 	singers := lxSplitSingers(singer)
 
+	kwR := []rune(kw)
+	baseR := []rune(base)
+
 	score := 0
 	switch {
 	case base != "" && (kw == base || kw == fullName):
 		score += 100
 	case base != "" && strings.Contains(kw, base):
-		// 歌名是关键词的一部分；歌名越长越不可能是巧合
-		score += 40 + min(len([]rune(base))*5, 30)
+		// Coverage-weighted so a short 2-char song title like "神奇" cannot beat
+		// a longer multi-word title like "神奇校车 阅读版 解密岩石" with an extra word or ASR typo.
+		coverage := float64(len(baseR)) / float64(len(kwR))
+		score += 20 + int(coverage*60)
 	case base != "" && strings.Contains(base, kw):
-		// 关键词只是歌名的一部分（"播放稻"→"稻香"）
-		score += 20
+		coverage := float64(len(kwR)) / float64(len(baseR))
+		score += 30 + int(coverage*50)
+	}
+
+	// Fuzzy LCS + bigram bonus for longer queries (>=3 runes) so titles containing
+	// middle tags ("阅读版") or 1-2 ASR homophone typos ("解易" vs "解密") still rank first.
+	if len(kwR) >= 3 && len(baseR) >= 2 && score < 100 {
+		lcs := lcsLength(kwR, baseR)
+		lcsRatio := float64(lcs) / float64(len(kwR))
+		bgRatio := bigramRecall(kwR, baseR)
+		if lcsRatio >= 0.5 && (bgRatio > 0 || lcsRatio >= 0.75) {
+			fuzzy := int(lcsRatio*60) + int(bgRatio*35)
+			if len(baseR) > len(kwR) {
+				extra := len(baseR) - len(kwR)
+				penalty := extra / 2
+				if penalty > 12 {
+					penalty = 12
+				}
+				fuzzy -= penalty
+			}
+			if fuzzy > score {
+				score = fuzzy
+			}
+		}
 	}
 
 	singerHit := false
