@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -18,7 +20,15 @@ const (
 遇到不清楚的语音识别结果时，温和请对方再说一遍，不要编造未执行的动作。
 `
 	maxProfileBytes = 4096
+	maxMarkdownEdit = 16384
 )
+
+// UserProfileRecord represents one plaintext users/<speaker_id>.md profile file.
+type UserProfileRecord struct {
+	SpeakerID string    `json:"speaker_id"`
+	Content   string    `json:"content"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
 
 type cachedMarkdown struct {
 	modTime time.Time
@@ -88,6 +98,138 @@ func (s *SoulStore) ReadUserProfile(speakerID string) string {
 		return ""
 	}
 	return strings.TrimSpace(content)
+}
+
+// ValidateProfileSpeakerID rejects path traversal, separators, and unsafe speaker filenames.
+func ValidateProfileSpeakerID(speakerID string) error {
+	id := strings.TrimSpace(speakerID)
+	if id == "" || utf8.RuneCountInString(id) > 40 {
+		return fmt.Errorf("speaker_id 须为 1~40 个字符")
+	}
+	if strings.Contains(id, "..") || strings.ContainsAny(id, `/\`) || strings.HasPrefix(id, ".") {
+		return fmt.Errorf("speaker_id 包含非法路径字符")
+	}
+	for _, r := range id {
+		if !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-') {
+			return fmt.Errorf("speaker_id 仅允许中文、字母、数字、下划线和连字符")
+		}
+	}
+	return nil
+}
+
+// WriteSoul atomically updates soul.md and invalidates its mtime cache.
+func (s *SoulStore) WriteSoul(content string) error {
+	if s == nil {
+		return fmt.Errorf("soul store is not configured")
+	}
+	if len(content) > maxMarkdownEdit {
+		return fmt.Errorf("soul.md 内容超过 %d 字节上限", maxMarkdownEdit)
+	}
+	path := s.SoulPath()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if err := writeFileAtomic(path, []byte(content), 0o644); err != nil {
+		return err
+	}
+	delete(s.cache, path)
+	return nil
+}
+
+// ListUserProfiles lists all users/*.md profile documents sorted by speaker_id.
+func (s *SoulStore) ListUserProfiles() ([]UserProfileRecord, error) {
+	if s == nil {
+		return []UserProfileRecord{}, nil
+	}
+	usersDir := filepath.Join(s.dataDir, "users")
+	entries, err := os.ReadDir(usersDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []UserProfileRecord{}, nil
+		}
+		return nil, err
+	}
+	out := make([]UserProfileRecord, 0, len(entries))
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
+			continue
+		}
+		speaker := strings.TrimSuffix(ent.Name(), ".md")
+		p := filepath.Join(usersDir, ent.Name())
+		raw, rerr := os.ReadFile(p)
+		if rerr != nil {
+			continue
+		}
+		var mod time.Time
+		if info, serr := ent.Info(); serr == nil {
+			mod = info.ModTime()
+		}
+		out = append(out, UserProfileRecord{
+			SpeakerID: speaker,
+			Content:   string(raw),
+			UpdatedAt: mod,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].SpeakerID < out[j].SpeakerID })
+	return out, nil
+}
+
+// WriteUserProfile atomically writes users/<speaker_id>.md after strict filename validation.
+func (s *SoulStore) WriteUserProfile(speakerID, content string) error {
+	if s == nil {
+		return fmt.Errorf("soul store is not configured")
+	}
+	id := strings.TrimSpace(speakerID)
+	if err := ValidateProfileSpeakerID(id); err != nil {
+		return err
+	}
+	if len(content) > maxMarkdownEdit {
+		return fmt.Errorf("画像内容超过 %d 字节上限", maxMarkdownEdit)
+	}
+	usersDir := filepath.Clean(filepath.Join(s.dataDir, "users"))
+	path := filepath.Join(usersDir, id+".md")
+	if filepath.Dir(filepath.Clean(path)) != usersDir {
+		return fmt.Errorf("非法画像路径")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.MkdirAll(usersDir, 0o755); err != nil {
+		return err
+	}
+	if err := writeFileAtomic(path, []byte(content), 0o644); err != nil {
+		return err
+	}
+	delete(s.cache, path)
+	return nil
+}
+
+// DeleteUserProfile removes users/<speaker_id>.md after strict validation.
+func (s *SoulStore) DeleteUserProfile(speakerID string) (bool, error) {
+	if s == nil {
+		return false, fmt.Errorf("soul store is not configured")
+	}
+	id := strings.TrimSpace(speakerID)
+	if err := ValidateProfileSpeakerID(id); err != nil {
+		return false, err
+	}
+	usersDir := filepath.Clean(filepath.Join(s.dataDir, "users"))
+	path := filepath.Join(usersDir, id+".md")
+	if filepath.Dir(filepath.Clean(path)) != usersDir {
+		return false, fmt.Errorf("非法画像路径")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := os.Remove(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	delete(s.cache, path)
+	return true, nil
 }
 
 // AppendUserProfileNote safely appends a concise note to users/<speaker>.md, bounded to maxProfileBytes.

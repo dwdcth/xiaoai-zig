@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -132,6 +133,7 @@ func main() {
 	skillsDir := filepath.Join(baseDir, "skills")
 
 	cfgMgr := gateway.NewConfigManager(resolvedPath, cfg)
+	musicSkill.SetConfigGetter(cfgMgr.Config)
 
 	llmProvider, llmInfo, einoAg, err := buildLLMProvider(
 		context.Background(), cfgMgr, cfg, memStore, soulStore, musicSkill, weatherAdapter, skillsDir,
@@ -173,7 +175,7 @@ func main() {
 		if dec == gateway.InstructionDecisionInterruptOnly || dec == gateway.InstructionDecisionExit {
 			return true
 		}
-		return skill.IsExactReflexCommand(text)
+		return skill.IsExactReflexCommandWithConfig(text, c)
 	})
 	asrSkill.SetDispatcher(router.DispatchEvent)
 	asrSkill.SetBargeInHandler(chatSkill.InterruptAsync)
@@ -195,9 +197,20 @@ func main() {
 
 	var greetingMu sync.Mutex
 	var greetingCancel context.CancelFunc
+	var deviceIPMu sync.RWMutex
+	var lastDeviceIP string
 
 	srv := gateway.NewServer(cfgMgr, gateway.ServerCallbacks{
-		OnConnect: func(connCtx context.Context, _ *http.Request, host string, _ bool) {
+		OnConnect: func(connCtx context.Context, r *http.Request, host string, _ bool) {
+			if r != nil && r.RemoteAddr != "" {
+				ip := r.RemoteAddr
+				if h, _, splitErr := net.SplitHostPort(r.RemoteAddr); splitErr == nil {
+					ip = h
+				}
+				deviceIPMu.Lock()
+				lastDeviceIP = ip
+				deviceIPMu.Unlock()
+			}
 			if host != "" {
 				musicSkill.SetBaseURLForConnection(host)
 			}
@@ -263,14 +276,29 @@ func main() {
 			ConfigManager: cfgMgr,
 			Memory:        memStore,
 			Session:       sess,
+			Soul:          soulStore,
+			SkillsDir:     skillsDir,
 			ConnectedFunc: srv.Manager().HasConnection,
+			DeviceIPFunc: func() string {
+				deviceIPMu.RLock()
+				defer deviceIPMu.RUnlock()
+				return lastDeviceIP
+			},
 			ProviderFunc: func() admin.ProviderInfo {
 				providerMu.RLock()
 				defer providerMu.RUnlock()
 				return activeProvider
 			},
 			SkillsFunc: combinedSkills,
-			MusicFunc:  musicSkill.Status,
+			ReloadSkillsFunc: func() {
+				providerMu.RLock()
+				ea := activeEino
+				providerMu.RUnlock()
+				if ea != nil {
+					ea.ReloadExternalSkills()
+				}
+			},
+			MusicFunc: musicSkill.Status,
 		})
 		srv.Mount("/admin", adm, true)
 		srv.Mount("/admin/", adm, true)
@@ -283,9 +311,19 @@ func main() {
 		var nextInfo admin.ProviderInfo
 		var nextEino *einoagent.EinoAgent
 		llmChanged := oldCfg.LLM != newCfg.LLM ||
-			oldCfg.Agent != newCfg.Agent ||
 			oldCfg.Proxy != newCfg.Proxy ||
-			oldCfg.Weather.DefaultCity != newCfg.Weather.DefaultCity
+			oldCfg.Weather.DefaultCity != newCfg.Weather.DefaultCity ||
+			oldCfg.Agent.Enabled != newCfg.Agent.Enabled ||
+			oldCfg.Agent.MaxSteps != newCfg.Agent.MaxSteps ||
+			oldCfg.Agent.SearchProvider != newCfg.Agent.SearchProvider ||
+			oldCfg.Agent.SearchAPIKey != newCfg.Agent.SearchAPIKey ||
+			oldCfg.Agent.SearxngURL != newCfg.Agent.SearxngURL ||
+			oldCfg.Agent.FallbackBaseURL != newCfg.Agent.FallbackBaseURL ||
+			oldCfg.Agent.FallbackAPIKey != newCfg.Agent.FallbackAPIKey ||
+			oldCfg.Agent.FallbackModel != newCfg.Agent.FallbackModel ||
+			oldCfg.Agent.FallbackTimeoutSec != newCfg.Agent.FallbackTimeoutSec ||
+			oldCfg.Agent.EffectiveVoiceMaxTokens() != newCfg.Agent.EffectiveVoiceMaxTokens() ||
+			oldCfg.Agent.EffectiveFailoverCooldownSec() != newCfg.Agent.EffectiveFailoverCooldownSec()
 		if llmChanged {
 			var err error
 			nextLLM, nextInfo, nextEino, err = buildLLMProvider(
@@ -451,15 +489,17 @@ func buildLLMProvider(
 	}
 
 	bundle, err := einoagent.NewModelBundle(ctx, einoagent.ModelBundleConfig{
-		Provider:           cfg.LLM.Provider,
-		BaseURL:            cfg.LLM.BaseURL,
-		APIKey:             cfg.LLM.APIKey,
-		Model:              cfg.LLM.Model,
-		Proxy:              cfg.Proxy,
-		FallbackBaseURL:    cfg.Agent.FallbackBaseURL,
-		FallbackAPIKey:     cfg.Agent.FallbackAPIKey,
-		FallbackModel:      cfg.Agent.FallbackModel,
-		FallbackTimeoutSec: cfg.Agent.FallbackTimeoutSec,
+		Provider:            cfg.LLM.Provider,
+		BaseURL:             cfg.LLM.BaseURL,
+		APIKey:              cfg.LLM.APIKey,
+		Model:               cfg.LLM.Model,
+		Proxy:               cfg.Proxy,
+		MaxTokens:           cfg.Agent.EffectiveVoiceMaxTokens(),
+		FallbackBaseURL:     cfg.Agent.FallbackBaseURL,
+		FallbackAPIKey:      cfg.Agent.FallbackAPIKey,
+		FallbackModel:       cfg.Agent.FallbackModel,
+		FallbackTimeoutSec:  cfg.Agent.FallbackTimeoutSec,
+		FailoverCooldownSec: cfg.Agent.EffectiveFailoverCooldownSec(),
 	})
 	if err != nil {
 		return nil, admin.ProviderInfo{}, nil, err
@@ -471,6 +511,7 @@ func buildLLMProvider(
 		if err != nil {
 			return nil, admin.ProviderInfo{}, nil, err
 		}
+		mp.SetConfigGetter(cfgMgr.Config)
 		plugins = append(plugins, mp)
 	}
 	if weatherFetcher != nil {

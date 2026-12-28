@@ -132,6 +132,9 @@ type ASRConfig struct {
 	SpeakerID                  string   `yaml:"speaker_id,omitempty" json:"speaker_id,omitempty"`
 	WakeWindowSec              int      `yaml:"wake_window_sec" json:"wake_window_sec"`
 	KwsSuppressMs              int      `yaml:"kws_suppress_ms" json:"kws_suppress_ms"`
+	KwsPlaybackDrainMs         *int     `yaml:"kws_playback_drain_ms,omitempty" json:"kws_playback_drain_ms,omitempty"`
+	AdaptiveNoiseMult          *float64 `yaml:"adaptive_noise_mult,omitempty" json:"adaptive_noise_mult,omitempty"`
+	AdaptiveNoiseCap           *float64 `yaml:"adaptive_noise_cap,omitempty" json:"adaptive_noise_cap,omitempty"`
 	BargeInEnabled             bool     `yaml:"barge_in_enabled" json:"barge_in_enabled"`
 	BargeInRMSThreshold        float64  `yaml:"barge_in_rms_threshold" json:"barge_in_rms_threshold"`
 	BargeInMinSpeechMs         int      `yaml:"barge_in_min_speech_ms" json:"barge_in_min_speech_ms"`
@@ -152,7 +155,45 @@ const (
 	DefaultIncompleteHoldMs           = 1800
 	DefaultFollowUpMaxUtteranceDropMs = 7500
 	DefaultMaxClarifyExtends          = 1
+	DefaultKwsPlaybackDrainMs         = 280
+	DefaultAdaptiveNoiseMult          = 1.45
+	DefaultAdaptiveNoiseCap           = 0.045
+	DefaultVoiceMaxTokens             = 350
+	DefaultFailoverCooldownSec        = 30
+	DefaultMaxFullTools               = 16
+	DefaultCompactMaxMessages         = 14
+	DefaultCompactMaxChars            = 3500
+	DefaultSlowWaitCueMs              = 1200
+	DefaultMusicResumeWindowSec       = 45
 )
+
+// ReflexActionOrder defines the canonical Layer-0 exact reflex actions displayed and edited in /admin.
+var ReflexActionOrder = []string{
+	"pause",
+	"resume",
+	"stop",
+	"next",
+	"prev",
+	"next_episode",
+	"prev_episode",
+	"volume_up",
+	"volume_down",
+	"switch_variant",
+}
+
+// DefaultReflexCommands holds the built-in zero-ambiguity Layer-0 exact short commands.
+var DefaultReflexCommands = map[string][]string{
+	"pause":          {"暂停", "暂停播放"},
+	"resume":         {"继续", "继续播放"},
+	"stop":           {"停止", "停止播放"},
+	"next":           {"下一首", "下一曲"},
+	"prev":           {"上一首", "上一曲"},
+	"next_episode":   {"下一集"},
+	"prev_episode":   {"上一集"},
+	"volume_up":      {"大点声", "声音大一点"},
+	"volume_down":    {"小点声", "声音小一点"},
+	"switch_variant": {"换一首", "换一个", "换个版本", "不是这首", "不是这个"},
+}
 
 var (
 	// DefaultWakePromptEchoes are standalone prompt/wake echoes discarded on turn 1.
@@ -267,6 +308,45 @@ func (c ASRConfig) EffectiveMaxClarifyExtends() int {
 	return DefaultMaxClarifyExtends
 }
 
+// EffectiveKwsPlaybackDrainMs returns the playback-drain suppression window after kws while playing.
+func (c ASRConfig) EffectiveKwsPlaybackDrainMs() int {
+	if c.KwsPlaybackDrainMs != nil {
+		if *c.KwsPlaybackDrainMs < 0 {
+			return 0
+		}
+		return *c.KwsPlaybackDrainMs
+	}
+	return DefaultKwsPlaybackDrainMs
+}
+
+// EffectiveAdaptiveNoiseMult returns the ambient RMS multiplier for adaptive silence/hold thresholding.
+func (c ASRConfig) EffectiveAdaptiveNoiseMult() float64 {
+	if c.AdaptiveNoiseMult != nil {
+		if *c.AdaptiveNoiseMult < 1.0 {
+			return 1.0
+		}
+		if *c.AdaptiveNoiseMult > 5.0 {
+			return 5.0
+		}
+		return *c.AdaptiveNoiseMult
+	}
+	return DefaultAdaptiveNoiseMult
+}
+
+// EffectiveAdaptiveNoiseCap returns the ceiling for adaptive ambient noise floor thresholding.
+func (c ASRConfig) EffectiveAdaptiveNoiseCap() float64 {
+	if c.AdaptiveNoiseCap != nil {
+		if *c.AdaptiveNoiseCap < 0.01 {
+			return 0.01
+		}
+		if *c.AdaptiveNoiseCap > 0.2 {
+			return 0.2
+		}
+		return *c.AdaptiveNoiseCap
+	}
+	return DefaultAdaptiveNoiseCap
+}
+
 // ShouldIgnoreFirmwareInstructions reports whether non-"asr" firmware instruction.log events
 // should be dropped when ASR is enabled (defaults to true).
 func (c ASRConfig) ShouldIgnoreFirmwareInstructions() bool {
@@ -290,22 +370,136 @@ const (
 	InstructionDecisionCallAI
 )
 
-// AgentConfig configures the in-process Go Agent.
+// AgentConfig configures the in-process Go Agent / CloudWeGo Eino kernel.
 type AgentConfig struct {
-	Enabled            bool   `yaml:"enabled" json:"enabled"`
-	MaxSteps           int    `yaml:"max_steps" json:"max_steps"`
-	ToolFillerText     string `yaml:"tool_filler_text" json:"tool_filler_text"`
-	SearchProvider     string `yaml:"search_provider" json:"search_provider"`
-	SearchAPIKey       string `yaml:"search_api_key,omitempty" json:"search_api_key,omitempty"`
-	SearxngURL         string `yaml:"searxng_url,omitempty" json:"searxng_url,omitempty"`
-	EnableMusicTool    bool   `yaml:"enable_music_tool" json:"enable_music_tool"`
-	EnableMemoryTool   bool   `yaml:"enable_memory_tool" json:"enable_memory_tool"`
-	EnableReminderTool bool   `yaml:"enable_reminder_tool" json:"enable_reminder_tool"`
-	EnableWebTool      bool   `yaml:"enable_web_tool" json:"enable_web_tool"`
-	FallbackBaseURL    string `yaml:"fallback_base_url,omitempty" json:"fallback_base_url,omitempty"`
-	FallbackAPIKey     string `yaml:"fallback_api_key,omitempty" json:"fallback_api_key,omitempty"`
-	FallbackModel      string `yaml:"fallback_model,omitempty" json:"fallback_model,omitempty"`
-	FallbackTimeoutSec int    `yaml:"fallback_timeout_sec,omitempty" json:"fallback_timeout_sec,omitempty"`
+	Enabled                   bool                `yaml:"enabled" json:"enabled"`
+	MaxSteps                  int                 `yaml:"max_steps" json:"max_steps"`
+	ToolFillerText            string              `yaml:"tool_filler_text" json:"tool_filler_text"`
+	SearchProvider            string              `yaml:"search_provider" json:"search_provider"`
+	SearchAPIKey              string              `yaml:"search_api_key,omitempty" json:"search_api_key,omitempty"`
+	SearxngURL                string              `yaml:"searxng_url,omitempty" json:"searxng_url,omitempty"`
+	EnableMusicTool           bool                `yaml:"enable_music_tool" json:"enable_music_tool"`
+	EnableWeatherTool         *bool               `yaml:"enable_weather_tool,omitempty" json:"enable_weather_tool,omitempty"`
+	EnableMemoryTool          bool                `yaml:"enable_memory_tool" json:"enable_memory_tool"`
+	EnableReminderTool        bool                `yaml:"enable_reminder_tool" json:"enable_reminder_tool"`
+	EnableWebTool             bool                `yaml:"enable_web_tool" json:"enable_web_tool"`
+	FallbackBaseURL           string              `yaml:"fallback_base_url,omitempty" json:"fallback_base_url,omitempty"`
+	FallbackAPIKey            string              `yaml:"fallback_api_key,omitempty" json:"fallback_api_key,omitempty"`
+	FallbackModel             string              `yaml:"fallback_model,omitempty" json:"fallback_model,omitempty"`
+	FallbackTimeoutSec        int                 `yaml:"fallback_timeout_sec,omitempty" json:"fallback_timeout_sec,omitempty"`
+	VoiceMaxTokens            *int                `yaml:"voice_max_tokens,omitempty" json:"voice_max_tokens,omitempty"`
+	FailoverCooldownSec       *int                `yaml:"failover_cooldown_sec,omitempty" json:"failover_cooldown_sec,omitempty"`
+	MaxFullTools              *int                `yaml:"max_full_tools,omitempty" json:"max_full_tools,omitempty"`
+	CompactMaxMessages        *int                `yaml:"compact_max_messages,omitempty" json:"compact_max_messages,omitempty"`
+	CompactMaxChars           *int                `yaml:"compact_max_chars,omitempty" json:"compact_max_chars,omitempty"`
+	SlowWaitCueMs             *int                `yaml:"slow_wait_cue_ms,omitempty" json:"slow_wait_cue_ms,omitempty"`
+	MusicResumeWindowSec      *int                `yaml:"music_resume_window_sec,omitempty" json:"music_resume_window_sec,omitempty"`
+	CoTLeakFallback           string              `yaml:"cot_leak_fallback,omitempty" json:"cot_leak_fallback,omitempty"`
+	UngroundedPromiseFallback string              `yaml:"ungrounded_promise_fallback,omitempty" json:"ungrounded_promise_fallback,omitempty"`
+	ReflexCommands            map[string][]string `yaml:"reflex_commands,omitempty" json:"reflex_commands,omitempty"`
+}
+
+func (c AgentConfig) ShouldEnableWeatherTool() bool {
+	return c.EnableWeatherTool == nil || *c.EnableWeatherTool
+}
+
+func (c AgentConfig) EffectiveVoiceMaxTokens() int {
+	if c.VoiceMaxTokens != nil && *c.VoiceMaxTokens > 0 {
+		return *c.VoiceMaxTokens
+	}
+	return DefaultVoiceMaxTokens
+}
+
+func (c AgentConfig) EffectiveFailoverCooldownSec() int {
+	if c.FailoverCooldownSec != nil && *c.FailoverCooldownSec > 0 {
+		return *c.FailoverCooldownSec
+	}
+	return DefaultFailoverCooldownSec
+}
+
+func (c AgentConfig) EffectiveMaxFullTools() int {
+	if c.MaxFullTools != nil && *c.MaxFullTools > 0 {
+		return *c.MaxFullTools
+	}
+	return DefaultMaxFullTools
+}
+
+func (c AgentConfig) EffectiveCompactMaxMessages() int {
+	if c.CompactMaxMessages != nil && *c.CompactMaxMessages > 0 {
+		return *c.CompactMaxMessages
+	}
+	return DefaultCompactMaxMessages
+}
+
+func (c AgentConfig) EffectiveCompactMaxChars() int {
+	if c.CompactMaxChars != nil && *c.CompactMaxChars > 0 {
+		return *c.CompactMaxChars
+	}
+	return DefaultCompactMaxChars
+}
+
+func (c AgentConfig) EffectiveSlowWaitCueMs() int {
+	if c.SlowWaitCueMs != nil {
+		if *c.SlowWaitCueMs <= 0 {
+			return 0
+		}
+		return *c.SlowWaitCueMs
+	}
+	return DefaultSlowWaitCueMs
+}
+
+func (c AgentConfig) EffectiveMusicResumeWindowSec() int {
+	if c.MusicResumeWindowSec != nil {
+		if *c.MusicResumeWindowSec <= 0 {
+			return 0
+		}
+		return *c.MusicResumeWindowSec
+	}
+	return DefaultMusicResumeWindowSec
+}
+
+func (c AgentConfig) EffectiveCoTLeakFallback(def string) string {
+	if s := strings.TrimSpace(c.CoTLeakFallback); s != "" {
+		return s
+	}
+	return def
+}
+
+func (c AgentConfig) EffectiveUngroundedPromiseFallback(def string) string {
+	if s := strings.TrimSpace(c.UngroundedPromiseFallback); s != "" {
+		return s
+	}
+	return def
+}
+
+// EffectiveReflexCommands returns normalized reflex phrase lists per canonical action,
+// falling back to DefaultReflexCommands for any missing or empty action list.
+func (c AgentConfig) EffectiveReflexCommands() map[string][]string {
+	out := make(map[string][]string, len(ReflexActionOrder))
+	for _, action := range ReflexActionOrder {
+		var raw []string
+		if c.ReflexCommands != nil {
+			raw = c.ReflexCommands[action]
+		}
+		out[action] = NormalizeWordList(raw, DefaultReflexCommands[action])
+	}
+	return out
+}
+
+// LookupReflexAction returns the canonical action matching a normalized utterance string.
+func (c AgentConfig) LookupReflexAction(norm string) (string, bool) {
+	if norm == "" {
+		return "", false
+	}
+	eff := c.EffectiveReflexCommands()
+	for _, action := range ReflexActionOrder {
+		for _, phrase := range eff[action] {
+			if normalizeCommandText(phrase) == norm {
+				return action, true
+			}
+		}
+	}
+	return "", false
 }
 
 // TTSConfig configures an OpenAI-compatible streaming 24kHz mono PCM TTS endpoint (e.g. Fold6 GPU Kokoro).

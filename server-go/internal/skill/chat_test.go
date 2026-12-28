@@ -257,11 +257,6 @@ func TestRouterSuppressesChatOnWeatherAndStopAndFiltersStreams(t *testing.T) {
 	}
 
 	chat := NewChatSkill(cfg, countingLLM, "test")
-	cur := 20.0
-	fetcher := &fakeWeatherFetcher{
-		report: WeatherReport{Condition: "晴", TempMinC: 10, TempMaxC: 22, CurrentTemp: &cur},
-	}
-	weather := NewWeatherSkill(gateway.WeatherConfig{Enabled: true, DefaultCity: "北京", TimeoutSec: 5}, "", fetcher)
 
 	musicDir := t.TempDir()
 	writeSkillWAV(t, musicDir+"/晴天.wav", 16000, 16000*2)
@@ -279,9 +274,9 @@ func TestRouterSuppressesChatOnWeatherAndStopAndFiltersStreams(t *testing.T) {
 	mCfg.Player.StatusPollSec = intPtr(0)
 	musicSk := NewMusicSkill(mCfg, nil)
 
-	// Deliberately register chat first to verify priority ordering puts music & weather before chat.
-	router := NewRouter(chat, weather, musicSk)
-	if names := router.Names(); strings.Join(names, ",") != "music,weather,chat" {
+	// Deliberately register chat first to verify priority ordering puts music before chat.
+	router := NewRouter(chat, musicSk)
+	if names := router.Names(); strings.Join(names, ",") != "music,chat" {
 		t.Fatalf("unexpected priority order: %v", names)
 	}
 
@@ -300,38 +295,25 @@ func TestRouterSuppressesChatOnWeatherAndStopAndFiltersStreams(t *testing.T) {
 		return gateway.NewEvent("instruction", &raw)
 	}
 
-	// 1. "请查一下北京天气" matches both weather AND call_ai_keywords("请"); chat must be suppressed.
+	// 1. "请查一下北京天气" passes past Layer-0 music reflex straight to chat/Eino after WeatherSkill slimming.
 	if err := router.DispatchEvent(ctx, sess, makeInstr("请查一下北京天气")); err != nil {
 		t.Fatalf("DispatchEvent weather: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(*spoken)
-		mu.Unlock()
+		llmMu.Lock()
+		n := llmCalls
+		llmMu.Unlock()
 		if n >= 1 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	time.Sleep(60 * time.Millisecond)
 	llmMu.Lock()
 	gotCalls := llmCalls
 	llmMu.Unlock()
-	mu.Lock()
-	gotSpoken := append([]string(nil), *spoken...)
-	gotCmds := append([]string(nil), *cmds...)
-	mu.Unlock()
-	if gotCalls != 0 {
-		t.Fatalf("expected chat LLM suppressed on weather query, got %d calls", gotCalls)
-	}
-	if len(gotSpoken) != 1 || !strings.Contains(gotSpoken[0], "北京今天晴") {
-		t.Fatalf("expected single weather TTS reply, got %v", gotSpoken)
-	}
-	for _, c := range gotCmds {
-		if c == "stop_tts" {
-			t.Fatalf("unexpected stop_tts during weather query: cmds=%v", gotCmds)
-		}
+	if gotCalls != 1 {
+		t.Fatalf("expected chat/Eino to receive weather query after WeatherSkill slimming, got %d calls", gotCalls)
 	}
 
 	// 2a. With NO active music session, "停止" falls through to chat so TTS is interrupted silently.
@@ -358,8 +340,8 @@ func TestRouterSuppressesChatOnWeatherAndStopAndFiltersStreams(t *testing.T) {
 	for time.Now().Before(deadline) && musicSk.Status().IndexedCount < 1 {
 		time.Sleep(15 * time.Millisecond)
 	}
-	if handled, summary := musicSk.ExecuteText("播放晴天"); !handled {
-		t.Fatalf("ExecuteText play failed: %s", summary)
+	if ok, summary := musicSk.PlaySong("晴天", ""); !ok {
+		t.Fatalf("PlaySong failed: %s", summary)
 	}
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && !musicSk.Status().Playing {
@@ -1084,29 +1066,13 @@ func TestChatSkillOfflineOnlyModeFailoverAndRecovery(t *testing.T) {
 	mu.Unlock()
 }
 
-func TestSanitizeForTTSStripsXMLTagsAndDeferredMusicExecuteText(t *testing.T) {
+func TestSanitizeForTTSStripsXMLTags(t *testing.T) {
 	if got := sanitizeForTTS("</think>"); got != "" {
 		t.Fatalf("expected </think> stripped to empty, got %q", got)
 	}
 	if got := sanitizeForTTS("好的</think>正在播放<tool_call>晴天</tool_call>"); got != "好的正在播放晴天" {
 		t.Fatalf("unexpected sanitizeForTTS output: %q", got)
 	}
-
-	// MusicSkill.ExecuteText defers execution while AISpeaking is true without deadlocking.
-	dir := t.TempDir()
-	cfg := gateway.DefaultConfig()
-	cfg.Music.Enabled = true
-	cfg.Music.Dirs = []string{dir}
-	cfg.Music.HTTP.Port = 0
-	cfg.Music.Search.IndexFile = ""
-	cfg.Music.History.StateDB = ":memory:"
-	sess, _, _, _ := newMockSession(t)
-	sess.SetAISpeaking(true)
-	ms := NewMusicSkill(cfg.Music, sess)
-	if handled, msg := ms.ExecuteText("播放测试"); !handled || !strings.Contains(msg, "播报完成") {
-		t.Fatalf("expected deferred handled=true while AISpeaking, got handled=%v msg=%q", handled, msg)
-	}
-	sess.SetAISpeaking(false)
 }
 
 type delayedLLM struct {

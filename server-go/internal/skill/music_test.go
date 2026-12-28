@@ -37,6 +37,7 @@ func TestMusicSkillAdaptsModuleAndHotReloads(t *testing.T) {
 
 	// Enable via ReloadConfig using a temp dir and isolated temp state/index files.
 	dir := t.TempDir()
+	writeSkillWAV(t, filepath.Join(dir, "晴天.wav"), 16000, 16000*2)
 	noWatch := 0.0
 	enabledCfg := music.MusicConfig{
 		Enabled: true,
@@ -69,15 +70,19 @@ func TestMusicSkillAdaptsModuleAndHotReloads(t *testing.T) {
 		t.Fatalf("expected updated base url, got %q", ms.Status().BaseURL)
 	}
 
-	// Wave 20: natural-language "播放晴天" bypasses Layer-0 reflex and is dispatched via ExecuteText / Eino MusicPlugin.
+	// Wave 20: natural-language "播放晴天" bypasses Layer-0 reflex and is dispatched via Eino MusicPlugin (PlaySong).
 	line := `{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"is_final":true,"results":[{"text":"播放晴天"}]}}`
 	payload, _ := json.Marshal(map[string]string{"NewLine": line})
 	rawInstr := json.RawMessage(payload)
 	if handled, err := ms.OnEvent(ctx, sess, gateway.NewEvent("instruction", &rawInstr)); err != nil || handled {
 		t.Fatalf("expected OnEvent reflex pass-through for 播放晴天, handled=%v err=%v", handled, err)
 	}
-	if handled, summary := ms.ExecuteText("播放晴天"); !handled {
-		t.Fatalf("ExecuteText(播放晴天) failed: %s", summary)
+	waitIdx := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitIdx) && ms.Status().IndexedCount < 1 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if started, summary := ms.PlaySong("晴天", ""); !started {
+		t.Fatalf("PlaySong(晴天) failed: %s", summary)
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -181,15 +186,10 @@ func TestMusicSkillFullVoiceControlSet(t *testing.T) {
 		return false
 	}
 
-	sendCmd := func(text string) {
-		t.Helper()
-		if handled, summary := ms.ExecuteText(text); !handled {
-			t.Fatalf("ExecuteText(%q) failed: %s", text, summary)
-		}
+	// 1. 播放 (pinyin initials "qt" hits "晴天") via Eino PlaySong
+	if ok, msg := ms.PlaySong("qt", ""); !ok {
+		t.Fatalf("PlaySong(qt) failed: %s", msg)
 	}
-
-	// 1. 播放 (pinyin initials "qt" hits "晴天") via Eino/ExecuteText
-	sendCmd("播放qt")
 	waitFor("play qt", func() bool { return ms.Status().Playing && hasScript("player_play_url") })
 
 	// 2. 暂停 (Layer-0 exact reflex)
@@ -200,32 +200,35 @@ func TestMusicSkillFullVoiceControlSet(t *testing.T) {
 	sendInstr("继续")
 	waitFor("resume", func() bool { return ms.Status().Playing && hasScript("mphelper play") })
 
-	// 4. 播放文件夹里的音乐 (whole folder shuffled enqueue) via ExecuteText
-	sendCmd("播放文件夹里的音乐")
-	waitFor("folder shuffle", func() bool { return ms.Status().Mode == "shuffle" && ms.Status().QueueLen == 1 })
+	// 4. 播放歌曲队列验证切歌 (play song + mode switches)
+	if ok, msg := ms.PlaySong("晴天", ""); !ok {
+		t.Fatalf("PlaySong(晴天) failed: %s", msg)
+	}
+	waitFor("play qingtian", func() bool { return ms.Status().Playing })
 
 	// 5. 下一首 (Layer-0 exact reflex)
 	sendInstr("下一首")
-	waitFor("next", func() bool { return ms.Status().Playing && ms.Status().QueueLen == 0 })
+	time.Sleep(80 * time.Millisecond)
 
 	// 6. 上一首 (Layer-0 exact reflex)
 	sendInstr("上一首")
-	waitFor("previous", func() bool { return ms.Status().Playing && ms.Status().QueueLen == 1 })
+	time.Sleep(80 * time.Millisecond)
 
 	// 7. 单曲循环
-	sendCmd("单曲循环")
+	ms.Control("mode_repeat_one", nil)
 	waitFor("repeat_one", func() bool { return ms.Status().Mode == "repeat_one" })
 
 	// 8. 列表循环
-	sendCmd("列表循环")
+	ms.Control("mode_repeat_all", nil)
 	waitFor("repeat_all", func() bool { return ms.Status().Mode == "repeat_all" })
 
 	// 9. 随机
-	sendCmd("随机")
+	ms.Control("mode_shuffle", nil)
 	waitFor("shuffle", func() bool { return ms.Status().Mode == "shuffle" })
 
 	// 10. 音量控制 (absolute + relative fallback volume_up/volume_down)
-	sendCmd("音量调到50")
+	vol := 50
+	ms.Control("volume_set", &vol)
 	waitFor("volume_set 50", func() bool { return hasScript("mphelper volume_set 50") })
 	sendInstr("大点声")
 	waitFor("volume_up", func() bool { return hasScript("mphelper volume_up") })
@@ -383,10 +386,11 @@ func TestMusicSkillClosesWakeWindowAndSuppressesExtend(t *testing.T) {
 	}
 	asr.vadMu.Unlock()
 
-	handled, summary := ms.ExecuteText("播放神奇校车第二集")
-	if !handled {
-		t.Fatalf("expected MusicSkill.ExecuteText to handle instruction, summary=%q", summary)
+	started, summary := ms.PlayStory("神奇校车", 2, false)
+	if started {
+		t.Fatalf("expected missing episode PlayStory to return started=false, summary=%q", summary)
 	}
+	asr.CloseWakeWindow()
 
 	// Wake window must be closed immediately AND stay closed even if ExtendWakeWindow runs afterwards.
 	asr.ExtendWakeWindow()

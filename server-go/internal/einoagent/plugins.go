@@ -89,7 +89,23 @@ var musicMutationToolNames = []string{
 // and OnTurnEnd auto-resume for playback temporarily paused by a wake word.
 type MusicPlugin struct {
 	ctrl  MusicController
+	cfgFn func() *gateway.Config
 	tools []tool.BaseTool
+}
+
+// SetConfigGetter supplies dynamic config lookups (e.g. music_resume_window_sec).
+func (p *MusicPlugin) SetConfigGetter(fn func() *gateway.Config) {
+	p.cfgFn = fn
+}
+
+func (p *MusicPlugin) resumeWindow() time.Duration {
+	if p.cfgFn != nil {
+		if cfg := p.cfgFn(); cfg != nil {
+			sec := cfg.Agent.EffectiveMusicResumeWindowSec()
+			return time.Duration(sec) * time.Second
+		}
+	}
+	return 45 * time.Second
 }
 
 // NewMusicPlugin constructs MusicPlugin bound to ctrl.
@@ -233,7 +249,11 @@ func (p *MusicPlugin) LiveState(_ context.Context, _ string) string {
 	if p.ctrl == nil {
 		return ""
 	}
-	return p.ctrl.LiveState(45 * time.Second)
+	win := p.resumeWindow()
+	if win <= 0 {
+		win = 45 * time.Second
+	}
+	return p.ctrl.LiveState(win)
 }
 func (p *MusicPlugin) OnTurnEnd(_ context.Context, outcome TurnOutcome) bool {
 	if p.ctrl == nil || outcome.Interrupted || outcome.FallbackTriggered {
@@ -247,7 +267,8 @@ func (p *MusicPlugin) OnTurnEnd(_ context.Context, outcome TurnOutcome) bool {
 			return false
 		}
 	}
-	if p.ctrl.WasPausedWithin(45 * time.Second) {
+	win := p.resumeWindow()
+	if win > 0 && p.ctrl.WasPausedWithin(win) {
 		if p.ctrl.ResumeIfPaused() {
 			log.Printf("▶️ [eino/music] auto-resumed wake-paused playback after turn end")
 			return true
@@ -310,7 +331,7 @@ func NewWeatherPlugin(fetcher WeatherFetcher, defaultCity string) (*WeatherPlugi
 
 func (p *WeatherPlugin) Name() string                      { return "weather" }
 func (p *WeatherPlugin) Tags() []string                    { return []string{"天气", "下雨", "温度", "气温", "冷", "热", "带伞", "刮风", "预报"} }
-func (p *WeatherPlugin) Enabled(cfg *gateway.Config) bool  { return p.fetcher != nil && cfg != nil && cfg.Agent.Enabled && cfg.Weather.Enabled }
+func (p *WeatherPlugin) Enabled(cfg *gateway.Config) bool  { return p.fetcher != nil && cfg != nil && cfg.Agent.Enabled && cfg.Agent.ShouldEnableWeatherTool() && cfg.Weather.Enabled }
 func (p *WeatherPlugin) Tools() []tool.BaseTool            { return p.tools }
 func (p *WeatherPlugin) DirectReturnTools() []string       { return nil }
 func (p *WeatherPlugin) LiveState(context.Context, string) string { return "" }

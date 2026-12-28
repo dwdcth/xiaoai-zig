@@ -135,19 +135,37 @@ pub const Router = struct {
     }
 };
 
-/// 两级高灵敏远场召回 + 声纹分级门控（配合解码器底线 kws_threshold = 0.20）：
-/// - 已注册主人声纹且 similarity >= 0.84：安静态 0.20 放行，外放态（aec_active）0.22 放行；
-/// - 未注册 / 无声纹库 / 低相似度串音（< 0.84）：安静态 0.34，外放态 0.36，阻挡电视/绘本误唤醒。
+pub const WakeGateParams = struct {
+    vp_wake_sim: f32 = 0.84,
+    owner_wake_idle: f32 = 0.20,
+    owner_wake_play: f32 = 0.22,
+    guest_wake_idle: f32 = 0.34,
+    guest_wake_play: f32 = 0.36,
+};
+
+/// 两级高灵敏远场召回 + 声纹分级门控（支持 Config 热调）：
+/// - 已注册主人声纹且 similarity >= vp_wake_sim：安静态 owner_wake_idle，外放态 owner_wake_play；
+/// - 未注册 / 无声纹库 / 低相似度串音：安静态 guest_wake_idle，外放态 guest_wake_play。
+pub fn playbackWakeMinScoreTuned(
+    aec_active: bool,
+    has_voiceprints: bool,
+    speaker_registered: bool,
+    similarity: f32,
+    params: WakeGateParams,
+) f32 {
+    if (has_voiceprints and speaker_registered and similarity >= params.vp_wake_sim) {
+        return if (aec_active) params.owner_wake_play else params.owner_wake_idle;
+    }
+    return if (aec_active) params.guest_wake_play else params.guest_wake_idle;
+}
+
 pub fn playbackWakeMinScoreWithSim(
     aec_active: bool,
     has_voiceprints: bool,
     speaker_registered: bool,
     similarity: f32,
 ) f32 {
-    if (has_voiceprints and speaker_registered and similarity >= 0.84) {
-        return if (aec_active) 0.22 else 0.20;
-    }
-    return if (aec_active) 0.36 else 0.34;
+    return playbackWakeMinScoreTuned(aec_active, has_voiceprints, speaker_registered, similarity, .{});
 }
 
 pub fn playbackWakeMinScore(aec_active: bool, has_voiceprints: bool, speaker_registered: bool) f32 {
@@ -155,10 +173,26 @@ pub fn playbackWakeMinScore(aec_active: bool, has_voiceprints: bool, speaker_reg
     return playbackWakeMinScoreWithSim(aec_active, has_voiceprints, speaker_registered, sim);
 }
 
-/// 唤醒后「我在/在呢」连说跳过判定：
-/// - 必须距唤醒命中 >= 200ms（避开「智」字尾音与早期房间混响）；
-/// - 门限按 s32_shift 缩放：shift<=12 为 260000，shift==13 为 65000，shift>=14 为 16000；外放期再 ×8；
+/// 唤醒后「我在/在呢」连说跳过判定（支持 Config 热调）：
+/// - 必须距唤醒命中 >= hold_ms（避开「智」字尾音与早期房间混响）；
+/// - 门限按 s32_shift 缩放：shift<=12 为 base_msq_shift12，shift==13 为 /4，shift>=14 为 /16；外放期再 ×8；
 /// - 必须未处于明显衰减态（mean_sq * 10 >= prev_raw_msq * 8）才判定为真连说。
+pub fn shouldSkipWakeSoundTuned(
+    elapsed_ms: u64,
+    mean_sq: u64,
+    prev_raw_msq: u64,
+    s32_shift: u5,
+    hw_playing: bool,
+    hold_ms: u64,
+    base_msq_shift12: u64,
+) bool {
+    if (elapsed_ms < hold_ms) return false;
+    const base_thresh: u64 = if (s32_shift <= 12) base_msq_shift12 else if (s32_shift == 13) base_msq_shift12 / 4 else base_msq_shift12 / 16;
+    const eff_thresh: u64 = if (hw_playing) base_thresh * 8 else base_thresh;
+    if (mean_sq < eff_thresh) return false;
+    return mean_sq * 10 >= prev_raw_msq * 8;
+}
+
 pub fn shouldSkipWakeSound(
     elapsed_ms: u64,
     mean_sq: u64,
@@ -166,11 +200,7 @@ pub fn shouldSkipWakeSound(
     s32_shift: u5,
     hw_playing: bool,
 ) bool {
-    if (elapsed_ms < 200) return false;
-    const base_thresh: u64 = if (s32_shift <= 12) 260_000 else if (s32_shift == 13) 65_000 else 16_000;
-    const eff_thresh: u64 = if (hw_playing) base_thresh * 8 else base_thresh;
-    if (mean_sq < eff_thresh) return false;
-    return mean_sq * 10 >= prev_raw_msq * 8;
+    return shouldSkipWakeSoundTuned(elapsed_ms, mean_sq, prev_raw_msq, s32_shift, hw_playing, 200, 260_000);
 }
 
 // ---------------------------------------------------------------------------
@@ -260,9 +290,9 @@ test "shouldSkipWakeSound blocks tail reverb decay and enforces 200ms hold" {
     // 外放期门限 ×8 (2,080,000)
     try std.testing.expect(!shouldSkipWakeSound(250, 1_500_000, 1_400_000, 12, true));
     try std.testing.expect(shouldSkipWakeSound(250, 2_200_000, 2_000_000, 12, true));
-    // shift=13 / shift=14 缩放门限
+    // shift=13 / shift=14 按 /4 与 /16 缩放门限（260000 -> 65000 / 16250）
     try std.testing.expect(!shouldSkipWakeSound(220, 64_999, 60_000, 13, false));
     try std.testing.expect(shouldSkipWakeSound(220, 65_000, 65_000, 13, false));
-    try std.testing.expect(!shouldSkipWakeSound(220, 15_999, 10_000, 14, false));
-    try std.testing.expect(shouldSkipWakeSound(220, 16_000, 16_000, 14, false));
+    try std.testing.expect(!shouldSkipWakeSound(220, 16_249, 10_000, 14, false));
+    try std.testing.expect(shouldSkipWakeSound(220, 16_250, 16_250, 14, false));
 }

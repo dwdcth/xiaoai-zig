@@ -50,8 +50,9 @@ type ModelBundleConfig struct {
 	FallbackBaseURL    string
 	FallbackAPIKey     string
 	FallbackModel      string
-	FallbackTimeoutSec int
-	NowFunc            func() time.Time
+	FallbackTimeoutSec  int
+	FailoverCooldownSec int
+	NowFunc             func() time.Time
 }
 
 func normalizeOpenAIBaseURL(raw string) string {
@@ -75,6 +76,10 @@ func NewModelBundle(ctx context.Context, cfg ModelBundleConfig) (*ModelBundle, e
 		maxTok = defaultVoiceMaxTokens
 	}
 	fbTimeout := cfg.FallbackTimeoutSec
+	failoverCool := defaultFailoverCool
+	if cfg.FailoverCooldownSec > 0 {
+		failoverCool = time.Duration(cfg.FailoverCooldownSec) * time.Second
+	}
 	var fallback model.ToolCallingChatModel
 	fbName := "local-npu"
 	if fbURL := normalizeOpenAIBaseURL(cfg.FallbackBaseURL); fbURL != "" {
@@ -156,7 +161,7 @@ func NewModelBundle(ctx context.Context, cfg ModelBundleConfig) (*ModelBundle, e
 		endpoint:     baseURL + "/chat/completions",
 		fallbackName: fbName,
 		nowFunc:      nowFn,
-		failoverCool: defaultFailoverCool,
+		failoverCool: failoverCool,
 	}, nil
 }
 

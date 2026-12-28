@@ -14,7 +14,9 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"yinxiang/server-go/internal/agent"
 	"yinxiang/server-go/internal/device"
+	"yinxiang/server-go/internal/einoagent"
 	"yinxiang/server-go/internal/gateway"
 	"yinxiang/server-go/internal/memory"
 	"yinxiang/server-go/internal/music"
@@ -31,13 +33,17 @@ type ProviderInfo struct {
 
 // Dependencies supplies runtime collaborators to the Admin HTTP server.
 type Dependencies struct {
-	ConfigManager *gateway.ConfigManager
-	Memory        *memory.Store
-	Session       *device.Session
-	ConnectedFunc func() bool
-	ProviderFunc  func() ProviderInfo
-	SkillsFunc    func() []string
-	MusicFunc     func() music.Status
+	ConfigManager    *gateway.ConfigManager
+	Memory           *memory.Store
+	Session          *device.Session
+	Soul             *einoagent.SoulStore
+	SkillsDir        string
+	ConnectedFunc    func() bool
+	DeviceIPFunc     func() string
+	ProviderFunc     func() ProviderInfo
+	SkillsFunc       func() []string
+	ReloadSkillsFunc func()
+	MusicFunc        func() music.Status
 }
 
 // Server serves the embedded Admin Web UI and REST API under /admin/.
@@ -101,6 +107,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/admin/api/messages", s.handleMessages)
 	s.mux.HandleFunc("/admin/api/skills", s.handleSkills)
 	s.mux.HandleFunc("/admin/api/music/status", s.handleMusicStatus)
+	s.mux.HandleFunc("/admin/api/soul", s.handleSoul)
+	s.mux.HandleFunc("/admin/api/profiles", s.handleProfiles)
+	s.mux.HandleFunc("/admin/api/profiles/", s.handleProfileByID)
+	s.mux.HandleFunc("/admin/api/ext-skills", s.handleExtSkills)
+	s.mux.HandleFunc("/admin/api/ext-skills/", s.handleExtSkillByName)
 }
 
 func (s *Server) handlePage(w http.ResponseWriter, r *http.Request) {
@@ -160,9 +171,15 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		weatherCfg = s.deps.ConfigManager.Config().Weather
 	}
 
+	deviceIP := ""
+	if s.deps.DeviceIPFunc != nil {
+		deviceIP = strings.TrimSpace(s.deps.DeviceIPFunc())
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":       gateway.ProtocolVersion,
 		"connected":     connected,
+		"device_ip":     deviceIP,
 		"device_status": deviceStatus,
 		"quiet_count":   gateway.QuietCount(),
 		"provider":      providerInfo,
@@ -194,6 +211,9 @@ type asrTuningJSON struct {
 	PreRollMs                  int     `json:"pre_roll_ms"`
 	WakeWindowSec              int     `json:"wake_window_sec"`
 	KwsSuppressMs              int     `json:"kws_suppress_ms"`
+	KwsPlaybackDrainMs         int     `json:"kws_playback_drain_ms"`
+	AdaptiveNoiseMult          float64 `json:"adaptive_noise_mult"`
+	AdaptiveNoiseCap           float64 `json:"adaptive_noise_cap"`
 	BargeInEnabled             bool    `json:"barge_in_enabled"`
 	BargeInRMSThreshold        float64 `json:"barge_in_rms_threshold"`
 	BargeInMinSpeechMs         int     `json:"barge_in_min_speech_ms"`
@@ -212,12 +232,155 @@ type asrTuningPatch struct {
 	PreRollMs                  *int     `json:"pre_roll_ms,omitempty"`
 	WakeWindowSec              *int     `json:"wake_window_sec,omitempty"`
 	KwsSuppressMs              *int     `json:"kws_suppress_ms,omitempty"`
+	KwsPlaybackDrainMs         *int     `json:"kws_playback_drain_ms,omitempty"`
+	AdaptiveNoiseMult          *float64 `json:"adaptive_noise_mult,omitempty"`
+	AdaptiveNoiseCap           *float64 `json:"adaptive_noise_cap,omitempty"`
 	BargeInEnabled             *bool    `json:"barge_in_enabled,omitempty"`
 	BargeInRMSThreshold        *float64 `json:"barge_in_rms_threshold,omitempty"`
 	BargeInMinSpeechMs         *int     `json:"barge_in_min_speech_ms,omitempty"`
 	IncompleteHoldMs           *int     `json:"incomplete_hold_ms,omitempty"`
 	FollowUpMaxUtteranceDropMs *int     `json:"follow_up_max_utterance_drop_ms,omitempty"`
 	MaxClarifyExtends          *int     `json:"max_clarify_extends,omitempty"`
+}
+
+type agentTuningJSON struct {
+	VoiceMaxTokens            int    `json:"voice_max_tokens"`
+	FailoverCooldownSec       int    `json:"failover_cooldown_sec"`
+	MaxFullTools              int    `json:"max_full_tools"`
+	CompactMaxMessages        int    `json:"compact_max_messages"`
+	CompactMaxChars           int    `json:"compact_max_chars"`
+	SlowWaitCueMs             int    `json:"slow_wait_cue_ms"`
+	MusicResumeWindowSec      int    `json:"music_resume_window_sec"`
+	CoTLeakFallback           string `json:"cot_leak_fallback"`
+	UngroundedPromiseFallback string `json:"ungrounded_promise_fallback"`
+	EnableMusicTool           bool   `json:"enable_music_tool"`
+	EnableWeatherTool         bool   `json:"enable_weather_tool"`
+	EnableMemoryTool          bool   `json:"enable_memory_tool"`
+	EnableReminderTool        bool   `json:"enable_reminder_tool"`
+	EnableWebTool             bool   `json:"enable_web_tool"`
+}
+
+type agentTuningPatch struct {
+	VoiceMaxTokens            *int    `json:"voice_max_tokens,omitempty"`
+	FailoverCooldownSec       *int    `json:"failover_cooldown_sec,omitempty"`
+	MaxFullTools              *int    `json:"max_full_tools,omitempty"`
+	CompactMaxMessages        *int    `json:"compact_max_messages,omitempty"`
+	CompactMaxChars           *int    `json:"compact_max_chars,omitempty"`
+	SlowWaitCueMs             *int    `json:"slow_wait_cue_ms,omitempty"`
+	MusicResumeWindowSec      *int    `json:"music_resume_window_sec,omitempty"`
+	CoTLeakFallback           *string `json:"cot_leak_fallback,omitempty"`
+	UngroundedPromiseFallback *string `json:"ungrounded_promise_fallback,omitempty"`
+	EnableMusicTool           *bool   `json:"enable_music_tool,omitempty"`
+	EnableWeatherTool         *bool   `json:"enable_weather_tool,omitempty"`
+	EnableMemoryTool          *bool   `json:"enable_memory_tool,omitempty"`
+	EnableReminderTool        *bool   `json:"enable_reminder_tool,omitempty"`
+	EnableWebTool             *bool   `json:"enable_web_tool,omitempty"`
+}
+
+func agentTuningFromConfig(cfg *gateway.Config) agentTuningJSON {
+	var ag gateway.AgentConfig
+	weatherOn := true
+	if cfg != nil {
+		ag = cfg.Agent
+		weatherOn = ag.ShouldEnableWeatherTool() && cfg.Weather.Enabled
+	}
+	return agentTuningJSON{
+		VoiceMaxTokens:            ag.EffectiveVoiceMaxTokens(),
+		FailoverCooldownSec:       ag.EffectiveFailoverCooldownSec(),
+		MaxFullTools:              ag.EffectiveMaxFullTools(),
+		CompactMaxMessages:        ag.EffectiveCompactMaxMessages(),
+		CompactMaxChars:           ag.EffectiveCompactMaxChars(),
+		SlowWaitCueMs:             ag.EffectiveSlowWaitCueMs(),
+		MusicResumeWindowSec:      ag.EffectiveMusicResumeWindowSec(),
+		CoTLeakFallback:           ag.CoTLeakFallback,
+		UngroundedPromiseFallback: ag.UngroundedPromiseFallback,
+		EnableMusicTool:           ag.EnableMusicTool,
+		EnableWeatherTool:         weatherOn,
+		EnableMemoryTool:          ag.EnableMemoryTool,
+		EnableReminderTool:        ag.EnableReminderTool,
+		EnableWebTool:             ag.EnableWebTool,
+	}
+}
+
+func applyAgentTuningPatch(ag *gateway.AgentConfig, weather *gateway.WeatherConfig, p *agentTuningPatch) error {
+	if p == nil {
+		return nil
+	}
+	if p.VoiceMaxTokens != nil {
+		if *p.VoiceMaxTokens < 50 || *p.VoiceMaxTokens > 4096 {
+			return fmt.Errorf("voice_max_tokens 须在 50 ~ 4096 之间")
+		}
+		v := *p.VoiceMaxTokens
+		ag.VoiceMaxTokens = &v
+	}
+	if p.FailoverCooldownSec != nil {
+		if *p.FailoverCooldownSec < 1 || *p.FailoverCooldownSec > 600 {
+			return fmt.Errorf("failover_cooldown_sec 须在 1 ~ 600 秒之间")
+		}
+		v := *p.FailoverCooldownSec
+		ag.FailoverCooldownSec = &v
+	}
+	if p.MaxFullTools != nil {
+		if *p.MaxFullTools < 1 || *p.MaxFullTools > 64 {
+			return fmt.Errorf("max_full_tools 须在 1 ~ 64 之间")
+		}
+		v := *p.MaxFullTools
+		ag.MaxFullTools = &v
+	}
+	if p.CompactMaxMessages != nil {
+		if *p.CompactMaxMessages < 4 || *p.CompactMaxMessages > 100 {
+			return fmt.Errorf("compact_max_messages 须在 4 ~ 100 之间")
+		}
+		v := *p.CompactMaxMessages
+		ag.CompactMaxMessages = &v
+	}
+	if p.CompactMaxChars != nil {
+		if *p.CompactMaxChars < 500 || *p.CompactMaxChars > 20000 {
+			return fmt.Errorf("compact_max_chars 须在 500 ~ 20000 之间")
+		}
+		v := *p.CompactMaxChars
+		ag.CompactMaxChars = &v
+	}
+	if p.SlowWaitCueMs != nil {
+		if *p.SlowWaitCueMs < 0 || *p.SlowWaitCueMs > 10000 {
+			return fmt.Errorf("slow_wait_cue_ms 须在 0 ~ 10000 ms 之间（0 表示禁用）")
+		}
+		v := *p.SlowWaitCueMs
+		ag.SlowWaitCueMs = &v
+	}
+	if p.MusicResumeWindowSec != nil {
+		if *p.MusicResumeWindowSec < 0 || *p.MusicResumeWindowSec > 600 {
+			return fmt.Errorf("music_resume_window_sec 须在 0 ~ 600 秒之间（0 表示禁用）")
+		}
+		v := *p.MusicResumeWindowSec
+		ag.MusicResumeWindowSec = &v
+	}
+	if p.CoTLeakFallback != nil {
+		ag.CoTLeakFallback = strings.TrimSpace(*p.CoTLeakFallback)
+	}
+	if p.UngroundedPromiseFallback != nil {
+		ag.UngroundedPromiseFallback = strings.TrimSpace(*p.UngroundedPromiseFallback)
+	}
+	if p.EnableMusicTool != nil {
+		ag.EnableMusicTool = *p.EnableMusicTool
+	}
+	if p.EnableWeatherTool != nil {
+		v := *p.EnableWeatherTool
+		ag.EnableWeatherTool = &v
+		if weather != nil {
+			weather.Enabled = v
+		}
+	}
+	if p.EnableMemoryTool != nil {
+		ag.EnableMemoryTool = *p.EnableMemoryTool
+	}
+	if p.EnableReminderTool != nil {
+		ag.EnableReminderTool = *p.EnableReminderTool
+	}
+	if p.EnableWebTool != nil {
+		ag.EnableWebTool = *p.EnableWebTool
+	}
+	return nil
 }
 
 func asrTuningFromConfig(cfg *gateway.Config) asrTuningJSON {
@@ -235,6 +398,9 @@ func asrTuningFromConfig(cfg *gateway.Config) asrTuningJSON {
 		PreRollMs:                  asr.PreRollMs,
 		WakeWindowSec:              asr.WakeWindowSec,
 		KwsSuppressMs:              asr.KwsSuppressMs,
+		KwsPlaybackDrainMs:         asr.EffectiveKwsPlaybackDrainMs(),
+		AdaptiveNoiseMult:          asr.EffectiveAdaptiveNoiseMult(),
+		AdaptiveNoiseCap:           asr.EffectiveAdaptiveNoiseCap(),
 		BargeInEnabled:             asr.BargeInEnabled,
 		BargeInRMSThreshold:        asr.BargeInRMSThreshold,
 		BargeInMinSpeechMs:         asr.BargeInMinSpeechMs,
@@ -304,6 +470,27 @@ func applyASRTuningPatch(asr *gateway.ASRConfig, p *asrTuningPatch) error {
 		}
 		asr.KwsSuppressMs = *p.KwsSuppressMs
 	}
+	if p.KwsPlaybackDrainMs != nil {
+		if *p.KwsPlaybackDrainMs < 0 || *p.KwsPlaybackDrainMs > 3000 {
+			return fmt.Errorf("kws_playback_drain_ms 须在 0 ~ 3000 ms 之间")
+		}
+		v := *p.KwsPlaybackDrainMs
+		asr.KwsPlaybackDrainMs = &v
+	}
+	if p.AdaptiveNoiseMult != nil {
+		if *p.AdaptiveNoiseMult < 1.0 || *p.AdaptiveNoiseMult > 5.0 {
+			return fmt.Errorf("adaptive_noise_mult 须在 1.0 ~ 5.0 之间")
+		}
+		v := *p.AdaptiveNoiseMult
+		asr.AdaptiveNoiseMult = &v
+	}
+	if p.AdaptiveNoiseCap != nil {
+		if *p.AdaptiveNoiseCap < 0.01 || *p.AdaptiveNoiseCap > 0.2 {
+			return fmt.Errorf("adaptive_noise_cap 须在 0.01 ~ 0.2 之间")
+		}
+		v := *p.AdaptiveNoiseCap
+		asr.AdaptiveNoiseCap = &v
+	}
 	if p.BargeInEnabled != nil {
 		asr.BargeInEnabled = *p.BargeInEnabled
 	}
@@ -358,7 +545,7 @@ func asrWakeFields(cfg *gateway.Config) map[string][]string {
 	}
 }
 
-func patchASRYAML(raw []byte, asr gateway.ASRConfig, patchWakeWords, patchIncomplete bool, tuning *asrTuningPatch) ([]byte, error) {
+func patchStructuredYAML(raw []byte, asr gateway.ASRConfig, ag gateway.AgentConfig, patchWakeWords, patchIncomplete bool, tuning *asrTuningPatch, agTuning *agentTuningPatch, patchReflex bool) ([]byte, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return nil, err
@@ -391,11 +578,6 @@ func patchASRYAML(raw []byte, asr gateway.ASRConfig, patchWakeWords, patchIncomp
 			val,
 		)
 	}
-	asrNode := findMapVal(root, "asr")
-	if asrNode == nil || asrNode.Kind != yaml.MappingNode {
-		asrNode = &yaml.Node{Kind: yaml.MappingNode}
-		setMapVal(root, "asr", asrNode)
-	}
 	makeSeq := func(items []string) *yaml.Node {
 		n := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
 		for _, it := range items {
@@ -412,60 +594,147 @@ func patchASRYAML(raw []byte, asr gateway.ASRConfig, patchWakeWords, patchIncomp
 	makeBool := func(v bool) *yaml.Node {
 		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: strconv.FormatBool(v)}
 	}
-	if patchWakeWords {
-		setMapVal(asrNode, "wake_prompt_echoes", makeSeq(asr.WakePromptEchoes))
-		setMapVal(asrNode, "wake_prefix_tokens", makeSeq(asr.WakePrefixTokens))
-		setMapVal(asrNode, "near_wake_prefixes", makeSeq(asr.NearWakePrefixes))
-		setMapVal(asrNode, "prompt_verb_prefixes", makeSeq(asr.PromptVerbPrefixes))
+	makeStr := func(v string) *yaml.Node {
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: v}
 	}
-	if patchIncomplete {
-		setMapVal(asrNode, "incomplete_phrases", makeSeq(asr.IncompletePhrases))
+
+	if patchWakeWords || patchIncomplete || tuning != nil {
+		asrNode := findMapVal(root, "asr")
+		if asrNode == nil || asrNode.Kind != yaml.MappingNode {
+			asrNode = &yaml.Node{Kind: yaml.MappingNode}
+			setMapVal(root, "asr", asrNode)
+		}
+		if patchWakeWords {
+			setMapVal(asrNode, "wake_prompt_echoes", makeSeq(asr.WakePromptEchoes))
+			setMapVal(asrNode, "wake_prefix_tokens", makeSeq(asr.WakePrefixTokens))
+			setMapVal(asrNode, "near_wake_prefixes", makeSeq(asr.NearWakePrefixes))
+			setMapVal(asrNode, "prompt_verb_prefixes", makeSeq(asr.PromptVerbPrefixes))
+		}
+		if patchIncomplete {
+			setMapVal(asrNode, "incomplete_phrases", makeSeq(asr.IncompletePhrases))
+		}
+		if tuning != nil {
+			if tuning.RMSThreshold != nil {
+				setMapVal(asrNode, "rms_threshold", makeFloat(asr.RMSThreshold))
+			}
+			if tuning.HoldRMSRatio != nil {
+				setMapVal(asrNode, "hold_rms_ratio", makeFloat(asr.EffectiveHoldRMSRatio()))
+			}
+			if tuning.SilenceMs != nil {
+				setMapVal(asrNode, "silence_ms", makeInt(asr.SilenceMs))
+			}
+			if tuning.FastCutSilenceMs != nil {
+				setMapVal(asrNode, "fast_cut_silence_ms", makeInt(asr.EffectiveFastCutSilenceMs()))
+			}
+			if tuning.MinSpeechMs != nil {
+				setMapVal(asrNode, "min_speech_ms", makeInt(asr.MinSpeechMs))
+			}
+			if tuning.MaxUtteranceMs != nil {
+				setMapVal(asrNode, "max_utterance_ms", makeInt(asr.MaxUtteranceMs))
+			}
+			if tuning.PreRollMs != nil {
+				setMapVal(asrNode, "pre_roll_ms", makeInt(asr.PreRollMs))
+			}
+			if tuning.WakeWindowSec != nil {
+				setMapVal(asrNode, "wake_window_sec", makeInt(asr.WakeWindowSec))
+			}
+			if tuning.KwsSuppressMs != nil {
+				setMapVal(asrNode, "kws_suppress_ms", makeInt(asr.KwsSuppressMs))
+			}
+			if tuning.KwsPlaybackDrainMs != nil {
+				setMapVal(asrNode, "kws_playback_drain_ms", makeInt(asr.EffectiveKwsPlaybackDrainMs()))
+			}
+			if tuning.AdaptiveNoiseMult != nil {
+				setMapVal(asrNode, "adaptive_noise_mult", makeFloat(asr.EffectiveAdaptiveNoiseMult()))
+			}
+			if tuning.AdaptiveNoiseCap != nil {
+				setMapVal(asrNode, "adaptive_noise_cap", makeFloat(asr.EffectiveAdaptiveNoiseCap()))
+			}
+			if tuning.BargeInEnabled != nil {
+				setMapVal(asrNode, "barge_in_enabled", makeBool(asr.BargeInEnabled))
+			}
+			if tuning.BargeInRMSThreshold != nil {
+				setMapVal(asrNode, "barge_in_rms_threshold", makeFloat(asr.BargeInRMSThreshold))
+			}
+			if tuning.BargeInMinSpeechMs != nil {
+				setMapVal(asrNode, "barge_in_min_speech_ms", makeInt(asr.BargeInMinSpeechMs))
+			}
+			if tuning.IncompleteHoldMs != nil {
+				setMapVal(asrNode, "incomplete_hold_ms", makeInt(asr.EffectiveIncompleteHoldMs()))
+			}
+			if tuning.FollowUpMaxUtteranceDropMs != nil {
+				setMapVal(asrNode, "follow_up_max_utterance_drop_ms", makeInt(asr.EffectiveFollowUpMaxUtteranceDropMs()))
+			}
+			if tuning.MaxClarifyExtends != nil {
+				setMapVal(asrNode, "max_clarify_extends", makeInt(asr.EffectiveMaxClarifyExtends()))
+			}
+		}
 	}
-	if tuning != nil {
-		if tuning.RMSThreshold != nil {
-			setMapVal(asrNode, "rms_threshold", makeFloat(asr.RMSThreshold))
+
+	if agTuning != nil || patchReflex {
+		agNode := findMapVal(root, "agent")
+		if agNode == nil || agNode.Kind != yaml.MappingNode {
+			agNode = &yaml.Node{Kind: yaml.MappingNode}
+			setMapVal(root, "agent", agNode)
 		}
-		if tuning.HoldRMSRatio != nil {
-			setMapVal(asrNode, "hold_rms_ratio", makeFloat(asr.EffectiveHoldRMSRatio()))
+		if agTuning != nil {
+			if agTuning.VoiceMaxTokens != nil {
+				setMapVal(agNode, "voice_max_tokens", makeInt(ag.EffectiveVoiceMaxTokens()))
+			}
+			if agTuning.FailoverCooldownSec != nil {
+				setMapVal(agNode, "failover_cooldown_sec", makeInt(ag.EffectiveFailoverCooldownSec()))
+			}
+			if agTuning.MaxFullTools != nil {
+				setMapVal(agNode, "max_full_tools", makeInt(ag.EffectiveMaxFullTools()))
+			}
+			if agTuning.CompactMaxMessages != nil {
+				setMapVal(agNode, "compact_max_messages", makeInt(ag.EffectiveCompactMaxMessages()))
+			}
+			if agTuning.CompactMaxChars != nil {
+				setMapVal(agNode, "compact_max_chars", makeInt(ag.EffectiveCompactMaxChars()))
+			}
+			if agTuning.SlowWaitCueMs != nil {
+				setMapVal(agNode, "slow_wait_cue_ms", makeInt(ag.EffectiveSlowWaitCueMs()))
+			}
+			if agTuning.MusicResumeWindowSec != nil {
+				setMapVal(agNode, "music_resume_window_sec", makeInt(ag.EffectiveMusicResumeWindowSec()))
+			}
+			if agTuning.CoTLeakFallback != nil {
+				setMapVal(agNode, "cot_leak_fallback", makeStr(ag.CoTLeakFallback))
+			}
+			if agTuning.UngroundedPromiseFallback != nil {
+				setMapVal(agNode, "ungrounded_promise_fallback", makeStr(ag.UngroundedPromiseFallback))
+			}
+			if agTuning.EnableMusicTool != nil {
+				setMapVal(agNode, "enable_music_tool", makeBool(ag.EnableMusicTool))
+			}
+			if agTuning.EnableWeatherTool != nil {
+				wOn := ag.ShouldEnableWeatherTool()
+				setMapVal(agNode, "enable_weather_tool", makeBool(wOn))
+				wNode := findMapVal(root, "weather")
+				if wNode == nil || wNode.Kind != yaml.MappingNode {
+					wNode = &yaml.Node{Kind: yaml.MappingNode}
+					setMapVal(root, "weather", wNode)
+				}
+				setMapVal(wNode, "enabled", makeBool(wOn))
+			}
+			if agTuning.EnableMemoryTool != nil {
+				setMapVal(agNode, "enable_memory_tool", makeBool(ag.EnableMemoryTool))
+			}
+			if agTuning.EnableReminderTool != nil {
+				setMapVal(agNode, "enable_reminder_tool", makeBool(ag.EnableReminderTool))
+			}
+			if agTuning.EnableWebTool != nil {
+				setMapVal(agNode, "enable_web_tool", makeBool(ag.EnableWebTool))
+			}
 		}
-		if tuning.SilenceMs != nil {
-			setMapVal(asrNode, "silence_ms", makeInt(asr.SilenceMs))
-		}
-		if tuning.FastCutSilenceMs != nil {
-			setMapVal(asrNode, "fast_cut_silence_ms", makeInt(asr.EffectiveFastCutSilenceMs()))
-		}
-		if tuning.MinSpeechMs != nil {
-			setMapVal(asrNode, "min_speech_ms", makeInt(asr.MinSpeechMs))
-		}
-		if tuning.MaxUtteranceMs != nil {
-			setMapVal(asrNode, "max_utterance_ms", makeInt(asr.MaxUtteranceMs))
-		}
-		if tuning.PreRollMs != nil {
-			setMapVal(asrNode, "pre_roll_ms", makeInt(asr.PreRollMs))
-		}
-		if tuning.WakeWindowSec != nil {
-			setMapVal(asrNode, "wake_window_sec", makeInt(asr.WakeWindowSec))
-		}
-		if tuning.KwsSuppressMs != nil {
-			setMapVal(asrNode, "kws_suppress_ms", makeInt(asr.KwsSuppressMs))
-		}
-		if tuning.BargeInEnabled != nil {
-			setMapVal(asrNode, "barge_in_enabled", makeBool(asr.BargeInEnabled))
-		}
-		if tuning.BargeInRMSThreshold != nil {
-			setMapVal(asrNode, "barge_in_rms_threshold", makeFloat(asr.BargeInRMSThreshold))
-		}
-		if tuning.BargeInMinSpeechMs != nil {
-			setMapVal(asrNode, "barge_in_min_speech_ms", makeInt(asr.BargeInMinSpeechMs))
-		}
-		if tuning.IncompleteHoldMs != nil {
-			setMapVal(asrNode, "incomplete_hold_ms", makeInt(asr.EffectiveIncompleteHoldMs()))
-		}
-		if tuning.FollowUpMaxUtteranceDropMs != nil {
-			setMapVal(asrNode, "follow_up_max_utterance_drop_ms", makeInt(asr.EffectiveFollowUpMaxUtteranceDropMs()))
-		}
-		if tuning.MaxClarifyExtends != nil {
-			setMapVal(asrNode, "max_clarify_extends", makeInt(asr.EffectiveMaxClarifyExtends()))
+		if patchReflex {
+			rxNode := &yaml.Node{Kind: yaml.MappingNode}
+			eff := ag.EffectiveReflexCommands()
+			for _, action := range gateway.ReflexActionOrder {
+				setMapVal(rxNode, action, makeSeq(eff[action]))
+			}
+			setMapVal(agNode, "reflex_commands", rxNode)
 		}
 	}
 	return yaml.Marshal(&doc)
@@ -500,6 +769,9 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 		"content":              content,
 		"message":              "配置已读取",
 		"asr_tuning":           asrTuningFromConfig(curCfg),
+		"agent_tuning":         agentTuningFromConfig(curCfg),
+		"reflex_commands":      curCfg.Agent.EffectiveReflexCommands(),
+		"reflex_order":         gateway.ReflexActionOrder,
 		"wake_prompt_echoes":   wf["wake_prompt_echoes"],
 		"wake_prefix_tokens":   wf["wake_prefix_tokens"],
 		"near_wake_prefixes":   wf["near_wake_prefixes"],
@@ -518,13 +790,15 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxAdminRequestBytes)
 	var req struct {
-		Content            string          `json:"content"`
-		ASRTuning          *asrTuningPatch `json:"asr_tuning,omitempty"`
-		WakePromptEchoes   *[]string       `json:"wake_prompt_echoes,omitempty"`
-		WakePrefixTokens   *[]string       `json:"wake_prefix_tokens,omitempty"`
-		NearWakePrefixes   *[]string       `json:"near_wake_prefixes,omitempty"`
-		PromptVerbPrefixes *[]string       `json:"prompt_verb_prefixes,omitempty"`
-		IncompletePhrases  *[]string       `json:"incomplete_phrases,omitempty"`
+		Content            string               `json:"content"`
+		ASRTuning          *asrTuningPatch      `json:"asr_tuning,omitempty"`
+		AgentTuning        *agentTuningPatch    `json:"agent_tuning,omitempty"`
+		ReflexCommands     *map[string][]string `json:"reflex_commands,omitempty"`
+		WakePromptEchoes   *[]string            `json:"wake_prompt_echoes,omitempty"`
+		WakePrefixTokens   *[]string            `json:"wake_prefix_tokens,omitempty"`
+		NearWakePrefixes   *[]string            `json:"near_wake_prefixes,omitempty"`
+		PromptVerbPrefixes *[]string            `json:"prompt_verb_prefixes,omitempty"`
+		IncompletePhrases  *[]string            `json:"incomplete_phrases,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求 JSON 格式不正确")
@@ -535,7 +809,9 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		req.NearWakePrefixes != nil || req.PromptVerbPrefixes != nil
 	hasIncompletePatch := req.IncompletePhrases != nil
 	hasTuningPatch := req.ASRTuning != nil
-	hasStructuredPatch := hasWakePatch || hasIncompletePatch || hasTuningPatch
+	hasAgentPatch := req.AgentTuning != nil
+	hasReflexPatch := req.ReflexCommands != nil
+	hasStructuredPatch := hasWakePatch || hasIncompletePatch || hasTuningPatch || hasAgentPatch || hasReflexPatch
 
 	path := s.deps.ConfigManager.Path()
 	var nextCfg *gateway.Config
@@ -552,9 +828,22 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 	} else if hasStructuredPatch {
 		cur := s.deps.ConfigManager.Config()
 		updatedASR := cur.ASR
+		updatedAgent := cur.Agent
+		updatedWeather := cur.Weather
 		if err := applyASRTuningPatch(&updatedASR, req.ASRTuning); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		if err := applyAgentTuningPatch(&updatedAgent, &updatedWeather, req.AgentTuning); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if req.ReflexCommands != nil {
+			nextReflex := make(map[string][]string, len(gateway.ReflexActionOrder))
+			for _, action := range gateway.ReflexActionOrder {
+				nextReflex[action] = gateway.NormalizeWordList((*req.ReflexCommands)[action], gateway.DefaultReflexCommands[action])
+			}
+			updatedAgent.ReflexCommands = nextReflex
 		}
 		if req.WakePromptEchoes != nil {
 			updatedASR.WakePromptEchoes = gateway.NormalizeWordList(*req.WakePromptEchoes, gateway.DefaultWakePromptEchoes)
@@ -578,7 +867,7 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInternalServerError, fmt.Sprintf("读取配置文件失败：%v", rerr))
 				return
 			}
-			writeBytes, err = patchASRYAML(diskBytes, updatedASR, hasWakePatch, hasIncompletePatch, req.ASRTuning)
+			writeBytes, err = patchStructuredYAML(diskBytes, updatedASR, updatedAgent, hasWakePatch, hasIncompletePatch, req.ASRTuning, req.AgentTuning, hasReflexPatch)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, fmt.Sprintf("更新 YAML 参数失败：%v", err))
 				return
@@ -591,6 +880,8 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		} else {
 			cloned := *cur
 			cloned.ASR = updatedASR
+			cloned.Agent = updatedAgent
+			cloned.Weather = updatedWeather
 			nextCfg = &cloned
 			writeBytes, _ = yaml.Marshal(nextCfg)
 		}
@@ -615,7 +906,9 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 
 	msg := fmt.Sprintf("配置已保存并热更新（hooks=%d）", res.HooksApplied)
 	if strings.TrimSpace(req.Content) == "" {
-		if hasTuningPatch || hasIncompletePatch {
+		if hasAgentPatch || hasReflexPatch {
+			msg = fmt.Sprintf("智能体策略与反射口令已保存并实时生效（hooks=%d）", res.HooksApplied)
+		} else if hasTuningPatch || hasIncompletePatch {
 			msg = fmt.Sprintf("VAD 与防抢切参数已保存并实时生效（hooks=%d）", res.HooksApplied)
 		} else if hasWakePatch {
 			msg = fmt.Sprintf("唤醒与前缀容错词已保存并实时生效（hooks=%d）", res.HooksApplied)
@@ -632,6 +925,9 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		"hooks_applied":        res.HooksApplied,
 		"restart_required":     res.RestartRequired,
 		"asr_tuning":           asrTuningFromConfig(nextCfg),
+		"agent_tuning":         agentTuningFromConfig(nextCfg),
+		"reflex_commands":      nextCfg.Agent.EffectiveReflexCommands(),
+		"reflex_order":         gateway.ReflexActionOrder,
 		"wake_prompt_echoes":   wf["wake_prompt_echoes"],
 		"wake_prefix_tokens":   wf["wake_prefix_tokens"],
 		"near_wake_prefixes":   wf["near_wake_prefixes"],
@@ -871,6 +1167,224 @@ func (s *Server) handleMusicStatus(w http.ResponseWriter, r *http.Request) {
 		status = s.deps.MusicFunc()
 	}
 	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handleSoul(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Soul == nil {
+		writeError(w, http.StatusServiceUnavailable, "soul 人设存储未启用")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"path":        s.deps.Soul.SoulPath(),
+			"content":     s.deps.Soul.ReadSoul(),
+			"tail_anchor": agent.VoiceSystemTailAnchor,
+		})
+	case http.MethodPut:
+		r.Body = http.MaxBytesReader(w, r.Body, maxAdminRequestBytes)
+		var req struct {
+			Content string `json:"content"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "请求 JSON 格式不正确")
+			return
+		}
+		if err := s.deps.Soul.WriteSoul(req.Content); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("保存 soul.md 失败：%v", err))
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"path":        s.deps.Soul.SoulPath(),
+			"content":     s.deps.Soul.ReadSoul(),
+			"tail_anchor": agent.VoiceSystemTailAnchor,
+			"message":     "soul.md 已保存，下一轮对话立即热生效",
+		})
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "请求方法不支持")
+	}
+}
+
+func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "请求方法不支持")
+		return
+	}
+	if s.deps.Soul == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"profiles": []einoagent.UserProfileRecord{}})
+		return
+	}
+	list, err := s.deps.Soul.ListUserProfiles()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("读取成员画像失败：%v", err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"profiles": list})
+}
+
+func (s *Server) handleProfileByID(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Soul == nil {
+		writeError(w, http.StatusServiceUnavailable, "成员画像存储未启用")
+		return
+	}
+	rawPath := r.URL.RawPath
+	if rawPath == "" {
+		rawPath = r.URL.Path
+	}
+	rawID := strings.TrimPrefix(rawPath, "/admin/api/profiles/")
+	if strings.Contains(strings.ToLower(rawID), "%2f") || strings.Contains(strings.ToLower(rawID), "%5c") || strings.Contains(rawID, "/") || strings.Contains(rawID, `\`) || strings.Contains(rawID, "..") {
+		writeError(w, http.StatusBadRequest, "非法 speaker_id")
+		return
+	}
+	speakerID, err := url.PathUnescape(rawID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "speaker_id 编码无效")
+		return
+	}
+	if err := einoagent.ValidateProfileSpeakerID(speakerID); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"speaker_id": speakerID,
+			"content":    s.deps.Soul.ReadUserProfile(speakerID),
+		})
+	case http.MethodPut:
+		r.Body = http.MaxBytesReader(w, r.Body, maxAdminRequestBytes)
+		var req struct {
+			Content string `json:"content"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "请求 JSON 格式不正确")
+			return
+		}
+		if err := s.deps.Soul.WriteUserProfile(speakerID, req.Content); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("保存画像失败：%v", err))
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"speaker_id": speakerID,
+			"content":    req.Content,
+			"message":    fmt.Sprintf("成员画像 %s.md 已保存，下一轮对话生效", speakerID),
+		})
+	case http.MethodDelete:
+		deleted, err := s.deps.Soul.DeleteUserProfile(speakerID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("删除画像失败：%v", err))
+			return
+		}
+		if !deleted {
+			writeError(w, http.StatusNotFound, "画像不存在")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"message": fmt.Sprintf("已删除画像 %s.md", speakerID)})
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "请求方法不支持")
+	}
+}
+
+func (s *Server) handleExtSkills(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "请求方法不支持")
+		return
+	}
+	if strings.TrimSpace(s.deps.SkillsDir) == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"skills": []einoagent.ExternalSkillRecord{}, "dir": ""})
+		return
+	}
+	skills, err := einoagent.ListAllExternalSkills(s.deps.SkillsDir)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("扫描外部技能目录失败：%v", err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dir":    s.deps.SkillsDir,
+		"skills": skills,
+	})
+}
+
+func (s *Server) handleExtSkillByName(w http.ResponseWriter, r *http.Request) {
+	if strings.TrimSpace(s.deps.SkillsDir) == "" {
+		writeError(w, http.StatusServiceUnavailable, "外部技能目录未配置")
+		return
+	}
+	rawPath := r.URL.RawPath
+	if rawPath == "" {
+		rawPath = r.URL.Path
+	}
+	rest := strings.TrimPrefix(rawPath, "/admin/api/ext-skills/")
+	if strings.Contains(strings.ToLower(rest), "%2f") || strings.Contains(strings.ToLower(rest), "%5c") || strings.Contains(rest, `\`) || strings.Contains(rest, "..") {
+		writeError(w, http.StatusBadRequest, "技能名包含非法路径字符")
+		return
+	}
+
+	if strings.HasSuffix(rest, "/test") {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "请求方法不支持")
+			return
+		}
+		name := strings.TrimSuffix(rest, "/test")
+		if err := einoagent.ValidateExternalSkillName(name); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxAdminRequestBytes)
+		var req struct {
+			Args json.RawMessage `json:"args"`
+		}
+		if r.Body != nil {
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err.Error() != "EOF" {
+				writeError(w, http.StatusBadRequest, "测试请求 JSON 格式不正确")
+				return
+			}
+		}
+		out, elapsedMs, err := einoagent.TestExternalSkill(r.Context(), s.deps.SkillsDir, name, req.Args)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":         false,
+				"name":       name,
+				"elapsed_ms": elapsedMs,
+				"output":     out,
+				"error":      err.Error(),
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         true,
+			"name":       name,
+			"elapsed_ms": elapsedMs,
+			"output":     out,
+		})
+		return
+	}
+
+	if r.Method != http.MethodPut {
+		writeError(w, http.StatusMethodNotAllowed, "请求方法不支持")
+		return
+	}
+	if err := einoagent.ValidateExternalSkillName(rest); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAdminRequestBytes)
+	var req einoagent.ExternalSkillSaveRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求 JSON 格式不正确")
+		return
+	}
+	if err := einoagent.SaveExternalSkill(s.deps.SkillsDir, rest, req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("保存外部技能失败：%v", err))
+		return
+	}
+	if s.deps.ReloadSkillsFunc != nil {
+		s.deps.ReloadSkillsFunc()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":    rest,
+		"message": fmt.Sprintf("外部技能 %s 已保存并立即热重载", rest),
+	})
 }
 
 func parseIntParam(raw string, fallback int) int {

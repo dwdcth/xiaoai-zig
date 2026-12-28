@@ -476,7 +476,12 @@ fn buildConfigJson(io: std.Io, state: *SharedState, out: []u8) ![]const u8 {
     try writeKvStr(w, "speaking_style", cfg.doubao_speaking_style, false);
     try writeKvStr(w, "websearch_api_key", maskSecret(cfg.doubao_websearch_api_key), false);
     try w.print(",\"end_smooth_window_ms\":{d},\"s32_shift\":{d},\"kws_agc\":{s},\"kws_debug_phones\":{s}," ++
-        "\"kws_threshold\":{d:.2},\"kws_score\":{d:.2},\"asr_gain_quiet_rms\":{d:.1},\"asr_gain_max\":{d:.1},\"exit_playback_threshold\":{d:.2}," ++
+        "\"kws_threshold\":{d:.2},\"kws_score\":{d:.2},\"asr_gain_quiet_rms\":{d:.1},\"asr_gain_max\":{d:.1}," ++
+        "\"vp_wake_sim\":{d:.2},\"owner_wake_idle\":{d:.2},\"owner_wake_play\":{d:.2}," ++
+        "\"guest_wake_idle\":{d:.2},\"guest_wake_play\":{d:.2}," ++
+        "\"wake_delay_idle_ms\":{d},\"wake_delay_play_ms\":{d},\"cont_skip_hold_ms\":{d},\"cont_skip_msq\":{d}," ++
+        "\"kws_agc_max\":{d:.1},\"kws_agc_target\":{d:.3},\"ambient_floor_mult\":{d:.2}," ++
+        "\"exit_playback_threshold\":{d:.2}," ++
         "\"playback_gain\":{d:.2},\"idle_seconds\":{d},\"smart_turn\":{s},\"smart_turn_complete_ms\":{d}", .{
         cfg.doubao_end_smooth_window_ms,
         cfg.s32_shift,
@@ -486,6 +491,18 @@ fn buildConfigJson(io: std.Io, state: *SharedState, out: []u8) ![]const u8 {
         cfg.kws_score,
         cfg.asr_gain_quiet_rms,
         cfg.asr_gain_max,
+        cfg.vp_wake_sim,
+        cfg.owner_wake_idle,
+        cfg.owner_wake_play,
+        cfg.guest_wake_idle,
+        cfg.guest_wake_play,
+        cfg.wake_delay_idle_ms,
+        cfg.wake_delay_play_ms,
+        cfg.cont_skip_hold_ms,
+        cfg.cont_skip_msq,
+        cfg.kws_agc_max,
+        cfg.kws_agc_target,
+        cfg.ambient_floor_mult,
         cfg.exit_playback_threshold,
         cfg.playback_gain,
         cfg.idle_seconds,
@@ -515,6 +532,114 @@ fn buildConfigJson(io: std.Io, state: *SharedState, out: []u8) ![]const u8 {
     return out[0..fbs.end];
 }
 
+fn applyConfigField(cfg: *config_mod.Config, k: []const u8, val: []const u8) void {
+    if (std.mem.eql(u8, k, "api_key")) {
+        if (!std.mem.eql(u8, val, SECRET_MASK)) cfg.doubao_api_key = val;
+    } else if (std.mem.eql(u8, k, "app_key")) cfg.doubao_appkey = val else if (std.mem.eql(u8, k, "voice")) cfg.doubao_voice = val else if (std.mem.eql(u8, k, "bot_name")) cfg.doubao_bot_name = val else if (std.mem.eql(u8, k, "system_role")) cfg.doubao_system_role = val else if (std.mem.eql(u8, k, "speaking_style")) cfg.doubao_speaking_style = val else if (std.mem.eql(u8, k, "websearch_api_key")) {
+        if (!std.mem.eql(u8, val, SECRET_MASK)) cfg.doubao_websearch_api_key = val;
+    } else if (std.mem.eql(u8, k, "end_smooth_window_ms")) cfg.doubao_end_smooth_window_ms = std.fmt.parseInt(u32, val, 10) catch cfg.doubao_end_smooth_window_ms else if (std.mem.eql(u8, k, "s32_shift")) cfg.s32_shift = std.fmt.parseInt(u5, val, 10) catch cfg.s32_shift else if (std.mem.eql(u8, k, "kws_agc")) cfg.kws_agc = isTruthy(val) else if (std.mem.eql(u8, k, "kws_debug_phones")) cfg.kws_debug_phones = isTruthy(val) else if (std.mem.eql(u8, k, "kws_threshold")) cfg.kws_threshold = std.fmt.parseFloat(f32, val) catch cfg.kws_threshold else if (std.mem.eql(u8, k, "kws_score")) cfg.kws_score = std.fmt.parseFloat(f32, val) catch cfg.kws_score else if (std.mem.eql(u8, k, "asr_gain_quiet_rms")) cfg.asr_gain_quiet_rms = std.fmt.parseFloat(f32, val) catch cfg.asr_gain_quiet_rms else if (std.mem.eql(u8, k, "asr_gain_max")) cfg.asr_gain_max = std.fmt.parseFloat(f32, val) catch cfg.asr_gain_max else if (std.mem.eql(u8, k, "vp_wake_sim")) cfg.vp_wake_sim = std.fmt.parseFloat(f32, val) catch cfg.vp_wake_sim else if (std.mem.eql(u8, k, "owner_wake_idle")) cfg.owner_wake_idle = std.fmt.parseFloat(f32, val) catch cfg.owner_wake_idle else if (std.mem.eql(u8, k, "owner_wake_play")) cfg.owner_wake_play = std.fmt.parseFloat(f32, val) catch cfg.owner_wake_play else if (std.mem.eql(u8, k, "guest_wake_idle")) cfg.guest_wake_idle = std.fmt.parseFloat(f32, val) catch cfg.guest_wake_idle else if (std.mem.eql(u8, k, "guest_wake_play")) cfg.guest_wake_play = std.fmt.parseFloat(f32, val) catch cfg.guest_wake_play else if (std.mem.eql(u8, k, "wake_delay_idle_ms")) cfg.wake_delay_idle_ms = std.fmt.parseInt(u32, val, 10) catch cfg.wake_delay_idle_ms else if (std.mem.eql(u8, k, "wake_delay_play_ms")) cfg.wake_delay_play_ms = std.fmt.parseInt(u32, val, 10) catch cfg.wake_delay_play_ms else if (std.mem.eql(u8, k, "cont_skip_hold_ms")) cfg.cont_skip_hold_ms = std.fmt.parseInt(u32, val, 10) catch cfg.cont_skip_hold_ms else if (std.mem.eql(u8, k, "cont_skip_msq")) cfg.cont_skip_msq = std.fmt.parseInt(u32, val, 10) catch cfg.cont_skip_msq else if (std.mem.eql(u8, k, "kws_agc_max")) cfg.kws_agc_max = std.fmt.parseFloat(f32, val) catch cfg.kws_agc_max else if (std.mem.eql(u8, k, "kws_agc_target")) cfg.kws_agc_target = std.fmt.parseFloat(f32, val) catch cfg.kws_agc_target else if (std.mem.eql(u8, k, "ambient_floor_mult")) cfg.ambient_floor_mult = std.fmt.parseFloat(f32, val) catch cfg.ambient_floor_mult else if (std.mem.eql(u8, k, "exit_playback_threshold")) cfg.exit_playback_threshold = std.fmt.parseFloat(f32, val) catch cfg.exit_playback_threshold else if (std.mem.eql(u8, k, "say_hello")) cfg.say_hello = val else if (std.mem.eql(u8, k, "keywords")) cfg.keywords = val else if (std.mem.eql(u8, k, "playback_gain")) cfg.playback_gain = std.fmt.parseFloat(f32, val) catch cfg.playback_gain else if (std.mem.eql(u8, k, "idle_seconds")) cfg.idle_seconds = std.fmt.parseInt(u32, val, 10) catch cfg.idle_seconds else if (std.mem.eql(u8, k, "smart_turn")) cfg.smart_turn = isTruthy(val) else if (std.mem.eql(u8, k, "smart_turn_complete_ms")) cfg.smart_turn_complete_ms = std.fmt.parseInt(u32, val, 10) catch cfg.smart_turn_complete_ms else if (std.mem.eql(u8, k, "servers")) {
+        cfg.open_xiaoai_server_count = 0;
+        var it = std.mem.tokenizeAny(u8, val, ", ");
+        while (it.next()) |u| {
+            if (cfg.open_xiaoai_server_count < config_mod.MAX_SERVERS) {
+                cfg.open_xiaoai_servers_buf[cfg.open_xiaoai_server_count] = u;
+                cfg.open_xiaoai_server_count += 1;
+            }
+        }
+    } else if (std.mem.eql(u8, k, "switch")) cfg.switch_mode = isTruthy(val) else if (std.mem.eql(u8, k, "switch_keywords")) cfg.switch_keywords = val else if (std.mem.eql(u8, k, "voiceprint_enabled")) cfg.voiceprint_enabled = isTruthy(val) else if (std.mem.eql(u8, k, "voiceprint_threshold")) cfg.voiceprint_threshold = std.fmt.parseFloat(f32, val) catch cfg.voiceprint_threshold else if (std.mem.eql(u8, k, "voiceprint_auto_prompt")) cfg.voiceprint_auto_prompt = isTruthy(val) else if (std.mem.eql(u8, k, "web_port")) cfg.web_port = std.fmt.parseInt(u16, val, 10) catch cfg.web_port else if (std.mem.eql(u8, k, "web_password")) {
+        if (!std.mem.eql(u8, val, SECRET_MASK)) cfg.web_password = val;
+    }
+}
+
+fn decodeJsonStringInto(src: []const u8, pos: *usize, dst: []u8) ![]u8 {
+    var i = pos.*;
+    if (i >= src.len or src[i] != '"') return error.InvalidJson;
+    i += 1;
+    var o: usize = 0;
+    while (i < src.len) {
+        const ch = src[i];
+        i += 1;
+        if (ch == '"') {
+            pos.* = i;
+            return dst[0..o];
+        }
+        if (o >= dst.len) return error.BufferTooSmall;
+        if (ch == '\\') {
+            if (i >= src.len) return error.InvalidJson;
+            const esc = src[i];
+            i += 1;
+            dst[o] = switch (esc) {
+                '"' => '"',
+                '\\' => '\\',
+                '/' => '/',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'u' => {
+                    if (i + 4 > src.len) return error.InvalidJson;
+                    const cp = std.fmt.parseInt(u21, src[i .. i + 4], 16) catch return error.InvalidJson;
+                    i += 4;
+                    var ubuf: [4]u8 = undefined;
+                    const ulen = std.unicode.utf8Encode(cp, &ubuf) catch return error.InvalidJson;
+                    if (o + ulen > dst.len) return error.BufferTooSmall;
+                    @memcpy(dst[o..][0..ulen], ubuf[0..ulen]);
+                    o += ulen;
+                    continue;
+                },
+                else => esc,
+            };
+            o += 1;
+        } else {
+            dst[o] = ch;
+            o += 1;
+        }
+    }
+    return error.InvalidJson;
+}
+
+fn skipJsonWs(src: []const u8, pos: *usize) void {
+    while (pos.* < src.len and (src[pos.*] == ' ' or src[pos.*] == '\t' or src[pos.*] == '\r' or src[pos.*] == '\n')) : (pos.* += 1) {}
+}
+
+fn applyFlatJsonConfig(cfg: *config_mod.Config, body: []const u8, pool: []u8) !void {
+    var pos: usize = 0;
+    var pool_pos: usize = 0;
+    skipJsonWs(body, &pos);
+    if (pos >= body.len or body[pos] != '{') return error.InvalidJson;
+    pos += 1;
+    while (pos < body.len) {
+        skipJsonWs(body, &pos);
+        if (pos >= body.len) return error.InvalidJson;
+        if (body[pos] == '}') return;
+        const key = try decodeJsonStringInto(body, &pos, pool[pool_pos..]);
+        pool_pos += key.len;
+        skipJsonWs(body, &pos);
+        if (pos >= body.len or body[pos] != ':') return error.InvalidJson;
+        pos += 1;
+        skipJsonWs(body, &pos);
+        if (pos >= body.len) return error.InvalidJson;
+        var val: []const u8 = "";
+        if (body[pos] == '"') {
+            val = try decodeJsonStringInto(body, &pos, pool[pool_pos..]);
+            pool_pos += val.len;
+        } else {
+            const start = pos;
+            while (pos < body.len and body[pos] != ',' and body[pos] != '}') : (pos += 1) {}
+            val = std.mem.trim(u8, body[start..pos], " \t\r\n");
+            if (val.len == 0 or val[0] == '{' or val[0] == '[') return error.InvalidJson;
+        }
+        applyConfigField(cfg, key, val);
+        skipJsonWs(body, &pos);
+        if (pos < body.len and body[pos] == ',') {
+            pos += 1;
+            continue;
+        }
+        if (pos < body.len and body[pos] == '}') return;
+        return error.InvalidJson;
+    }
+    return error.InvalidJson;
+}
+
 fn handleSaveConfig(io: std.Io, state: *SharedState, body: []const u8, out: []u8) []const u8 {
     // 拷贝当前 INI 作为基准，叠加表单中提交的字段，校验后落盘并置热重载标志
     state.mu.lockUncancelable(io);
@@ -528,33 +653,23 @@ fn handleSaveConfig(io: std.Io, state: *SharedState, body: []const u8, out: []u8
 
     var cfg = config_mod.Config.parseIni(base_ini[0..base_len]) catch config_mod.Config{};
 
-    // 解码表单字段存入临时静态池（确保 cfg 切片在 serializeIni 前有效）
+    // 解码表单或扁平 JSON 字段存入临时静态池（确保 cfg 切片在 serializeIni 前有效）
     var pool: [12 * 1024]u8 = undefined;
     var pool_pos: usize = 0;
-
-    var pairs = std.mem.splitScalar(u8, body, '&');
-    while (pairs.next()) |pair| {
-        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
-        const k = pair[0..eq];
-        const raw_v = pair[eq + 1 ..];
-        const val = urlDecodeInto(raw_v, pool[pool_pos..]) catch continue;
-        pool_pos += val.len;
-
-        if (std.mem.eql(u8, k, "api_key")) {
-            if (!std.mem.eql(u8, val, SECRET_MASK)) cfg.doubao_api_key = val;
-        } else if (std.mem.eql(u8, k, "app_key")) cfg.doubao_appkey = val else if (std.mem.eql(u8, k, "voice")) cfg.doubao_voice = val else if (std.mem.eql(u8, k, "bot_name")) cfg.doubao_bot_name = val else if (std.mem.eql(u8, k, "system_role")) cfg.doubao_system_role = val else if (std.mem.eql(u8, k, "speaking_style")) cfg.doubao_speaking_style = val else if (std.mem.eql(u8, k, "websearch_api_key")) {
-            if (!std.mem.eql(u8, val, SECRET_MASK)) cfg.doubao_websearch_api_key = val;
-        } else if (std.mem.eql(u8, k, "end_smooth_window_ms")) cfg.doubao_end_smooth_window_ms = std.fmt.parseInt(u32, val, 10) catch cfg.doubao_end_smooth_window_ms else if (std.mem.eql(u8, k, "s32_shift")) cfg.s32_shift = std.fmt.parseInt(u5, val, 10) catch cfg.s32_shift else if (std.mem.eql(u8, k, "kws_agc")) cfg.kws_agc = isTruthy(val) else if (std.mem.eql(u8, k, "kws_debug_phones")) cfg.kws_debug_phones = isTruthy(val) else if (std.mem.eql(u8, k, "kws_threshold")) cfg.kws_threshold = std.fmt.parseFloat(f32, val) catch cfg.kws_threshold else if (std.mem.eql(u8, k, "kws_score")) cfg.kws_score = std.fmt.parseFloat(f32, val) catch cfg.kws_score else if (std.mem.eql(u8, k, "asr_gain_quiet_rms")) cfg.asr_gain_quiet_rms = std.fmt.parseFloat(f32, val) catch cfg.asr_gain_quiet_rms else if (std.mem.eql(u8, k, "asr_gain_max")) cfg.asr_gain_max = std.fmt.parseFloat(f32, val) catch cfg.asr_gain_max else if (std.mem.eql(u8, k, "exit_playback_threshold")) cfg.exit_playback_threshold = std.fmt.parseFloat(f32, val) catch cfg.exit_playback_threshold else if (std.mem.eql(u8, k, "say_hello")) cfg.say_hello = val else if (std.mem.eql(u8, k, "keywords")) cfg.keywords = val else if (std.mem.eql(u8, k, "playback_gain")) cfg.playback_gain = std.fmt.parseFloat(f32, val) catch cfg.playback_gain else if (std.mem.eql(u8, k, "idle_seconds")) cfg.idle_seconds = std.fmt.parseInt(u32, val, 10) catch cfg.idle_seconds else if (std.mem.eql(u8, k, "smart_turn")) cfg.smart_turn = isTruthy(val) else if (std.mem.eql(u8, k, "smart_turn_complete_ms")) cfg.smart_turn_complete_ms = std.fmt.parseInt(u32, val, 10) catch cfg.smart_turn_complete_ms else if (std.mem.eql(u8, k, "servers")) {
-            cfg.open_xiaoai_server_count = 0;
-            var it = std.mem.tokenizeAny(u8, val, ", ");
-            while (it.next()) |u| {
-                if (cfg.open_xiaoai_server_count < config_mod.MAX_SERVERS) {
-                    cfg.open_xiaoai_servers_buf[cfg.open_xiaoai_server_count] = u;
-                    cfg.open_xiaoai_server_count += 1;
-                }
-            }
-        } else if (std.mem.eql(u8, k, "switch")) cfg.switch_mode = isTruthy(val) else if (std.mem.eql(u8, k, "switch_keywords")) cfg.switch_keywords = val else if (std.mem.eql(u8, k, "voiceprint_enabled")) cfg.voiceprint_enabled = isTruthy(val) else if (std.mem.eql(u8, k, "voiceprint_threshold")) cfg.voiceprint_threshold = std.fmt.parseFloat(f32, val) catch cfg.voiceprint_threshold else if (std.mem.eql(u8, k, "voiceprint_auto_prompt")) cfg.voiceprint_auto_prompt = isTruthy(val) else if (std.mem.eql(u8, k, "web_port")) cfg.web_port = std.fmt.parseInt(u16, val, 10) catch cfg.web_port else if (std.mem.eql(u8, k, "web_password")) {
-            if (!std.mem.eql(u8, val, SECRET_MASK)) cfg.web_password = val;
+    const trimmed_body = std.mem.trim(u8, body, " \t\r\n");
+    if (trimmed_body.len > 0 and trimmed_body[0] == '{') {
+        applyFlatJsonConfig(&cfg, trimmed_body, &pool) catch {
+            return "{\"ok\":false,\"error\":\"invalid_json\"}";
+        };
+    } else {
+        var pairs = std.mem.splitScalar(u8, body, '&');
+        while (pairs.next()) |pair| {
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+            const k = pair[0..eq];
+            const raw_v = pair[eq + 1 ..];
+            const val = urlDecodeInto(raw_v, pool[pool_pos..]) catch continue;
+            pool_pos += val.len;
+            applyConfigField(&cfg, k, val);
         }
     }
 
@@ -922,6 +1037,10 @@ test "web SharedState builds valid status, config and voiceprints JSON" {
     try std.testing.expect(std.mem.indexOf(u8, cjson, "\"kws_debug_phones\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, cjson, "\"asr_gain_quiet_rms\":78.0") != null);
     try std.testing.expect(std.mem.indexOf(u8, cjson, "\"asr_gain_max\":13.5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cjson, "\"vp_wake_sim\":0.84") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cjson, "\"cont_skip_msq\":260000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cjson, "\"kws_agc_max\":22.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cjson, "\"ambient_floor_mult\":1.38") != null);
     try std.testing.expect(std.mem.indexOf(u8, cjson, "\"web_port\":8080") != null);
 
     const vjson = try buildVoiceprintsJson(io, &st, &buf);
@@ -954,6 +1073,24 @@ test "web SharedState builds valid status, config and voiceprints JSON" {
     try std.testing.expectEqualStrings("real-api-key", saved_cfg.doubao_api_key);
     try std.testing.expectEqualStrings("real-ws-key", saved_cfg.doubao_websearch_api_key);
     try std.testing.expectEqualStrings("real-password", saved_cfg.web_password);
+
+    // 扁平 JSON POST /api/config 解析与热更新（含字符串/数字/布尔/密钥脱敏保护）
+    const json_body =
+        "{\"api_key\":\"***\",\"vp_wake_sim\":0.86,\"owner_wake_idle\":0.19,\"owner_wake_play\":0.23," ++
+        "\"guest_wake_idle\":0.35,\"guest_wake_play\":0.38,\"wake_delay_idle_ms\":260,\"wake_delay_play_ms\":320," ++
+        "\"cont_skip_hold_ms\":180,\"cont_skip_msq\":240000,\"kws_agc_max\":24.0,\"kws_agc_target\":0.095," ++
+        "\"ambient_floor_mult\":1.42,\"kws_debug_phones\":true,\"say_hello\":\"\\u5728\\u5462\"}";
+    const jsave_resp = handleSaveConfig(io, &sec_st, json_body, &out_buf);
+    try std.testing.expect(std.mem.indexOf(u8, jsave_resp, "\"ok\":true") != null);
+    const jcfg = try config_mod.Config.parseIni(sec_st.ini_buf[0..sec_st.ini_len]);
+    try std.testing.expectEqualStrings("real-api-key", jcfg.doubao_api_key);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.86), jcfg.vp_wake_sim, 1e-4);
+    try std.testing.expectEqual(@as(u32, 240000), jcfg.cont_skip_msq);
+    try std.testing.expectApproxEqAbs(@as(f32, 24.0), jcfg.kws_agc_max, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.095), jcfg.kws_agc_target, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.42), jcfg.ambient_floor_mult, 1e-4);
+    try std.testing.expect(jcfg.kws_debug_phones);
+    try std.testing.expectEqualStrings("在呢", jcfg.say_hello);
 
     sec_st.setConfigPath("/nonexistent/dir/config.ini");
     sec_st.config_dirty.store(false, .release);

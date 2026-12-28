@@ -612,8 +612,8 @@ fn runMain(init: std.process.Init) !void {
                         }
                     } else |_| {}
 
-                    log.print("[web] hot-reloaded config (shift={d}, th={d:.2}, score={d:.2}, dbg={any}, qrms={d:.1}, amax={d:.1}, kw={d})\n", .{
-                        cfg.s32_shift, cfg.kws_threshold, cfg.kws_score, kws_debug_phones, cfg.asr_gain_quiet_rms, cfg.asr_gain_max, cg.num_keywords,
+                    log.print("[web] hot-reloaded config (shift={d}, th={d:.2}, score={d:.2}, dbg={any}, qrms={d:.1}, amax={d:.1}, vp_sim={d:.2}, agc={d:.1}/{d:.3}, kw={d})\n", .{
+                        cfg.s32_shift, cfg.kws_threshold, cfg.kws_score, kws_debug_phones, cfg.asr_gain_quiet_rms, cfg.asr_gain_max, cfg.vp_wake_sim, cfg.kws_agc_max, cfg.kws_agc_target, cg.num_keywords,
                     });
                 } else |_| {}
             }
@@ -694,11 +694,11 @@ fn runMain(init: std.process.Init) !void {
                 if (chunk_s32_max > dbg_peak_s32) dbg_peak_s32 = chunk_s32_max;
             }
 
-            // 连说检测：>=200ms 后才允许跳过，门限 shift<=12 为 260000（外放 ×8），且未处于衰减态；
+            // 连说检测：>=cont_skip_hold_ms 后才允许跳过，门限按 cfg.cont_skip_msq 与 s32_shift 缩放（外放 ×8），且未处于衰减态；
             // 跳过时仅清 wake_sound_due_ms，严禁更新 last_wake_sound_ms / wake_sound_played。
             const wake_elapsed_ms: u64 = if (last_ox_wake_ms == 0) 0 else t_now -| last_ox_wake_ms;
             if (wake_sound_due_ms != 0 and
-                router_mod.shouldSkipWakeSound(wake_elapsed_ms, mean_sq, prev_raw_msq, cfg.s32_shift, hw_playing))
+                router_mod.shouldSkipWakeSoundTuned(wake_elapsed_ms, mean_sq, prev_raw_msq, cfg.s32_shift, hw_playing, cfg.cont_skip_hold_ms, cfg.cont_skip_msq))
             {
                 wake_sound_due_ms = 0;
                 log.print("[kws] 检测到连说语音 (elapsed={d}ms, mean_sq={d}, prev={d}, hw={any})，跳过「我在」提示音\n", .{
@@ -726,7 +726,7 @@ fn runMain(init: std.process.Init) !void {
                 const amb_alpha: f32 = if (raw_rms > ambient_rms_ema) 0.008 else 0.04;
                 ambient_rms_ema = std.math.clamp(ambient_rms_ema * (1.0 - amb_alpha) + raw_rms * amb_alpha, 50.0, 240.0);
             }
-            const effective_quiet_rms: f32 = @max(cfg.asr_gain_quiet_rms, ambient_rms_ema * 1.38);
+            const effective_quiet_rms: f32 = @max(cfg.asr_gain_quiet_rms, ambient_rms_ema * cfg.ambient_floor_mult);
             if (!cli.kws_only) {
                 @memcpy(asr_mono[0..out_frames], kws_mono[0..out_frames]);
                 const raw_gain = aec_agc_mod.computeFarFieldAsrGainTuned(
@@ -763,9 +763,9 @@ fn runMain(init: std.process.Init) !void {
                 ox_rt.pushRecordPcm(asr_mono[0..out_frames]);
             }
 
-            // KWS 专用因果 AGC（按 s32_shift 感知调整上限：shift=12 为 14×/9×，播报期 10×/7×）
+            // KWS 专用因果 AGC（按 s32_shift 与热调目标/上限配置）
             if (cfg.kws_agc) {
-                kws_agc.processModeShift(kws_mono[0..out_frames], aec_active, cfg.s32_shift);
+                kws_agc.processModeShiftTuned(kws_mono[0..out_frames], aec_active, cfg.s32_shift, cfg.kws_agc_target, cfg.kws_agc_max);
             }
             const t_kws0 = nowMs(io);
             dsp_total_ms += t_kws0 -| t_dsp0;
@@ -823,11 +823,18 @@ fn runMain(init: std.process.Init) !void {
                                 spk_match = web_state.vp_bank.identify(&feat, cfg.voiceprint_threshold);
                                 web_state.mu.unlock(io);
                             }
-                            const min_score = router_mod.playbackWakeMinScoreWithSim(
+                            const min_score = router_mod.playbackWakeMinScoreTuned(
                                 aec_active,
                                 cfg.voiceprint_enabled and vp_count > 0,
                                 spk_match.is_registered,
                                 spk_match.similarity,
+                                .{
+                                    .vp_wake_sim = cfg.vp_wake_sim,
+                                    .owner_wake_idle = cfg.owner_wake_idle,
+                                    .owner_wake_play = cfg.owner_wake_play,
+                                    .guest_wake_idle = cfg.guest_wake_idle,
+                                    .guest_wake_play = cfg.guest_wake_play,
+                                },
                             );
                             if (hit.score < min_score) {
                                 log.print("[kws] 低分误触发拦截 @{s} score={d:.3} < {d:.2} (aec={any}, reg={any}, sim={d:.3}, f0={d:.1}Hz)\n", .{
@@ -892,8 +899,8 @@ fn runMain(init: std.process.Init) !void {
                                         })) |child| {
                                             if (child.id) |pid| pause_child_pid = pid;
                                         } else |_| {}
-                                        // 2) 外放打断唤醒延迟 340ms 给 mphelper pause 排空，安静态延迟 280ms 防远场混响尾音吞掉「我在」
-                                        const wake_delay_ms: u64 = if (hw_playing or aec_active) 340 else 280;
+                                        // 2) 外放打断唤醒与安静态延迟均由 config.ini / :8080 网页热调
+                                        const wake_delay_ms: u64 = if (hw_playing or aec_active) cfg.wake_delay_play_ms else cfg.wake_delay_idle_ms;
                                         if (wake_child_pid == 0 and
                                             (!wake_sound_played or t_now -| last_wake_sound_ms >= 1500))
                                         {

@@ -610,20 +610,23 @@ func (c *ChatSkill) streamAndPlay(
 	playCtx, cancelPlay := context.WithCancel(ctx)
 	defer cancelPlay()
 
-	// Slow-query comfort cue: silent when first sentence arrives within 1.2s;
-	// otherwise plays cached "正在查询中，请稍候" and serializes real reply playback right behind it.
+	// Slow-query comfort cue: silent when first sentence arrives quickly;
+	// otherwise plays cached "正在查询中，请稍候" (0 disables via agent.slow_wait_cue_ms).
 	c.mu.RLock()
 	cueDelay := c.waitCueDelay
+	cueCfg := c.cfg
 	c.mu.RUnlock()
-	if cueDelay <= 0 {
-		cueDelay = 1200 * time.Millisecond
+	if cueDelay <= 0 && cueCfg != nil {
+		cueDelay = time.Duration(cueCfg.Agent.EffectiveSlowWaitCueMs()) * time.Millisecond
+	} else if cueDelay <= 0 {
+		cueDelay = time.Duration(gateway.DefaultSlowWaitCueMs) * time.Millisecond
 	}
 	var cueMu sync.Mutex
 	var cueCanceled bool
 	var cueTriggered bool
 	var cueDone chan struct{}
 	var cueTimer *time.Timer
-	if sess != nil {
+	if sess != nil && cueDelay > 0 {
 		cueTimer = time.AfterFunc(cueDelay, func() {
 			cueMu.Lock()
 			if cueCanceled || playCtx.Err() != nil || sess.AISpeaking() {

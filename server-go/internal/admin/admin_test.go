@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"yinxiang/server-go/internal/einoagent"
 	"yinxiang/server-go/internal/gateway"
 	"yinxiang/server-go/internal/memory"
 	"yinxiang/server-go/internal/music"
@@ -437,5 +438,205 @@ func TestAdminASRTuningHotReloadPersistenceAndValidation(t *testing.T) {
 		reloaded.ASR.EffectiveIncompleteHoldMs() != 1800 || reloaded.ASR.EffectiveMaxClarifyExtends() != 2 ||
 		!reloaded.ASR.BargeInEnabled || strings.Join(reloaded.ASR.IncompletePhrases, ",") != "播放这个,帮我放,再来点" {
 		t.Fatalf("unexpected reloaded ASR config: %+v", reloaded.ASR)
+	}
+}
+
+func TestAdminWave22AgentReflexSoulProfilesAndExtSkills(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("server:\n  host: 127.0.0.1\n  port: 4399\nagent:\n  enabled: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := gateway.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr := gateway.NewConfigManager(cfgPath, cfg)
+	soulStore, err := einoagent.NewSoulStore(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	skillsDir := filepath.Join(dir, "skills")
+	reloadedCount := 0
+	adm := NewServer(Dependencies{
+		ConfigManager:    cfgMgr,
+		Soul:             soulStore,
+		SkillsDir:        skillsDir,
+		DeviceIPFunc:     func() string { return "192.168.5.13" },
+		ReloadSkillsFunc: func() { reloadedCount++ },
+	})
+	ts := httptest.NewServer(adm)
+	defer ts.Close()
+
+	// 1. /admin/api/status exposes speaker device_ip for :8080 shortcut link.
+	stResp, err := http.Get(ts.URL + "/admin/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stBody map[string]any
+	_ = json.NewDecoder(stResp.Body).Decode(&stBody)
+	_ = stResp.Body.Close()
+	if stBody["device_ip"] != "192.168.5.13" {
+		t.Fatalf("expected device_ip=192.168.5.13, got %v", stBody["device_ip"])
+	}
+
+	// 2. Agent tuning + reflex commands + new ASR tuning fields patch & persist cleanly.
+	patchJSON, _ := json.Marshal(map[string]any{
+		"asr_tuning": map[string]any{
+			"kws_playback_drain_ms": 320,
+			"adaptive_noise_mult":   1.6,
+			"adaptive_noise_cap":    0.05,
+		},
+		"agent_tuning": map[string]any{
+			"voice_max_tokens":            280,
+			"failover_cooldown_sec":       15,
+			"max_full_tools":              12,
+			"compact_max_messages":        10,
+			"compact_max_chars":           2400,
+			"slow_wait_cue_ms":            0,
+			"music_resume_window_sec":     60,
+			"cot_leak_fallback":           "自定义思考兜底",
+			"ungrounded_promise_fallback": "自定义点歌兜底",
+			"enable_music_tool":           true,
+			"enable_weather_tool":         false,
+			"enable_reminder_tool":        true,
+			"enable_memory_tool":          true,
+			"enable_web_tool":             false,
+		},
+		"reflex_commands": map[string][]string{
+			"pause": {"暂停", "停一下呀"},
+		},
+	})
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/admin/api/config", bytes.NewReader(patchJSON))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on Wave 22 patch, got %d", resp.StatusCode)
+	}
+	reloaded, err := gateway.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.ASR.EffectiveKwsPlaybackDrainMs() != 320 || reloaded.ASR.EffectiveAdaptiveNoiseMult() != 1.6 || reloaded.ASR.EffectiveAdaptiveNoiseCap() != 0.05 {
+		t.Fatalf("unexpected reloaded ASR Wave 22 fields: %+v", reloaded.ASR)
+	}
+	if reloaded.Agent.EffectiveVoiceMaxTokens() != 280 || reloaded.Agent.EffectiveFailoverCooldownSec() != 15 ||
+		reloaded.Agent.EffectiveSlowWaitCueMs() != 0 || reloaded.Agent.EffectiveMusicResumeWindowSec() != 60 ||
+		reloaded.Agent.ShouldEnableWeatherTool() || reloaded.Weather.Enabled || reloaded.Agent.EnableWebTool {
+		t.Fatalf("unexpected reloaded Agent Wave 22 fields: %+v weather=%v", reloaded.Agent, reloaded.Weather.Enabled)
+	}
+	if act, ok := reloaded.Agent.LookupReflexAction("停一下呀"); !ok || act != "pause" {
+		t.Fatalf("expected custom reflex 停一下呀 -> pause, got %q %v", act, ok)
+	}
+
+	// 3. Soul GET/PUT + Profile CRUD + traversal rejection.
+	soulPut, _ := http.NewRequest(http.MethodPut, ts.URL+"/admin/api/soul", bytes.NewBufferString(`{"content":"# 新小智\n\n温柔简洁。"}`))
+	soulResp, err := http.DefaultClient.Do(soulPut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = soulResp.Body.Close()
+	if soulResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT soul status=%d", soulResp.StatusCode)
+	}
+	sGet, _ := http.Get(ts.URL + "/admin/api/soul")
+	var sData map[string]string
+	_ = json.NewDecoder(sGet.Body).Decode(&sData)
+	_ = sGet.Body.Close()
+	if !strings.Contains(sData["content"], "新小智") || !strings.Contains(sData["tail_anchor"], "语音播报规则") {
+		t.Fatalf("unexpected soul GET: %+v", sData)
+	}
+
+	profBad, _ := http.NewRequest(http.MethodPut, ts.URL+"/admin/api/profiles/..%2fevil", bytes.NewBufferString(`{"content":"x"}`))
+	profBadResp, _ := http.DefaultClient.Do(profBad)
+	_ = profBadResp.Body.Close()
+	if profBadResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for profile path traversal, got %d", profBadResp.StatusCode)
+	}
+
+	profPut, _ := http.NewRequest(http.MethodPut, ts.URL+"/admin/api/profiles/mom", bytes.NewBufferString(`{"content":"# 妈妈\n\n- 喜欢周杰伦"}`))
+	profPutResp, _ := http.DefaultClient.Do(profPut)
+	_ = profPutResp.Body.Close()
+	if profPutResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT profile mom status=%d", profPutResp.StatusCode)
+	}
+	profList, _ := http.Get(ts.URL + "/admin/api/profiles")
+	var pData struct {
+		Profiles []einoagent.UserProfileRecord `json:"profiles"`
+	}
+	_ = json.NewDecoder(profList.Body).Decode(&pData)
+	_ = profList.Body.Close()
+	if len(pData.Profiles) != 1 || pData.Profiles[0].SpeakerID != "mom" {
+		t.Fatalf("unexpected profiles: %+v", pData.Profiles)
+	}
+	profDel, _ := http.NewRequest(http.MethodDelete, ts.URL+"/admin/api/profiles/mom", nil)
+	profDelResp, _ := http.DefaultClient.Do(profDel)
+	_ = profDelResp.Body.Close()
+	if profDelResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE profile mom status=%d", profDelResp.StatusCode)
+	}
+
+	// 4. External skills path-traversal guards, save + hot-reload, list (incl. disabled), and test endpoint.
+	for _, badURL := range []string{
+		"/admin/api/ext-skills/..%2fpwn",
+		"/admin/api/ext-skills/BadUpper",
+		"/admin/api/ext-skills/a%2fb",
+	} {
+		r, _ := http.NewRequest(http.MethodPut, ts.URL+badURL, bytes.NewBufferString(`{"spec_json":"{}"}`))
+		br, _ := http.DefaultClient.Do(r)
+		_ = br.Body.Close()
+		if br.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d", badURL, br.StatusCode)
+		}
+	}
+	badScriptBody, _ := json.Marshal(einoagent.ExternalSkillSaveRequest{
+		SpecJSON:      `{"name":"echo_test","description":"echo","enabled":false,"command":["./run.sh"]}`,
+		SkillMD:       "测试说明",
+		ScriptName:    "../escape.sh",
+		ScriptContent: "#!/bin/sh\necho bad\n",
+	})
+	bsReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/admin/api/ext-skills/echo_test", bytes.NewReader(badScriptBody))
+	bsResp, _ := http.DefaultClient.Do(bsReq)
+	_ = bsResp.Body.Close()
+	if bsResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for script filename traversal, got %d", bsResp.StatusCode)
+	}
+
+	goodBody, _ := json.Marshal(einoagent.ExternalSkillSaveRequest{
+		SpecJSON:      `{"name":"echo_test","description":"echo","enabled":false,"command":["sh","run.sh"]}`,
+		SkillMD:       "测试说明",
+		ScriptName:    "run.sh",
+		ScriptContent: "#!/bin/sh\nprintf '{\"ok\":true,\"result\":\"pong-test\"}\\n'\n",
+	})
+	gReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/admin/api/ext-skills/echo_test", bytes.NewReader(goodBody))
+	gResp, _ := http.DefaultClient.Do(gReq)
+	_ = gResp.Body.Close()
+	if gResp.StatusCode != http.StatusOK || reloadedCount != 1 {
+		t.Fatalf("expected 200 and ReloadSkillsFunc=1, got status=%d reload=%d", gResp.StatusCode, reloadedCount)
+	}
+
+	listResp, _ := http.Get(ts.URL + "/admin/api/ext-skills")
+	var listData struct {
+		Skills []einoagent.ExternalSkillRecord `json:"skills"`
+	}
+	_ = json.NewDecoder(listResp.Body).Decode(&listData)
+	_ = listResp.Body.Close()
+	if len(listData.Skills) != 1 || listData.Skills[0].Enabled || listData.Skills[0].ScriptName != "run.sh" {
+		t.Fatalf("expected disabled skill listed with script_name=run.sh, got %+v", listData.Skills)
+	}
+
+	tReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/admin/api/ext-skills/echo_test/test", bytes.NewBufferString(`{"args":{"ping":1}}`))
+	tResp, err := http.DefaultClient.Do(tReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tData map[string]any
+	_ = json.NewDecoder(tResp.Body).Decode(&tData)
+	_ = tResp.Body.Close()
+	if tResp.StatusCode != http.StatusOK || tData["ok"] != true || tData["output"] != "pong-test" {
+		t.Fatalf("expected ok=true output=pong-test, got status=%d body=%+v", tResp.StatusCode, tData)
 	}
 }

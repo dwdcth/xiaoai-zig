@@ -2,7 +2,6 @@ package skill
 
 import (
 	"context"
-	"encoding/json"
 	"log"
 	"path/filepath"
 	"reflect"
@@ -69,6 +68,14 @@ type MusicSkill struct {
 	lastHost      string
 	startFn       func(mod *music.Module, ctx context.Context) error
 	onDialogClose func()
+	cfgFn         func() *gateway.Config
+}
+
+// SetConfigGetter registers a callback returning the active gateway.Config for hot-reloaded reflex phrases.
+func (s *MusicSkill) SetConfigGetter(fn func() *gateway.Config) {
+	s.mu.Lock()
+	s.cfgFn = fn
+	s.mu.Unlock()
 }
 
 // NewMusicSkill creates a MusicSkill bound to initial config cfg and device session sess.
@@ -403,30 +410,6 @@ func (s *MusicSkill) ResumeIfPaused() bool {
 	return mod.ResumeIfPaused()
 }
 
-var exactReflexAlias = map[string]string{
-	"暂停":    "暂停",
-	"暂停播放":  "暂停",
-	"继续":    "继续播放",
-	"继续播放":  "继续播放",
-	"停止":    "停止",
-	"停止播放":  "停止",
-	"下一首":   "下一首",
-	"上一首":   "上一首",
-	"下一曲":   "下一首",
-	"上一曲":   "上一首",
-	"下一集":   "下一集",
-	"上一集":   "上一集",
-	"换一首":   "换一首",
-	"换一个":   "换一首",
-	"换个版本":  "换一首",
-	"不是这首":  "换一首",
-	"不是这个":  "换一首",
-	"大点声":   "声音大一点",
-	"小点声":   "声音小一点",
-	"声音大一点": "声音大一点",
-	"声音小一点": "声音小一点",
-}
-
 func normalizeExactReflex(text string) string {
 	var b strings.Builder
 	b.Grow(len(text))
@@ -439,10 +422,27 @@ func normalizeExactReflex(text string) string {
 	return b.String()
 }
 
-// IsExactReflexCommand reports whether text (after trimming whitespace and punctuation)
-// is 100% equal to one of the zero-ambiguity Layer-0 physical playback commands.
+func lookupExactReflexAction(text string, cfg *gateway.Config) (string, bool) {
+	norm := normalizeExactReflex(text)
+	if norm == "" {
+		return "", false
+	}
+	if cfg != nil {
+		return cfg.Agent.LookupReflexAction(norm)
+	}
+	var def gateway.AgentConfig
+	return def.LookupReflexAction(norm)
+}
+
+// IsExactReflexCommand reports whether text matches one of the default Layer-0 physical playback commands.
 func IsExactReflexCommand(text string) bool {
-	_, ok := exactReflexAlias[normalizeExactReflex(text)]
+	_, ok := lookupExactReflexAction(text, nil)
+	return ok
+}
+
+// IsExactReflexCommandWithConfig reports whether text matches a configured Layer-0 physical playback command.
+func IsExactReflexCommandWithConfig(text string, cfg *gateway.Config) bool {
+	_, ok := lookupExactReflexAction(text, cfg)
 	return ok
 }
 
@@ -459,44 +459,33 @@ func (s *MusicSkill) OnEvent(_ context.Context, sess *device.Session, event gate
 		}
 	}
 	mod := s.mod
+	cfgFn := s.cfgFn
 	s.mu.Unlock()
 
 	if mod == nil {
 		return false, nil
 	}
 	if event.Event == "instruction" && event.Data != nil {
+		var cfg *gateway.Config
+		if cfgFn != nil {
+			cfg = cfgFn()
+		}
 		ev := device.ParseInstructionEvent(*event.Data)
-		norm := normalizeExactReflex(ev.Text)
-		canonical, ok := exactReflexAlias[norm]
+		action, ok := lookupExactReflexAction(ev.Text, cfg)
 		if !ok {
 			return false, nil
 		}
-		if (norm == "停止" || norm == "停止播放" || canonical == "换一首") && !mod.HasSession() {
+		if (action == "stop" || action == "switch_variant") && !mod.HasSession() {
 			return false, nil
 		}
-		if canonical == "换一首" {
+		if action == "switch_variant" {
 			mod.PostSwitchAlternative()
 			s.notifyDialogClose()
 			return true, nil
 		}
-		lineObj := map[string]any{
-			"header": map[string]string{
-				"namespace": "SpeechRecognizer",
-				"name":      "RecognizeResult",
-			},
-			"payload": map[string]any{
-				"is_final": true,
-				"results":  []map[string]string{{"text": canonical}},
-			},
-		}
-		lineBytes, _ := json.Marshal(lineObj)
-		wrapBytes, _ := json.Marshal(map[string]string{"NewLine": string(lineBytes)})
-		raw := json.RawMessage(wrapBytes)
-		handled := mod.OnEvent("instruction", &raw)
-		if handled {
-			s.notifyDialogClose()
-		}
-		return handled, nil
+		mod.PostControl(action)
+		s.notifyDialogClose()
+		return true, nil
 	}
 	handled := mod.OnEvent(event.Event, event.Data)
 	return handled, nil
@@ -510,56 +499,4 @@ func (s *MusicSkill) Stop() {
 	if mod != nil {
 		mod.ResetPlayback()
 	}
-}
-
-// ExecuteText dispatches a natural-language music command directly into the in-process MusicSkill module.
-// When AI TTS is currently speaking (e.g. model emitted a filler phrase alongside music_control),
-// execution is deferred asynchronously until AISpeaking drops + 150ms buffer so PlayURL never overlaps TTS
-// and never deadlocks AgentProvider.runLoop waiting for streamAndPlay to exit.
-func (s *MusicSkill) ExecuteText(text string) (bool, string) {
-	s.mu.RLock()
-	mod := s.mod
-	sess := s.sess
-	s.mu.RUnlock()
-	if mod == nil {
-		return false, "音乐模块未启用"
-	}
-	lineObj := map[string]any{
-		"header": map[string]string{
-			"namespace": "SpeechRecognizer",
-			"name":      "RecognizeResult",
-		},
-		"payload": map[string]any{
-			"is_final": true,
-			"results": []map[string]string{
-				{"text": text},
-			},
-		},
-	}
-	lineBytes, _ := json.Marshal(lineObj)
-	wrapBytes, _ := json.Marshal(map[string]string{"NewLine": string(lineBytes)})
-	raw := json.RawMessage(wrapBytes)
-
-	if sess != nil && sess.AISpeaking() {
-		s.notifyDialogClose()
-		go func(target *device.Session, m *music.Module, payload json.RawMessage, cmd string) {
-			deadline := time.Now().Add(10 * time.Second)
-			for target.AISpeaking() && time.Now().Before(deadline) {
-				time.Sleep(25 * time.Millisecond)
-			}
-			time.Sleep(150 * time.Millisecond)
-			s.notifyDialogClose()
-			if !m.OnEvent("instruction", &payload) {
-				log.Printf("⚠️ [music] deferred ExecuteText unmatched: %q", cmd)
-			}
-		}(sess, mod, raw, text)
-		return true, "已安排在语音播报完成后执行音乐指令：" + text
-	}
-
-	handled := mod.OnEvent("instruction", &raw)
-	if !handled {
-		return false, "未匹配到音乐操作：" + text
-	}
-	s.notifyDialogClose()
-	return true, "已提交音乐指令：" + text
 }

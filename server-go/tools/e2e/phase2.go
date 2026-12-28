@@ -152,9 +152,8 @@ func startE2ENode(parent context.Context, name, model, listenHost, advHost strin
 	cfgMgr := gateway.NewConfigManager("", cfg)
 	chatSk := skill.NewChatSkill(cfg, echo, echo.Model())
 	chatSk.SetMemory(memStore)
-	weatherSk := skill.NewWeatherSkill(cfg.Weather, "", nil)
 	musicSk := skill.NewMusicSkill(cfg.Music, nil)
-	router := skill.NewRouter(musicSk, weatherSk, chatSk)
+	router := skill.NewRouter(musicSk, chatSk)
 
 	srv := gateway.NewServer(cfgMgr, gateway.ServerCallbacks{
 		OnConnect: func(_ context.Context, _ *http.Request, host string, _ bool) {
@@ -688,9 +687,9 @@ port = %d
 		return code == http.StatusOK && strings.Contains(body, `"indexed_count":1`)
 	})
 	nodeA.clearObserved()
-	// Wave 20: natural-language "播放晴天" bypasses Layer-0 reflex and executes via Eino MusicPlugin (ExecuteText);
+	// Wave 20/22: natural-language "播放晴天" executes via typed PlaySong (Eino MusicPlugin);
 	// exact reflex commands like "暂停" continue flowing over instruction.log -> MusicSkill.OnEvent.
-	_, _ = nodeA.musicSk.ExecuteText("播放晴天")
+	_, _ = nodeA.musicSk.PlaySong("晴天", "")
 	var playURL string
 	gotMusicURL := nodeA.waitFor(6*time.Second, func() bool {
 		reqs, _ := nodeA.observedSnapshot()

@@ -56,19 +56,20 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:8px;borde
 <button class="btn sec" onclick="act('reload')">热重载配置</button>
 <button class="btn err" onclick="act('restore_native')">熄灯/让位原生小爱</button>
 </div><div id="m0" class="msg"></div></div>
-<details class="card" open><summary style="cursor:pointer;font-size:15px;font-weight:700;color:#f8fafc">远场与唤醒调参（保存即刻生效）</summary>
+<details class="card" open><summary style="cursor:pointer;font-size:15px;font-weight:700;color:#f8fafc">唤醒与远场声学调优（保存即刻生效）</summary>
 <small style="color:var(--mut);display:block;margin:6px 0 8px">安全限制：s32_shift 仅允许 12/13/14（禁用 ≤11 防削波）；勾选音素日志可免 SSH 诊断偏音。</small>
 <div class="row">
-<div><label>s32_shift (12=+12dB 推荐 / 13=+6dB / 14=原厂)</label><select id="ff_shift"><option value="12">12（+12dB 远场推荐）</option><option value="13">13（+6dB）</option><option value="14">14（原厂）</option></select></div>
+<div><label>s32_shift (12=+12dB推荐/13=+6dB/14=原厂)</label><select id="ff_shift"><option value="12">12（+12dB 远场推荐）</option><option value="13">13（+6dB）</option><option value="14">14（原厂）</option></select></div>
 <div><label>kws_threshold (0.10~0.40)</label><input id="ff_th" type="number" step="0.01" min="0.10" max="0.40"></div>
 <div><label>kws_score (1.5~4.0)</label><input id="ff_sc" type="number" step="0.1" min="1.5" max="4.0"></div>
-<div><label>asr_gain_quiet_rms (底噪起点 RMS 10~200)</label><input id="ff_qrms" type="number" step="5" min="10" max="200"></div>
-<div><label>asr_gain_max (远场上行上限 8.0~18.0)</label><input id="ff_amax" type="number" step="0.5" min="8.0" max="18.0"></div>
-<div style="display:flex;align-items:flex-end;padding-bottom:6px"><label style="margin:0"><input id="ff_dbg" type="checkbox" style="width:auto"> 开启 [kws-dbg] 音素日志 (kws_debug_phones)</label></div>
+<div><label>asr_gain_quiet_rms (底噪起点 10~200)</label><input id="ff_qrms" type="number" step="5" min="10" max="200"></div>
+<div><label>asr_gain_max (上行上限 8.0~18.0)</label><input id="ff_amax" type="number" step="0.5" min="8.0" max="18.0"></div>
+<div style="display:flex;align-items:flex-end;padding-bottom:6px"><label style="margin:0"><input id="ff_dbg" type="checkbox" style="width:auto"> 开启音素日志 (kws_debug_phones)</label></div>
 </div>
+<div id="ffExtra" class="row" style="margin-top:6px"></div>
 <label>唤醒词与偏音规则 keywords（每行一条或分号分隔）</label>
 <textarea id="ff_kw" placeholder="小智小智=xiao3 zhi4 xiao3 zhi4"></textarea>
-<div class="btns"><button class="btn ok" type="button" onclick="saveFF()">保存远场参数并实时生效</button></div>
+<div class="btns"><button class="btn ok" type="button" onclick="saveFF()">保存唤醒与声学参数并实时生效</button></div>
 <div id="mff" class="msg"></div>
 </details></div>
 <div id="p1" class="pane">
@@ -146,6 +147,21 @@ $('st_oxio').textContent=(s.ox_record_frames||0)+' / '+(s.ox_play_frames||0);
 const sp=s.speaker;if(sp&&sp.f0_hz>0){$('spk').innerHTML=(sp.registered?('家庭成员：'+esc(sp.name)):'未注册访客')+'<span class="tag '+esc(sp.group)+'">'+esc(sp.group_zh)+'</span>'
 +' <small style="font-weight:400">F0='+sp.f0_hz+'Hz'+(sp.registered?(' · 相似度='+sp.similarity):(' · 老龄指数='+sp.elderly_score))+'</small>';
 $('spkPrompt').textContent=sp.prompt||'（未触发特定人群人设注入）'}}catch(e){}}
+const FF=[
+['vp_wake_sim','高置信主人声纹门槛',0.01,0.5,0.98,0.84],
+['owner_wake_idle','主人安静放行分',0.01,0.1,0.8,0.20],
+['owner_wake_play','主人外放放行分',0.01,0.1,0.8,0.22],
+['guest_wake_idle','访客安静拦截分',0.01,0.15,0.9,0.34],
+['guest_wake_play','访客外放拦截分',0.01,0.15,0.9,0.36],
+['wake_delay_idle_ms','安静在呢延迟ms',10,50,1000,280],
+['wake_delay_play_ms','外放在呢延迟ms',10,50,1000,340],
+['cont_skip_hold_ms','连说尾音等待ms',10,50,600,200],
+['cont_skip_msq','连说能量门限(shift12)',1000,1000,5000000,260000],
+['kws_agc_max','KWS AGC最大增益',0.5,8,30,22],
+['kws_agc_target','KWS AGC目标RMS',0.005,0.03,0.2,0.085],
+['ambient_floor_mult','底噪动态抬升倍数',0.02,1.05,3,1.38]
+];
+$('ffExtra').innerHTML=FF.map(([k,l,st,mn,mx])=>`<div><label>${l} (${k})</label><input id="ff_${k}" type="number" step="${st}" min="${mn}" max="${mx}"></div>`).join('');
 async function loadCfg(){try{const r=await api('/api/config');const c=r.config;const f=$('cf');
 for(const k in c){const el=f.elements[k];if(!el)continue;if(el.type==='checkbox')el.checked=!!c[k];
 else if(k==='keywords')el.value=(c[k]||'').split(';').map(x=>x.trim()).filter(Boolean).join('\n');
@@ -153,10 +169,13 @@ else el.value=c[k]??''}
 $('ff_shift').value=String(c.s32_shift??12);$('ff_th').value=c.kws_threshold??0.16;
 $('ff_sc').value=c.kws_score??2.6;$('ff_qrms').value=c.asr_gain_quiet_rms??85;
 $('ff_amax').value=c.asr_gain_max??10;$('ff_dbg').checked=!!c.kws_debug_phones;
-$('ff_kw').value=(c.keywords||'').split(';').map(x=>x.trim()).filter(Boolean).join('\n')}catch(e){}}
-async function saveFF(){const d={s32_shift:$('ff_shift').value,kws_threshold:$('ff_th').value,kws_score:$('ff_sc').value,
-asr_gain_quiet_rms:$('ff_qrms').value,asr_gain_max:$('ff_amax').value,kws_debug_phones:$('ff_dbg').checked?'true':'false',keywords:$('ff_kw').value};
-try{const r=await api('/api/config',d);msg('mff',r.ok?('已保存至 '+r.saved_to+' 并实时生效'):('保存失败：'+r.error),r.ok);if(r.ok)loadCfg()}catch(e){msg('mff','请求失败',false)}}
+$('ff_kw').value=(c.keywords||'').split(';').map(x=>x.trim()).filter(Boolean).join('\n');
+for(const[k,,,,,d]of FF)$('ff_'+k).value=c[k]??d}catch(e){}}
+async function saveFF(){const d={s32_shift:+$('ff_shift').value,kws_threshold:+$('ff_th').value,kws_score:+$('ff_sc').value,
+asr_gain_quiet_rms:+$('ff_qrms').value,asr_gain_max:+$('ff_amax').value,kws_debug_phones:$('ff_dbg').checked,keywords:$('ff_kw').value};
+for(const[k]of FF)d[k]=+$('ff_'+k).value;
+try{const r=await fetch('/api/config',{method:'POST',headers:{'X-Auth-Token':tok,'Content-Type':'application/json'},body:JSON.stringify(d)}).then(x=>x.json());
+msg('mff',r.ok?('已保存至 '+r.saved_to+' 并实时生效'):('保存失败：'+r.error),r.ok);if(r.ok)loadCfg()}catch(e){msg('mff','请求失败',false)}}
 function addKw(line){const b=$('kwBox');const cur=b.value.split(/\n|;/).map(x=>x.trim()).filter(Boolean);if(!cur.includes(line))cur.push(line);b.value=cur.join('\n')}
 function clrKw(){$('kwBox').value=''}
 async function saveCfg(ev){ev.preventDefault();const f=$('cf');const d={};

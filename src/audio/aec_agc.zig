@@ -684,14 +684,27 @@ pub const KwsAgc = struct {
     }
 
     pub fn processModeShift(self: *KwsAgc, samples: []i16, aec_active: bool, s32_shift: u5) void {
+        self.processModeShiftTuned(samples, aec_active, s32_shift, 0.085, 22.0);
+    }
+
+    pub fn processModeShiftTuned(
+        self: *KwsAgc,
+        samples: []i16,
+        aec_active: bool,
+        s32_shift: u5,
+        idle_target_rms: f64,
+        idle_max_gain: f64,
+    ) void {
         const hi_shift = s32_shift <= 12;
-        const target_rms: f64 = if (hi_shift and !aec_active) 0.085 else 0.075;
+        const eff_target = std.math.clamp(idle_target_rms, 0.03, 0.20);
+        const eff_max = std.math.clamp(idle_max_gain, 8.0, 30.0);
+        const target_rms: f64 = if (hi_shift and !aec_active) eff_target else 0.075;
         const max_gain: f64 = if (hi_shift)
-            (if (aec_active) 10.0 else 22.0)
+            (if (aec_active) 10.0 else eff_max)
         else
             (if (aec_active) 14.0 else 20.0);
         const quiet_max_gain: f64 = if (hi_shift)
-            (if (aec_active) 7.0 else 13.0)
+            (if (aec_active) 7.0 else @min(eff_max, 13.0 * (eff_max / 22.0)))
         else
             (if (aec_active) 10.0 else 14.0);
         const quiet_env_thresh: f64 = if (hi_shift) 2.0e-6 else 5.0e-7;

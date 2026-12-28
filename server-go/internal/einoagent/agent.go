@@ -134,6 +134,11 @@ func (a *EinoAgent) ReloadExternalSkills() {
 	}
 }
 
+// SkillsDir returns the directory scanned for external JSON-Lines skills.
+func (a *EinoAgent) SkillsDir() string {
+	return a.skillsDir
+}
+
 // Name reports the provider label displayed in logs and /admin/api/status.
 func (a *EinoAgent) Name() string {
 	return fmt.Sprintf("eino(%s)", a.bundle.primaryName)
@@ -378,7 +383,7 @@ func (a *EinoAgent) runWithModel(
 		if blocked {
 			log.Printf("🚫 [eino] blocked ungrounded playback promise: %q", s)
 			fallbackTriggered = true
-			return emitText(agent.UngroundedPromiseFallback)
+			return emitText(cfg.Agent.EffectiveUngroundedPromiseFallback(agent.UngroundedPromiseFallback))
 		}
 		return emitText(s)
 	}
@@ -457,7 +462,7 @@ func (a *EinoAgent) runWithModel(
 	}
 	if sanitizer.CoTTripped() && !emittedAny {
 		fallbackTriggered = true
-		err := emitText(agent.CoTLeakFallback)
+		err := emitText(cfg.Agent.EffectiveCoTLeakFallback(agent.CoTLeakFallback))
 		return emittedAny, assistantBuf.String(), fallbackTriggered, err
 	}
 	return emittedAny, assistantBuf.String(), fallbackTriggered, nil
@@ -515,7 +520,8 @@ func (a *EinoAgent) buildEinoMessages(ctx context.Context, speaker string, raw [
 		hist = append(hist, &schema.Message{Role: role, Content: m.Content})
 	}
 
-	compacted := CompactMessages(hist, DefaultCompactMaxMsgs, DefaultCompactMaxChars)
+	cfg := a.activeConfig()
+	compacted := CompactMessages(hist, cfg.Agent.EffectiveCompactMaxMessages(), cfg.Agent.EffectiveCompactMaxChars())
 	out := make([]*schema.Message, 0, len(compacted)+1)
 	out = append(out, schema.SystemMessage(strings.Join(sysParts, "\n\n")))
 	out = append(out, compacted...)

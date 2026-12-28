@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -20,6 +21,253 @@ import (
 
 	"yinxiang/server-go/internal/gateway"
 )
+
+var (
+	externalSkillNameRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,39}$`)
+	externalScriptFileRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+)
+
+// ExternalSkillRecord represents one directory inside <baseDir>/skills/ for /admin management.
+type ExternalSkillRecord struct {
+	Name          string            `json:"name"`
+	Enabled       bool              `json:"enabled"`
+	Spec          ExternalSkillSpec `json:"spec"`
+	SpecJSON      string            `json:"spec_json"`
+	SkillMD       string            `json:"skill_md"`
+	ScriptName    string            `json:"script_name"`
+	ScriptContent string            `json:"script_content"`
+	HasError      bool              `json:"has_error,omitempty"`
+	Error         string            `json:"error,omitempty"`
+}
+
+// ExternalSkillSaveRequest defines the payload accepted when creating or updating a skill via /admin.
+type ExternalSkillSaveRequest struct {
+	SpecJSON      string `json:"spec_json"`
+	SkillMD       string `json:"skill_md"`
+	ScriptName    string `json:"script_name"`
+	ScriptContent string `json:"script_content"`
+}
+
+// ValidateExternalSkillName enforces ^[a-z0-9][a-z0-9_-]{0,39}$ to block path traversal.
+func ValidateExternalSkillName(name string) error {
+	if !externalSkillNameRe.MatchString(name) {
+		return fmt.Errorf("技能名无效（仅允许小写字母/数字开头，字符集 [a-z0-9_-]，长度 1~40）")
+	}
+	return nil
+}
+
+// ValidateExternalScriptFilename enforces a single-layer filename with no path separators or "..".
+func ValidateExternalScriptFilename(filename string) error {
+	if filename == "" {
+		return nil
+	}
+	if strings.Contains(filename, "..") || strings.ContainsAny(filename, `/\`) || !externalScriptFileRe.MatchString(filename) {
+		return fmt.Errorf("脚本文件名无效（仅允许单层文件名，禁止路径分隔符与 ..）")
+	}
+	return nil
+}
+
+func resolveSkillDirSafe(skillsDir, name string) (string, error) {
+	if err := ValidateExternalSkillName(name); err != nil {
+		return "", err
+	}
+	base := filepath.Clean(skillsDir)
+	if base == "" || base == "." {
+		return "", fmt.Errorf("skills 目录未配置")
+	}
+	target := filepath.Clean(filepath.Join(base, name))
+	if filepath.Dir(target) != base {
+		return "", fmt.Errorf("技能路径越界")
+	}
+	return target, nil
+}
+
+func detectEntryScriptName(dir string, cmd []string) string {
+	for _, arg := range cmd {
+		cand := strings.TrimPrefix(strings.TrimSpace(arg), "./")
+		if cand == "" || strings.HasPrefix(cand, "-") || strings.ContainsAny(cand, `/\`) || strings.Contains(cand, "..") {
+			continue
+		}
+		if info, err := os.Stat(filepath.Join(dir, cand)); err == nil && !info.IsDir() {
+			return cand
+		}
+	}
+	// Fallback: pick first non-manifest, non-SKILL.md file in dir.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		n := ent.Name()
+		if n == "skill.json" || n == "SKILL.md" || strings.HasPrefix(n, ".") {
+			continue
+		}
+		return n
+	}
+	return ""
+}
+
+// ListAllExternalSkills scans <skillsDir>/* including disabled skills for /admin visualization and editing.
+func ListAllExternalSkills(skillsDir string) ([]ExternalSkillRecord, error) {
+	if strings.TrimSpace(skillsDir) == "" {
+		return []ExternalSkillRecord{}, nil
+	}
+	entries, err := os.ReadDir(skillsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []ExternalSkillRecord{}, nil
+		}
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	out := make([]ExternalSkillRecord, 0, len(entries))
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		dir := filepath.Join(skillsDir, ent.Name())
+		manifestPath := filepath.Join(dir, "skill.json")
+		rawSpec, rerr := os.ReadFile(manifestPath)
+		if rerr != nil {
+			continue
+		}
+		rec := ExternalSkillRecord{
+			Name:     ent.Name(),
+			SpecJSON: string(rawSpec),
+		}
+		var spec ExternalSkillSpec
+		if jerr := json.Unmarshal(rawSpec, &spec); jerr != nil {
+			rec.HasError = true
+			rec.Error = jerr.Error()
+		} else {
+			rec.Spec = spec
+			rec.Enabled = spec.Enabled == nil || *spec.Enabled
+		}
+		if md, merr := os.ReadFile(filepath.Join(dir, "SKILL.md")); merr == nil {
+			rec.SkillMD = string(md)
+		}
+		if sn := detectEntryScriptName(dir, rec.Spec.Command); sn != "" {
+			rec.ScriptName = sn
+			if sc, serr := os.ReadFile(filepath.Join(dir, sn)); serr == nil {
+				rec.ScriptContent = string(sc)
+			}
+		}
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
+// SaveExternalSkill creates or updates <skillsDir>/<name>/ with strict path-traversal guards.
+func SaveExternalSkill(skillsDir, name string, req ExternalSkillSaveRequest) error {
+	dir, err := resolveSkillDirSafe(skillsDir, name)
+	if err != nil {
+		return err
+	}
+	rawSpec := strings.TrimSpace(req.SpecJSON)
+	if rawSpec == "" {
+		return fmt.Errorf("skill.json 内容不能为空")
+	}
+	if len(rawSpec) > 65536 || len(req.SkillMD) > 65536 || len(req.ScriptContent) > 262144 {
+		return fmt.Errorf("技能文件内容超出大小上限")
+	}
+	var spec ExternalSkillSpec
+	if err := json.Unmarshal([]byte(rawSpec), &spec); err != nil {
+		return fmt.Errorf("skill.json 格式无效: %w", err)
+	}
+	if spec.Name == "" {
+		spec.Name = name
+	} else if strings.TrimSpace(spec.Name) != name {
+		return fmt.Errorf("skill.json 中 name (%q) 必须与 URL 技能名 (%q) 一致", spec.Name, name)
+	}
+	if len(spec.Command) == 0 || strings.TrimSpace(spec.Command[0]) == "" {
+		return fmt.Errorf("skill.json 缺少 command 入口命令")
+	}
+	if len(spec.Parameters) > 0 {
+		var js jsonschema.Schema
+		if err := json.Unmarshal(spec.Parameters, &js); err != nil {
+			return fmt.Errorf("parameters JSON Schema 无效: %w", err)
+		}
+	}
+	scriptName := strings.TrimSpace(req.ScriptName)
+	if err := ValidateExternalScriptFilename(scriptName); err != nil {
+		return err
+	}
+	if scriptName == "skill.json" || scriptName == "SKILL.md" {
+		return fmt.Errorf("脚本文件名不能覆盖 %s", scriptName)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	prettySpec, err := json.MarshalIndent(spec, "", "  ")
+	if err != nil {
+		return err
+	}
+	prettySpec = append(prettySpec, '\n')
+	if err := writeFileAtomic(filepath.Join(dir, "skill.json"), prettySpec, 0o644); err != nil {
+		return err
+	}
+	if err := writeFileAtomic(filepath.Join(dir, "SKILL.md"), []byte(req.SkillMD), 0o644); err != nil {
+		return err
+	}
+	if scriptName != "" {
+		scriptPath := filepath.Join(dir, scriptName)
+		if filepath.Dir(filepath.Clean(scriptPath)) != dir {
+			return fmt.Errorf("脚本路径越界")
+		}
+		if err := writeFileAtomic(scriptPath, []byte(req.ScriptContent), 0o755); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TestExternalSkill invokes an external skill directly with argsJSON and returns output + elapsed ms.
+func TestExternalSkill(ctx context.Context, skillsDir, name string, argsJSON json.RawMessage) (string, int64, error) {
+	dir, err := resolveSkillDirSafe(skillsDir, name)
+	if err != nil {
+		return "", 0, err
+	}
+	rawSpec, err := os.ReadFile(filepath.Join(dir, "skill.json"))
+	if err != nil {
+		return "", 0, fmt.Errorf("未找到技能 %s 的 skill.json", name)
+	}
+	var spec ExternalSkillSpec
+	if err := json.Unmarshal(rawSpec, &spec); err != nil {
+		return "", 0, fmt.Errorf("skill.json 解析失败: %w", err)
+	}
+	spec.Name = strings.TrimSpace(spec.Name)
+	if spec.Name == "" {
+		spec.Name = name
+	}
+	if len(spec.Command) == 0 || strings.TrimSpace(spec.Command[0]) == "" {
+		return "", 0, fmt.Errorf("技能 %s 缺少 command", name)
+	}
+	if spec.TimeoutMs <= 0 {
+		spec.TimeoutMs = defaultExternalTimeoutMs
+	}
+	if spec.TimeoutMs > maxExternalTimeoutMs {
+		spec.TimeoutMs = maxExternalTimeoutMs
+	}
+	p, err := newExternalSkillPlugin(dir, spec, "")
+	if err != nil {
+		return "", 0, err
+	}
+	argsStr := "{}"
+	if len(bytes.TrimSpace(argsJSON)) > 0 {
+		if !json.Valid(argsJSON) {
+			return "", 0, fmt.Errorf("测试参数 args 不是合法 JSON")
+		}
+		argsStr = string(bytes.TrimSpace(argsJSON))
+	}
+	inv := p.tool.(*externalInvokableTool)
+	start := time.Now()
+	out, runErr := inv.InvokableRun(withSpeakerID(ctx, "admin-test"), argsStr)
+	elapsed := time.Since(start).Milliseconds()
+	return out, elapsed, runErr
+}
 
 const (
 	defaultExternalTimeoutMs = 5000

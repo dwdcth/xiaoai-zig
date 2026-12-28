@@ -46,10 +46,14 @@ type SelectedSkills struct {
 // SkillSelector chooses which plugins/tools are exposed to Eino for a given turn.
 type SkillSelector struct{}
 
-// Select returns all enabled plugin tools when online and total tools <= MaxFullToolCount.
-// Otherwise (offline local NPU 3B model or >16 tools), it keeps the core memory plugin plus
+// Select returns all enabled plugin tools when online and total tools <= maxFullTools.
+// Otherwise (offline local NPU 3B model or >maxFullTools), it keeps the core memory plugin plus
 // the Top-3 plugins scored by lexical tag/name relevance to userText.
 func (SkillSelector) Select(ctx context.Context, plugins []SkillPlugin, cfg *gateway.Config, userText string, offline bool) SelectedSkills {
+	maxFull := MaxFullToolCount
+	if cfg != nil {
+		maxFull = cfg.Agent.EffectiveMaxFullTools()
+	}
 	enabled := make([]SkillPlugin, 0, len(plugins))
 	totalTools := 0
 	for _, p := range plugins {
@@ -61,7 +65,7 @@ func (SkillSelector) Select(ctx context.Context, plugins []SkillPlugin, cfg *gat
 	}
 
 	chosen := enabled
-	if offline || totalTools > MaxFullToolCount {
+	if offline || totalTools > maxFull {
 		type scored struct {
 			plugin SkillPlugin
 			score  int

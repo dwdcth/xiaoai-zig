@@ -78,7 +78,7 @@ func TestMusicSkillExactReflexOnlyAndNaturalLanguagePassesThrough(t *testing.T) 
 	for time.Now().Before(deadline) && ms.Status().IndexedCount < 1 {
 		time.Sleep(15 * time.Millisecond)
 	}
-	_, _ = ms.ExecuteText("播放晴天")
+	ms.PlaySong("晴天", "")
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && !ms.Status().Playing {
 		time.Sleep(15 * time.Millisecond)

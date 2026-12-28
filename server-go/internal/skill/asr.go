@@ -552,8 +552,6 @@ func (s *ASRSkill) ReloadConfig(cfg *gateway.Config) error {
 	return nil
 }
 
-const kwsPlaybackDrainSuppressMs = 280
-
 // OnEvent never short-circuits other skills; it resets VAD state and manages the wake window on kws.
 func (s *ASRSkill) OnEvent(_ context.Context, sess *device.Session, event gateway.Event) (bool, error) {
 	switch event.Event {
@@ -571,8 +569,9 @@ func (s *ASRSkill) OnEvent(_ context.Context, sess *device.Session, event gatewa
 		}
 		wasPlaying := kwsPayload.WasPlaying || (sess != nil && sess.Status() == "playing")
 		effSuppressMs := cfg.KwsSuppressMs
-		if wasPlaying && effSuppressMs < kwsPlaybackDrainSuppressMs {
-			effSuppressMs = kwsPlaybackDrainSuppressMs
+		drainMs := cfg.EffectiveKwsPlaybackDrainMs()
+		if wasPlaying && effSuppressMs < drainMs {
+			effSuppressMs = drainMs
 		}
 		now := s.now()
 		s.vadMu.Lock()
@@ -781,7 +780,9 @@ func (s *ASRSkill) effectiveThresholdsLocked(cfg gateway.ASRConfig) (effOnsetThr
 		effOnsetBase = math.Max(0.019, cfg.RMSThreshold*1.45)
 	}
 	effOnsetThresh = math.Max(effOnsetBase, math.Min(0.055, amb*1.65))
-	effSilenceThresh = math.Max(cfg.RMSThreshold, math.Min(0.045, amb*1.45))
+	mult := cfg.EffectiveAdaptiveNoiseMult()
+	capVal := cfg.EffectiveAdaptiveNoiseCap()
+	effSilenceThresh = math.Max(cfg.RMSThreshold, math.Min(capVal, amb*mult))
 	return effOnsetThresh, effSilenceThresh
 }
 
@@ -792,7 +793,7 @@ func (s *ASRSkill) isHoldActiveLocked(cfg gateway.ASRConfig, rms float64) bool {
 	}
 	holdFloor := math.Max(cfg.RMSThreshold*cfg.EffectiveHoldRMSRatio(), floor*1.85)
 	if amb := s.ambientRMS; amb > 0 {
-		if elev := math.Min(0.045, amb*1.45); elev > cfg.RMSThreshold {
+		if elev := math.Min(cfg.EffectiveAdaptiveNoiseCap(), amb*cfg.EffectiveAdaptiveNoiseMult()); elev > cfg.RMSThreshold {
 			holdFloor = math.Max(holdFloor, elev)
 		}
 	}

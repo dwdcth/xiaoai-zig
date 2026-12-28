@@ -285,6 +285,10 @@ func (m *Module) EinoControl(action string, volume *int) (silentOK bool, msg str
 			return true, ""
 		}
 		return false, "没有下一首了"
+	case "next_episode":
+		return m.einoStepEpisode(1)
+	case "prev_episode":
+		return m.einoStepEpisode(-1)
 	case "switch_variant", "switch", "alt", "change":
 		return m.EinoSwitchAlternative()
 	case "prev", "previous":
@@ -370,6 +374,55 @@ func (m *Module) EinoControl(action string, volume *int) (silentOK bool, msg str
 	default:
 		return false, fmt.Sprintf("不支持的音乐控制动作: %s", action)
 	}
+}
+
+// PostControl enqueues an asynchronous Layer-0 control action on the module's serialized worker.
+func (m *Module) PostControl(action string) {
+	m.postJob(func() {
+		defer m.notifyCommandDone()
+		silentOK, msg := m.EinoControl(action, nil)
+		if !silentOK && msg != "" {
+			if p := m.getPlayer(); p != nil {
+				p.Speak(msg)
+			}
+		}
+	})
+}
+
+func (m *Module) einoStepEpisode(delta int) (bool, string) {
+	p := m.getPlayer()
+	var series string
+	var ep int
+	if p != nil {
+		if cur, ok := p.CurrentSong(); ok && cur.Episode > 0 {
+			_, _, series, ep = m.extractCleanTrackMeta(cur)
+		}
+	}
+	if (series == "" || ep <= 0) && m.history != nil {
+		h := m.history.Get()
+		if h.SeriesName != "" && h.Episode > 0 {
+			series, ep = h.SeriesName, h.Episode
+		}
+	}
+	if series == "" || ep <= 0 {
+		if p != nil {
+			if delta > 0 && p.Next() {
+				return true, ""
+			}
+			if delta < 0 && p.Previous() {
+				return true, ""
+			}
+		}
+		if delta > 0 {
+			return false, "没有下一集了"
+		}
+		return false, "没有上一集了"
+	}
+	target := ep + delta
+	if target < 1 {
+		return false, "已经是第一集了"
+	}
+	return m.EinoPlayStory(series, target, false)
 }
 
 // EinoLiveState formats a concise 0ms live playback status line for System Prompt injection.

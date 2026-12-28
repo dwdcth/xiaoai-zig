@@ -590,3 +590,25 @@ func TestEinoFollowUpPromptAndSilentOKChunkingAndLastTurnFallback(t *testing.T) 
 		t.Fatal("expected LastTurnFallback=true after ungrounded playback promise")
 	}
 }
+
+func TestExternalSkillAndSoulValidationHelpers(t *testing.T) {
+	if err := ValidateExternalSkillName("device_health-2"); err != nil {
+		t.Fatalf("valid name rejected: %v", err)
+	}
+	for _, bad := range []string{"", "../x", "a/b", "Upper", "-dash", "a\\b"} {
+		if err := ValidateExternalSkillName(bad); err == nil {
+			t.Fatalf("expected invalid skill name %q rejected", bad)
+		}
+	}
+	for _, bad := range []string{"../run.py", "sub/run.py", "a\\b.sh", "a..b.py"} {
+		if err := ValidateExternalScriptFilename(bad); err == nil {
+			t.Fatalf("expected invalid script filename %q rejected", bad)
+		}
+	}
+	if err := ValidateProfileSpeakerID("爷爷-1"); err != nil {
+		t.Fatalf("valid Han speaker id rejected: %v", err)
+	}
+	if err := ValidateProfileSpeakerID("../root"); err == nil {
+		t.Fatal("expected traversal speaker id rejected")
+	}
+}
