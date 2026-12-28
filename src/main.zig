@@ -526,7 +526,8 @@ fn runMain(init: std.process.Init) !void {
     var last_wake_sound_ms: u64 = 0;
     var last_ox_wake_ms: u64 = 0; // 最近一次唤醒 A 命中时刻（兼作 95ms 混响屏蔽与 45s 会话安全超时基准）
     var ox_dialog_active: bool = false; // 会话全周期保持远场自适应增益（含多轮追问窗），finish/close/45s 超时清零
-    var asr_gain_env: f32 = 1.0; // 帧间语音包络拖尾保持（~360ms 平滑释放，防字间/句尾跌回底噪增益）
+    var asr_gain_env: f32 = 1.0; // 帧间语音包络拖尾保持（硬上限 3 块 ~270ms 平滑释放，防底噪拖住 VAD）
+    var asr_hold_chunks: u8 = 0;
     defer if (builtin.os.tag == .linux and wake_child_pid > 0) lx06_mod.reapBlocking(wake_child_pid);
     defer if (builtin.os.tag == .linux and pause_child_pid > 0) lx06_mod.reapBlocking(pause_child_pid);
 
@@ -560,6 +561,7 @@ fn runMain(init: std.process.Init) !void {
                 last_ox_wake_ms = 0;
                 ox_dialog_active = false;
                 asr_gain_env = 1.0;
+                asr_hold_chunks = 0;
                 zf.reset();
                 kws_dec.reset();
                 chunker.reset();
@@ -715,6 +717,7 @@ fn runMain(init: std.process.Init) !void {
             if (ox_dialog_active and t_now -| last_ox_wake_ms >= 45_000) {
                 ox_dialog_active = false;
                 asr_gain_env = 1.0;
+                asr_hold_chunks = 0;
             }
             const in_post_wake = ox_dialog_active and (t_now -| last_ox_wake_ms < 45_000);
             if (!cli.kws_only) {
@@ -730,10 +733,12 @@ fn runMain(init: std.process.Init) !void {
                 );
                 var asr_gain = raw_gain;
                 if (in_post_wake and !wake_playing and !hw_playing) {
-                    if (raw_gain >= 6.0) {
+                    if (raw_gain >= 7.5) {
                         asr_gain_env = raw_gain;
-                    } else if (asr_gain_env > raw_gain) {
-                        asr_gain_env = @max(raw_gain, asr_gain_env * 0.84);
+                        asr_hold_chunks = 3;
+                    } else if (asr_hold_chunks > 0) {
+                        asr_hold_chunks -= 1;
+                        asr_gain_env = @max(raw_gain, asr_gain_env * 0.82);
                     } else {
                         asr_gain_env = raw_gain;
                     }
@@ -745,6 +750,7 @@ fn runMain(init: std.process.Init) !void {
                     asr_gain = @min(asr_gain_env, 26000.0 / chunk_peak);
                 } else {
                     asr_gain_env = raw_gain;
+                    asr_hold_chunks = 0;
                 }
                 aec_agc_mod.scalePcmS16InPlace(asr_mono[0..out_frames], asr_gain);
                 ox_rt.pushRecordPcm(asr_mono[0..out_frames]);
@@ -902,6 +908,7 @@ fn runMain(init: std.process.Init) !void {
                                     last_ox_wake_ms = 0;
                                     ox_dialog_active = false;
                                     asr_gain_env = 1.0;
+                                    asr_hold_chunks = 0;
                                     ox_rt.requestDispose();
                                     log.print("[kws] 会话退出 -> ox 连接 dispose\n", .{});
                                 }
@@ -944,6 +951,7 @@ fn runMain(init: std.process.Init) !void {
             ox_dialog_active = false;
             last_ox_wake_ms = 0;
             asr_gain_env = 1.0;
+            asr_hold_chunks = 0;
             led.forceOff(io);
             router.current = .idle;
             log.print("[ox] finish_dialog -> 关闭灯环并回到待命\n", .{});

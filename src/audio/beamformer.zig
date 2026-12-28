@@ -330,7 +330,7 @@ pub const Lx06SpatialBeamformer = struct {
 
             const use_card = self.tv_mode;
             if (!freeze_tv_tracker and !self.tv_mode) {
-                // 非 TV 远场 DOA：快攻慢放平滑 EMA + 1.2e-6 远场门限 + 4 帧（40ms）滞回，避免混响乱跳与频繁 crossfade
+                // 非 TV 远场 DOA：快攻慢放平滑 EMA + 3.5e-7 远场门限 + 3 帧（30ms）滞回，避免混响乱跳与频繁 crossfade
                 for (0..NUM_DIRECTIONS) |k| {
                     const e = energies[k];
                     const alpha: f64 = if (e > self.doa_e[k]) 0.35 else 0.08;
@@ -346,13 +346,13 @@ pub const Lx06SpatialBeamformer = struct {
                     }
                     if (self.doa_e[k] < min_e) min_e = self.doa_e[k];
                 }
-                if (best_e > 1.2e-6 and best_e > min_e * 1.25) {
+                if (best_e > 3.5e-7 and best_e > min_e * 1.22) {
                     if (best_k == self.active_dir) {
                         self.doa_cand_frames = 0;
                     } else if (best_e > self.doa_e[self.active_dir] * 1.12) {
                         if (best_k == self.doa_cand_dir) {
                             if (self.doa_cand_frames < 255) self.doa_cand_frames += 1;
-                            if (self.doa_cand_frames >= 4) {
+                            if (self.doa_cand_frames >= 3) {
                                 self.active_dir = best_k;
                                 self.doa_cand_frames = 0;
                             }

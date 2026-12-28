@@ -677,7 +677,7 @@ pub const KwsAgc = struct {
     }
 
     /// 远场增强因果 AGC：`aec_active` 时收紧增益上限避免放大残余回声；
-    /// `s32_shift <= 12`（已 +6dB）时适当收敛上限（14×/9×，播报期 10×/7×）防推高底噪。
+    /// `s32_shift <= 12`（已 +6dB）时安静态提升至 18×/11×（快攻 0.16），播报期保持 10×/7× 防推高回声。
     pub fn processMode(self: *KwsAgc, samples: []i16, aec_active: bool) void {
         self.processModeShift(samples, aec_active, 13);
     }
@@ -686,14 +686,15 @@ pub const KwsAgc = struct {
         const target_rms: f64 = 0.075; // -22.5 dBFS
         const hi_shift = s32_shift <= 12;
         const max_gain: f64 = if (hi_shift)
-            (if (aec_active) 10.0 else 14.0)
+            (if (aec_active) 10.0 else 18.0)
         else
             (if (aec_active) 14.0 else 20.0);
         const quiet_max_gain: f64 = if (hi_shift)
-            (if (aec_active) 7.0 else 9.0)
+            (if (aec_active) 7.0 else 11.0)
         else
             (if (aec_active) 10.0 else 14.0);
         const quiet_env_thresh: f64 = if (hi_shift) 2.0e-6 else 5.0e-7;
+        const attack_alpha: f64 = if (hi_shift and !aec_active) 0.16 else 0.09;
         const peak_ceiling: f64 = 26000.0;
         const knee: f64 = 26000.0;
         const headroom: f64 = 32767.0 - knee; // 6767.0
@@ -715,8 +716,8 @@ pub const KwsAgc = struct {
             self.envelope = (1.0 - env_alpha) * self.envelope + env_alpha * frame_energy;
             const max_g: f64 = if (self.envelope < quiet_env_thresh) quiet_max_gain else max_gain;
             const desired = std.math.clamp(target_rms / @max(@sqrt(self.envelope), 1e-6), 1.0, max_g);
-            // 加快上升沿至 0.09（~100ms 到位），保留快速回落 0.50 保护首字不削波
-            const gain_alpha: f64 = if (desired < self.gain) 0.50 else 0.09;
+            // 加快上升沿（shift<=12 安静态 0.16，其余 0.09），保留快速回落 0.50 保护首字不削波
+            const gain_alpha: f64 = if (desired < self.gain) 0.50 else attack_alpha;
             self.gain = (1.0 - gain_alpha) * self.gain + gain_alpha * desired;
 
             const peak_cap: f64 = if (frame_peak > 1.0) peak_ceiling / frame_peak else max_g;
@@ -928,7 +929,7 @@ test "KwsAgc far-field fast attack boosts weak voice and caps playback gain" {
     var room12: [32000]i16 = undefined;
     for (&room12, 0..) |*s, i| s.* = if ((i & 1) == 0) 60 else -60;
     agc12.processModeShift(&room12, false, 12);
-    try std.testing.expect(agc12.gain <= 14.01);
+    try std.testing.expect(agc12.gain <= 18.01);
     var agc12_pb = KwsAgc{};
     agc12_pb.processModeShift(&room12, true, 12);
     try std.testing.expect(agc12_pb.gain <= 10.01);

@@ -9,7 +9,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
+
+	"github.com/mozillazg/go-pinyin"
 )
 
 // lxResolveMaxAttempts 按打分排序后，最多依次尝试多少个候选取直链。
@@ -526,43 +529,217 @@ func resolveWithQualities(qualities []string, fetch func(quality string) (*LXTra
 	return nil, lastErr
 }
 
-// filterLXSongsBySinger 用于"XX的歌"：只保留歌手字段真的包含 artist 的结果，
+var pinyinInitialsSorted = []string{
+	"zh", "ch", "sh",
+	"b", "p", "m", "f", "d", "t", "n", "l",
+	"g", "k", "h", "j", "q", "x", "r", "z", "c", "s", "y", "w",
+}
+
+var pinyinRhymesSorted = []string{
+	"ang", "eng", "ing", "ong",
+	"uan", "ian", "iao",
+	"ou", "ai", "ei", "ao", "an", "en", "in", "un",
+	"i", "u", "e", "a", "o",
+}
+
+func pinyinRhyme(sy string) string {
+	sy = strings.ToLower(strings.TrimSpace(sy))
+	if sy == "" {
+		return ""
+	}
+	rest := sy
+	for _, ini := range pinyinInitialsSorted {
+		if strings.HasPrefix(rest, ini) && len(rest) > len(ini) {
+			rest = rest[len(ini):]
+			break
+		}
+	}
+	for _, rh := range pinyinRhymesSorted {
+		if strings.HasSuffix(rest, rh) {
+			return rh
+		}
+	}
+	return rest
+}
+
+func allHanRunes(rs []rune) bool {
+	if len(rs) == 0 {
+		return false
+	}
+	for _, r := range rs {
+		if !unicode.Is(unicode.Han, r) {
+			return false
+		}
+	}
+	return true
+}
+
+func hanLCS(a, b []rune) int {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	prev := make([]int, len(b)+1)
+	cur := make([]int, len(b)+1)
+	for _, ra := range a {
+		for j, rb := range b {
+			if ra == rb {
+				cur[j+1] = prev[j] + 1
+			} else if prev[j+1] >= cur[j] {
+				cur[j+1] = prev[j+1]
+			} else {
+				cur[j+1] = cur[j]
+			}
+		}
+		prev, cur = cur, prev
+		clear(cur)
+	}
+	return prev[len(b)]
+}
+
+// fuzzyArtistMatch 在精确/子串未命中时做中文歌手同音/近音纠错匹配：
+// 1) 全拼精确相等（如 "周杰沦" == "周杰伦"）；
+// 2) >=3 个汉字且等长：汉字 LCS >= runeLen-2，且至少 runeLen-1 个位置同音或同尾韵
+//    （如 "布防传奇" vs "凤凰传奇"：LCS="传奇"=2，fang/huang 同 ang 韵 + chuan + qi = 3/4）。
+func fuzzyArtistMatch(queryArtist, candidateSinger string) bool {
+	q := lxNormalize(queryArtist)
+	c := lxNormalize(candidateSinger)
+	if q == "" || c == "" {
+		return false
+	}
+	qPy, _ := toPinyinAndInitials(q)
+	cPy, _ := toPinyinAndInitials(c)
+	if qPy != "" && qPy == cPy {
+		return true
+	}
+	qr := []rune(q)
+	cr := []rune(c)
+	if len(qr) < 3 || len(qr) != len(cr) || !allHanRunes(qr) || !allHanRunes(cr) {
+		return false
+	}
+	if hanLCS(qr, cr) < len(qr)-2 {
+		return false
+	}
+	matched := 0
+	for i := range qr {
+		qs := pinyin.SinglePinyin(qr[i], pinyinArgs)
+		cs := pinyin.SinglePinyin(cr[i], pinyinArgs)
+		if len(qs) == 0 || len(cs) == 0 {
+			continue
+		}
+		if qs[0] == cs[0] || pinyinRhyme(qs[0]) == pinyinRhyme(cs[0]) {
+			matched++
+		}
+	}
+	return matched >= len(qr)-1
+}
+
+// canonicalMatchedArtist 返回歌手字段中与 query 最匹配的规范歌手名（精确/子串优先，其次 fuzzyArtistMatch）。
+func canonicalMatchedArtist(query, singerField string) string {
+	a := lxNormalize(query)
+	if a == "" {
+		return query
+	}
+	parts := lxSingerSplitRe.Split(singerField, -1)
+	for _, raw := range parts {
+		trimmed := strings.TrimSpace(raw)
+		sg := lxNormalize(trimmed)
+		if sg == "" {
+			continue
+		}
+		if sg == a || strings.Contains(sg, a) || strings.Contains(a, sg) {
+			return trimmed
+		}
+	}
+	for _, raw := range parts {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed != "" && fuzzyArtistMatch(a, trimmed) {
+			return trimmed
+		}
+	}
+	return query
+}
+
+func isLXVariantSong(s lxSongInfo) bool {
+	name := lxNormalize(stringField(s, "name"))
+	for _, marker := range lxVariantMarkers {
+		if strings.Contains(name, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// filterLXSongsBySinger 用于"XX的歌"：
+// 1) 优先精确/子串匹配歌手字段；
+// 2) 若无果且 >=2 字，启用 fuzzyArtistMatch（全拼相等或 >=3 字近音尾韵），
+//    按频次锁定最高频规范歌手（如纠错后的 "凤凰传奇"）。
 // 同名歌曲去重（不同音源/版本常会重复出现），并跳过伴奏/DJ 等非原版。
 func filterLXSongsBySinger(artist string, songs []lxSongInfo, limit int) []lxSongInfo {
 	a := lxNormalize(artist)
 	if a == "" {
 		return nil
 	}
-	seen := map[string]bool{}
-	out := make([]lxSongInfo, 0, limit)
+	collect := func(matchFn func(sg string) bool) []lxSongInfo {
+		seen := map[string]bool{}
+		out := make([]lxSongInfo, 0, limit)
+		for _, s := range songs {
+			hit := false
+			for _, sg := range lxSplitSingers(stringField(s, "singer")) {
+				if matchFn(sg) {
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				continue
+			}
+			base := lxBaseName(stringField(s, "name"))
+			if isLXVariantSong(s) || base == "" || seen[base] {
+				continue
+			}
+			seen[base] = true
+			out = append(out, s)
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+		return out
+	}
+
+	if out := collect(func(sg string) bool {
+		return sg == a || strings.Contains(sg, a) || strings.Contains(a, sg)
+	}); len(out) > 0 {
+		return out
+	}
+
+	if utf8.RuneCountInString(a) < 2 {
+		return nil
+	}
+	freq := map[string]int{}
+	order := make([]string, 0, 4)
 	for _, s := range songs {
-		hit := false
+		if isLXVariantSong(s) {
+			continue
+		}
 		for _, sg := range lxSplitSingers(stringField(s, "singer")) {
-			if sg == a || strings.Contains(sg, a) || strings.Contains(a, sg) {
-				hit = true
-				break
+			if fuzzyArtistMatch(a, sg) {
+				if freq[sg] == 0 {
+					order = append(order, sg)
+				}
+				freq[sg]++
 			}
-		}
-		if !hit {
-			continue
-		}
-		name := lxNormalize(stringField(s, "name"))
-		variant := false
-		for _, marker := range lxVariantMarkers {
-			if strings.Contains(name, marker) {
-				variant = true
-				break
-			}
-		}
-		base := lxBaseName(stringField(s, "name"))
-		if variant || base == "" || seen[base] {
-			continue
-		}
-		seen[base] = true
-		out = append(out, s)
-		if limit > 0 && len(out) >= limit {
-			break
 		}
 	}
-	return out
+	bestSinger := ""
+	bestCount := 0
+	for _, sg := range order {
+		if freq[sg] > bestCount {
+			bestCount = freq[sg]
+			bestSinger = sg
+		}
+	}
+	if bestSinger == "" {
+		return nil
+	}
+	return collect(func(sg string) bool { return sg == bestSinger })
 }

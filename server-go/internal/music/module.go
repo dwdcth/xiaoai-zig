@@ -1093,6 +1093,10 @@ func (m *Module) handleContinueStory() bool {
 //   - 搜索无结果不会退化到在线搜索（LX），因为"继续播放故事"场景下用户没有要求搜别的；
 //   - 反馈语用"接着播放"而不是"找到 X 集"，更符合"继续"的语义。
 func (m *Module) playIntent(intent PlayIntent, isContinuation bool) bool {
+	return m.playIntentInner(intent, isContinuation, false)
+}
+
+func (m *Module) playIntentInner(intent PlayIntent, isContinuation, skipWaitCue bool) bool {
 	hasLocalDirs := len(m.config.Dirs) > 0
 	if !hasLocalDirs && m.lx == nil {
 		log.Printf("⚠️ [music] playIntent 中止: dirs 未配置")
@@ -1134,7 +1138,7 @@ func (m *Module) playIntent(intent PlayIntent, isContinuation bool) bool {
 			m.player.Speak(fmt.Sprintf("没有找到%s第%d集，可能是集数超出范围了", intent.SeriesName, intent.Episode))
 			return true
 		}
-		if !useEpisode && m.handleLXPlayWithFallback(intent.SeriesName) {
+		if !useEpisode && m.handleLXPlayOpts(intent.SeriesName, skipWaitCue) {
 			return true
 		}
 		if useEpisode && intent.Episode > 0 {
@@ -1378,6 +1382,10 @@ func (m *Module) handleLXEpisodePlay(epQuery, seriesName string, episode int) bo
 }
 
 func (m *Module) handleLXPlay(keyword string) bool {
+	return m.handleLXPlayOpts(keyword, false)
+}
+
+func (m *Module) handleLXPlayOpts(keyword string, skipWaitCue bool) bool {
 	fallbackLocal := func(reason string) bool {
 		if m.indexer == nil || len(m.config.Dirs) == 0 {
 			if reason != "" {
@@ -1418,17 +1426,25 @@ func (m *Module) handleLXPlay(keyword string) bool {
 		return fallbackLocal("")
 	}
 	ctx := m.context()
-	cueDone := m.startWaitCueAsync()
+	var cueDone <-chan struct{}
+	if !skipWaitCue {
+		cueDone = m.startWaitCueAsync()
+	}
 	abortDone := m.abortXiaoAIAsync()
+	waitCue := func() {
+		if cueDone != nil {
+			<-cueDone
+		}
+	}
 	track, err := m.lx.Resolve(ctx, keyword)
 	if err != nil {
-		<-cueDone
+		waitCue()
 		<-abortDone
 		log.Printf("⚠️ [music/lx] 在线搜索失败: keyword=%q err=%v", keyword, err)
 		return fallbackLocal(LXUserErrorHint(keyword, err))
 	}
 	if track == nil || track.URL == "" {
-		<-cueDone
+		waitCue()
 		<-abortDone
 		log.Printf("⚠️ [music/lx] 在线搜索未返回可播放 URL: keyword=%q", keyword)
 		return fallbackLocal(LXUserErrorHint(keyword, wrapLXError(LXErrEmptyURL, fmt.Errorf("empty url for %q", keyword))))
@@ -1441,7 +1457,7 @@ func (m *Module) handleLXPlay(keyword string) bool {
 	// lx.download=true：后台立即下载，提示音播完后最多再等 1.0s；超时则直链抢先开播，后台静默落盘。
 	if m.config.LX.Download {
 		dlCh := m.startBackgroundDownload(ctx, track, name)
-		<-cueDone
+		waitCue()
 		<-abortDone
 		waitTimer := time.NewTimer(lxStreamFirstDownloadWait)
 		defer waitTimer.Stop()
@@ -1466,7 +1482,7 @@ func (m *Module) handleLXPlay(keyword string) bool {
 			log.Printf("⚡ [music/lx] 下载超过 %v，直链抢先开播并后台静默落盘: %s", lxStreamFirstDownloadWait, name)
 		}
 	} else {
-		<-cueDone
+		waitCue()
 		<-abortDone
 	}
 	m.player.SetExhaustedHandler(nil)

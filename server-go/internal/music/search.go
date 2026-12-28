@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type preparedPart struct {
@@ -321,6 +322,51 @@ func (i *Indexer) SearchByArtist(artist string, maxResults int) []IndexedSong {
 		}
 		if hit {
 			out = append(out, s)
+		}
+	}
+	if len(out) == 0 && utf8.RuneCountInString(lxNormalize(artist)) >= 2 {
+		freq := map[string]int{}
+		order := make([]string, 0, 4)
+		for _, s := range i.songs {
+			if s.ArtistLower == "" {
+				continue
+			}
+			for _, sg := range lxSplitSingers(s.ArtistLower) {
+				matched := false
+				for _, v := range variants {
+					if fuzzyArtistMatch(v, sg) {
+						matched = true
+						break
+					}
+				}
+				if matched {
+					if freq[sg] == 0 {
+						order = append(order, sg)
+					}
+					freq[sg]++
+				}
+			}
+		}
+		bestSinger := ""
+		bestCount := 0
+		for _, sg := range order {
+			if freq[sg] > bestCount {
+				bestCount = freq[sg]
+				bestSinger = sg
+			}
+		}
+		if bestSinger != "" {
+			for _, s := range i.songs {
+				if s.ArtistLower == "" {
+					continue
+				}
+				for _, sg := range lxSplitSingers(s.ArtistLower) {
+					if sg == bestSinger {
+						out = append(out, s)
+						break
+					}
+				}
+			}
 		}
 	}
 	sort.SliceStable(out, func(x, y int) bool { return out[x].Path < out[y].Path })

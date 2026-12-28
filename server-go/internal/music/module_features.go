@@ -261,7 +261,8 @@ func (m *Module) handleArtistPlay(artist string) bool {
 			items := m.player.BuildQueueFromSongs(filtered, "")
 			if len(items) > 0 {
 				if m.announceOnPlay() {
-					_ = m.player.Speak(fmt.Sprintf("好的，找到%d首%s的歌", len(items), artist))
+					displayArtist := canonicalMatchedArtist(artist, items[0].Singer)
+					_ = m.player.Speak(fmt.Sprintf("好的，找到%d首%s的歌", len(items), displayArtist))
 				}
 				m.maybeAbortXiaoAI()
 				m.player.SetExhaustedHandler(nil)
@@ -271,7 +272,9 @@ func (m *Module) handleArtistPlay(artist string) bool {
 		}
 	}
 
+	waitedCue := false
 	if searcher, ok := m.lx.(lxArtistSearcher); ok && m.lx != nil {
+		waitedCue = true
 		cueDone := m.startWaitCueAsync()
 		abortDone := m.abortXiaoAIAsync()
 		cands, err := searcher.SearchArtistSongs(m.context(), artist, m.config.Search.MaxResults)
@@ -312,8 +315,8 @@ func (m *Module) handleArtistPlay(artist string) bool {
 		}
 	}
 
-	// 兜底：当普通关键词处理（本地模糊搜索 → 在线单曲）
-	return m.playIntent(PlayIntent{SeriesName: artist}, false)
+	// 兜底：当普通关键词处理（本地模糊搜索 → 在线单曲），若已播过等待提示音则不再重播
+	return m.playIntentInner(PlayIntent{SeriesName: artist}, false, waitedCue)
 }
 
 // classifyShortCommand 处理短控制口令（暂停/继续/下一首/上一首/收藏/取消收藏）。

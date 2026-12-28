@@ -886,6 +886,182 @@ pub const KeywordDecoder = struct {
         self.num_hyps = 1;
     }
 
+    /// Step 1：计算单条活跃假设的声学 log-softmax（保持 `logprobs` 纯声学）与含 Aho-Corasick 偏置的剪枝分 `scores`。
+    fn fillRowScores(
+        self: *KeywordDecoder,
+        h: usize,
+        logits: []const f32,
+        cg: *const ContextGraph,
+    ) void {
+        const lp_row = self.logprobs[h * VOCAB_SIZE ..][0..VOCAB_SIZE];
+        const sc_row = self.scores[h * VOCAB_SIZE ..][0..VOCAB_SIZE];
+
+        var mx: f32 = logits[0];
+        for (logits[1..]) |v| mx = @max(mx, v);
+        var sum_exp: f32 = 0;
+        for (logits) |v| sum_exp += @exp(v - mx);
+        const lse = mx + @log(sum_exp);
+        const base_lp = self.prev[h].log_prob;
+        const cur_state = self.prev[h].context_state;
+
+        if (cur_state == 0) {
+            for (0..VOCAB_SIZE) |k| {
+                const lp = logits[k] - lse;
+                lp_row[k] = lp;
+                sc_row[k] = base_lp + lp;
+            }
+            // 快速路径：根节点仅直连出边具有非零 token_score（不含 terminal output_score 爆发项防 p=0.000 劫持）
+            for (cg.edgesOf(0)) |e| {
+                if (e.token != BLANK_ID and e.token != UNK_ID and e.token < VOCAB_SIZE) {
+                    const nd = &cg.nodes.items[e.target];
+                    sc_row[e.token] += nd.token_score;
+                }
+            }
+        } else {
+            for (0..VOCAB_SIZE) |k| {
+                const lp = logits[k] - lse;
+                lp_row[k] = lp;
+                var ctx_s: f32 = 0;
+                if (k != BLANK_ID and k != UNK_ID) {
+                    const cres = cg.forwardOneStep(cur_state, @intCast(k));
+                    ctx_s = cres.score - cg.nodes.items[cres.next_state].output_score;
+                }
+                sc_row[k] = base_lp + lp + ctx_s;
+            }
+        }
+    }
+
+    /// Steps 2–4：在已计入 `ctx_score` 的 `scores` 上选 Top-K、扩展合并，并检查全部活跃假设的纯声学触发条件。
+    fn advanceBeam(
+        self: *KeywordDecoder,
+        cg: *const ContextGraph,
+        frame_abs: u32,
+    ) ?KeywordHit {
+        const n_prev = self.num_hyps;
+        // 2) 选 top-K（K <= MAX_ACTIVE_PATHS）
+        const total = n_prev * VOCAB_SIZE;
+        const k_take = @min(self.max_active_paths, total);
+        var top_idx: [MAX_ACTIVE_PATHS]usize = undefined;
+        var top_val: [MAX_ACTIVE_PATHS]f32 = undefined;
+        var filled: usize = 0;
+        for (0..total) |idx| {
+            const val = self.scores[idx];
+            if (filled < k_take) {
+                var pos = filled;
+                while (pos > 0 and val > top_val[pos - 1]) : (pos -= 1) {
+                    top_val[pos] = top_val[pos - 1];
+                    top_idx[pos] = top_idx[pos - 1];
+                }
+                top_val[pos] = val;
+                top_idx[pos] = idx;
+                filled += 1;
+            } else if (val > top_val[k_take - 1]) {
+                var pos = k_take - 1;
+                while (pos > 0 and val > top_val[pos - 1]) : (pos -= 1) {
+                    top_val[pos] = top_val[pos - 1];
+                    top_idx[pos] = top_idx[pos - 1];
+                }
+                top_val[pos] = val;
+                top_idx[pos] = idx;
+            }
+        }
+
+        // 3) 扩展假设 + Aho-Corasick 状态推进 + 相同前缀去重合并（logAdd）
+        // 注意：self.scores[flat_k] 已在 Step 1 剪枝前计入 ctx_score，切勿重复相加。
+        var next_count: usize = 0;
+        for (0..filled) |ti| {
+            const flat_k = top_idx[ti];
+            const h_idx = flat_k / VOCAB_SIZE;
+            const new_tok: u16 = @intCast(flat_k % VOCAB_SIZE);
+
+            var nh = self.prev[h_idx];
+            if (new_tok != BLANK_ID and new_tok != UNK_ID) {
+                if (nh.ys_len < MAX_HYP_TOKENS) {
+                    nh.ys[nh.ys_len] = new_tok;
+                    nh.ys_len += 1;
+                }
+                if (nh.probs_len < MAX_HYP_TOKENS) {
+                    nh.ys_probs[nh.probs_len] = @exp(self.logprobs[flat_k]);
+                    nh.probs_len += 1;
+                }
+                nh.num_trailing_blanks = 0;
+                const cres = cg.forwardOneStep(nh.context_state, new_tok);
+                nh.context_state = cres.next_state;
+                if (cg.nodes.items[nh.context_state].token == -1) {
+                    nh.resetBlank();
+                }
+            } else {
+                nh.num_trailing_blanks +|= 1;
+            }
+            nh.log_prob = self.scores[flat_k];
+
+            // 合并相同 ys 的假设（与 sherpa-onnx Hypotheses::Add 一致）
+            var merged = false;
+            for (0..next_count) |m| {
+                if (self.hyps[m].sameTokens(&nh)) {
+                    const total_lp = logAdd(self.hyps[m].log_prob, nh.log_prob);
+                    if (nh.log_prob > self.hyps[m].log_prob) {
+                        self.hyps[m] = nh;
+                    }
+                    self.hyps[m].log_prob = total_lp;
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged and next_count < MAX_ACTIVE_PATHS) {
+                self.hyps[next_count] = nh;
+                next_count += 1;
+            }
+        }
+        self.num_hyps = next_count;
+
+        if (self.debug_enabled and filled > 0) {
+            const top_tok: u16 = @intCast(top_idx[0] % VOCAB_SIZE);
+            if (top_tok != BLANK_ID and top_tok != UNK_ID) {
+                if (self.debug_toks_len >= self.debug_toks.len) {
+                    std.mem.copyForwards(u16, self.debug_toks[0 .. self.debug_toks.len - 1], self.debug_toks[1..]);
+                    self.debug_toks_len = @intCast(self.debug_toks.len - 1);
+                }
+                self.debug_toks[self.debug_toks_len] = top_tok;
+                self.debug_toks_len += 1;
+                self.debug_blanks = 0;
+            } else {
+                self.debug_blanks +|= 1;
+            }
+        }
+
+        // 4) 仅检查当前得分最优假设（与 sherpa-onnx GetMostProbable 一致），防止低分残影假设（如 p=0.000 拼凑）抢先误触
+        if (self.num_hyps > 0) {
+            var best_i: usize = 0;
+            for (1..self.num_hyps) |i| {
+                if (self.hyps[i].log_prob > self.hyps[best_i].log_prob) best_i = i;
+            }
+            const hyp = &self.hyps[best_i];
+            if (cg.isMatched(hyp.context_state)) |mstate_id| {
+                const ms = &cg.nodes.items[mstate_id];
+                const lvl: usize = ms.level;
+                if (lvl > 0 and hyp.probs_len >= lvl and hyp.num_trailing_blanks > self.num_trailing_blanks) {
+                    var sum_p: f32 = 0;
+                    const start = hyp.probs_len - lvl;
+                    for (hyp.ys_probs[start .. start + lvl]) |p| sum_p += p;
+                    const mean_p = sum_p / @as(f32, @floatFromInt(lvl));
+                    if (mean_p >= ms.ac_threshold) {
+                        const out_hit: KeywordHit = .{
+                            .phrase = ms.phrase,
+                            .score = mean_p,
+                            .keyword_id = ms.keyword_id,
+                            .frame_offset = frame_abs,
+                            .is_exit = std.mem.eql(u8, ms.phrase, "结束"),
+                        };
+                        self.reset();
+                        return out_hit;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     /// 对一帧组 encoder 输出（num_frames × 320）运行紧凑 beam 解码。
     /// 命中唤醒词时自动 reset beam 并返回 KeywordHit。
     pub fn decodeFrames(
@@ -902,147 +1078,15 @@ pub const KeywordDecoder = struct {
             const n_prev = self.num_hyps;
             for (0..n_prev) |h| self.prev[h] = self.hyps[h];
 
-            // 1) 对每条活跃假设跑 decoder + joiner + log_softmax
+            // 1) 对每条活跃假设跑 decoder + joiner + log_softmax（剪枝前计入 ctx_score）
             for (0..n_prev) |h| {
                 const dec_out = try zf.runDecoder(self.prev[h].context());
                 const logits = try zf.runJoiner(enc_frame, dec_out);
-
-                const lp_row = self.logprobs[h * VOCAB_SIZE ..][0..VOCAB_SIZE];
-                const sc_row = self.scores[h * VOCAB_SIZE ..][0..VOCAB_SIZE];
-
-                var mx: f32 = logits[0];
-                for (logits[1..]) |v| mx = @max(mx, v);
-                var sum_exp: f32 = 0;
-                for (logits) |v| sum_exp += @exp(v - mx);
-                const lse = mx + @log(sum_exp);
-                const base_lp = self.prev[h].log_prob;
-                for (0..VOCAB_SIZE) |k| {
-                    const lp = logits[k] - lse;
-                    lp_row[k] = lp;
-                    sc_row[k] = base_lp + lp;
-                }
+                self.fillRowScores(h, logits, cg);
             }
 
-            // 2) 选 top-K（K <= MAX_ACTIVE_PATHS）
-            const total = n_prev * VOCAB_SIZE;
-            const k_take = @min(self.max_active_paths, total);
-            var top_idx: [MAX_ACTIVE_PATHS]usize = undefined;
-            var top_val: [MAX_ACTIVE_PATHS]f32 = undefined;
-            var filled: usize = 0;
-            for (0..total) |idx| {
-                const val = self.scores[idx];
-                if (filled < k_take) {
-                    var pos = filled;
-                    while (pos > 0 and val > top_val[pos - 1]) : (pos -= 1) {
-                        top_val[pos] = top_val[pos - 1];
-                        top_idx[pos] = top_idx[pos - 1];
-                    }
-                    top_val[pos] = val;
-                    top_idx[pos] = idx;
-                    filled += 1;
-                } else if (val > top_val[k_take - 1]) {
-                    var pos = k_take - 1;
-                    while (pos > 0 and val > top_val[pos - 1]) : (pos -= 1) {
-                        top_val[pos] = top_val[pos - 1];
-                        top_idx[pos] = top_idx[pos - 1];
-                    }
-                    top_val[pos] = val;
-                    top_idx[pos] = idx;
-                }
-            }
-
-            // 3) 扩展假设 + Aho-Corasick 打分 + 相同前缀去重合并（logAdd）
-            var next_count: usize = 0;
-            for (0..filled) |ti| {
-                const flat_k = top_idx[ti];
-                const h_idx = flat_k / VOCAB_SIZE;
-                const new_tok: u16 = @intCast(flat_k % VOCAB_SIZE);
-
-                var nh = self.prev[h_idx];
-                var ctx_score: f32 = 0;
-
-                if (new_tok != BLANK_ID and new_tok != UNK_ID) {
-                    if (nh.ys_len < MAX_HYP_TOKENS) {
-                        nh.ys[nh.ys_len] = new_tok;
-                        nh.ys_len += 1;
-                    }
-                    if (nh.probs_len < MAX_HYP_TOKENS) {
-                        nh.ys_probs[nh.probs_len] = @exp(self.logprobs[flat_k]);
-                        nh.probs_len += 1;
-                    }
-                    nh.num_trailing_blanks = 0;
-                    const cres = cg.forwardOneStep(nh.context_state, new_tok);
-                    ctx_score = cres.score;
-                    nh.context_state = cres.next_state;
-                    if (cg.nodes.items[nh.context_state].token == -1) {
-                        nh.resetBlank();
-                    }
-                } else {
-                    nh.num_trailing_blanks +|= 1;
-                }
-                nh.log_prob = self.scores[flat_k] + ctx_score;
-
-                // 合并相同 ys 的假设（与 sherpa-onnx Hypotheses::Add 一致）
-                var merged = false;
-                for (0..next_count) |m| {
-                    if (self.hyps[m].sameTokens(&nh)) {
-                        const total_lp = logAdd(self.hyps[m].log_prob, nh.log_prob);
-                        if (nh.log_prob > self.hyps[m].log_prob) {
-                            self.hyps[m] = nh;
-                        }
-                        self.hyps[m].log_prob = total_lp;
-                        merged = true;
-                        break;
-                    }
-                }
-                if (!merged and next_count < MAX_ACTIVE_PATHS) {
-                    self.hyps[next_count] = nh;
-                    next_count += 1;
-                }
-            }
-            self.num_hyps = next_count;
-
-            // 4) 取最优假设，检查关键词触发条件
-            var best_i: usize = 0;
-            for (1..self.num_hyps) |i| {
-                if (self.hyps[i].log_prob > self.hyps[best_i].log_prob) best_i = i;
-            }
-            const best = &self.hyps[best_i];
-            if (self.debug_enabled and filled > 0) {
-                const top_tok: u16 = @intCast(top_idx[0] % VOCAB_SIZE);
-                if (top_tok != BLANK_ID and top_tok != UNK_ID) {
-                    if (self.debug_toks_len >= self.debug_toks.len) {
-                        std.mem.copyForwards(u16, self.debug_toks[0 .. self.debug_toks.len - 1], self.debug_toks[1..]);
-                        self.debug_toks_len = @intCast(self.debug_toks.len - 1);
-                    }
-                    self.debug_toks[self.debug_toks_len] = top_tok;
-                    self.debug_toks_len += 1;
-                    self.debug_blanks = 0;
-                } else {
-                    self.debug_blanks +|= 1;
-                }
-            }
-            if (cg.isMatched(best.context_state)) |mstate_id| {
-                const ms = &cg.nodes.items[mstate_id];
-                const lvl: usize = ms.level;
-                if (lvl > 0 and best.probs_len >= lvl and best.num_trailing_blanks > self.num_trailing_blanks) {
-                    var sum_p: f32 = 0;
-                    const start = best.probs_len - lvl;
-                    for (best.ys_probs[start .. start + lvl]) |p| sum_p += p;
-                    const mean_p = sum_p / @as(f32, @floatFromInt(lvl));
-                    if (mean_p >= ms.ac_threshold) {
-                        if (hit == null) {
-                            hit = .{
-                                .phrase = ms.phrase,
-                                .score = mean_p,
-                                .keyword_id = ms.keyword_id,
-                                .frame_offset = self.frame_offset + @as(u32, @intCast(t)),
-                                .is_exit = std.mem.eql(u8, ms.phrase, "结束"),
-                            };
-                        }
-                        self.reset();
-                    }
-                }
+            if (self.advanceBeam(cg, self.frame_offset + @as(u32, @intCast(t)))) |h| {
+                if (hit == null) hit = h;
             }
         }
         self.frame_offset += @intCast(num_frames);
@@ -1229,4 +1273,54 @@ test "compileKeywordsConfig converts pinyin shorthand & raw phonemes and builds 
     try std.testing.expect(std.mem.indexOf(u8, compiled_hi, "#0.10") == null);
     try std.testing.expect(std.mem.indexOf(u8, compiled_hi, "#0.15") == null);
     try std.testing.expect(std.mem.indexOf(u8, compiled_hi, ":2.2 #0.22 @小智小智") != null);
+}
+
+test "KeywordDecoder applies ContextGraph bias before top-K pruning and preserves pure acoustic prob" {
+    const gpa = std.testing.allocator;
+    var cg = try ContextGraph.init(gpa, 2.5, 0.05);
+    defer cg.deinit(gpa);
+    const tok_a = tokenId("x").?;
+    const tok_b = tokenId("iǎo").?;
+    try cg.addKeyword(gpa, &.{ tok_a, tok_b }, 2.5, 0.05, "小");
+    try cg.finalize(gpa);
+
+    var dec = KeywordDecoder.init();
+    var logits: [VOCAB_SIZE]f32 = @splat(-20.0);
+
+    // 帧 0/1：9 个诱饵 token 的声学 logit 均高于 target_tok（target_tok = -1.75，blk = -0.5，诱饵 = -1.7；
+    // 经 log_softmax 后 lp(target) ≈ -2.64 -> p ≈ 0.0716 >= 0.05，而 9 个诱饵 lp ≈ -2.59 > -2.64）；
+    // 若剪枝前不加 ctx_score=+2.5，target_tok 会直接被 9 个诱饵 + <blk> 挤出 Top-8。
+    const step_toks = [_]u16{ tok_a, tok_b };
+    for (step_toks, 0..) |target_tok, frame_idx| {
+        @memset(&logits, -20.0);
+        logits[BLANK_ID] = -0.5;
+        var decoys: usize = 0;
+        var k: u16 = 2;
+        while (decoys < 9 and k < VOCAB_SIZE) : (k += 1) {
+            if (k == tok_a or k == tok_b) continue;
+            logits[k] = -1.7;
+            decoys += 1;
+        }
+        logits[target_tok] = -1.75;
+
+        const n_prev = dec.num_hyps;
+        for (0..n_prev) |h| dec.prev[h] = dec.hyps[h];
+        for (0..n_prev) |h| dec.fillRowScores(h, &logits, &cg);
+        // 校验：logprobs 必须保持纯声学概率（< -2.6），scores 对目标 token 已计入 +2.5 偏置
+        if (frame_idx == 0) {
+            try std.testing.expect(dec.logprobs[tok_a] < -2.6);
+            try std.testing.expectApproxEqAbs(dec.logprobs[tok_a] + 2.5, dec.scores[tok_a], 1e-4);
+        }
+        try std.testing.expect(dec.advanceBeam(&cg, @intCast(frame_idx)) == null);
+    }
+
+    // 帧 2：强 <blk> 结束，触发匹配，且命中分数为纯声学平均概率（< 0.12），不混入 ctx_score
+    @memset(&logits, -20.0);
+    logits[BLANK_ID] = 0.0;
+    const n_prev = dec.num_hyps;
+    for (0..n_prev) |h| dec.prev[h] = dec.hyps[h];
+    for (0..n_prev) |h| dec.fillRowScores(h, &logits, &cg);
+    const hit = dec.advanceBeam(&cg, 2) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("小", hit.phrase);
+    try std.testing.expect(hit.score >= 0.05 and hit.score < 0.12);
 }

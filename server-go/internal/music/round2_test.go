@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -555,5 +556,115 @@ func TestConsecutiveResolveFailuresCappedAtFive(t *testing.T) {
 	}
 	if p.HasSession() {
 		t.Fatal("expected no active session after capped resolve failures")
+	}
+}
+
+type stubArtistEmptyLX struct {
+	artistCalls int
+	resolveCall int
+	track       *LXTrack
+}
+
+func (s *stubArtistEmptyLX) Resolve(_ context.Context, _ string) (*LXTrack, error) {
+	s.resolveCall++
+	return s.track, nil
+}
+
+func (s *stubArtistEmptyLX) Download(_ context.Context, _ *LXTrack, _ string) error {
+	return nil
+}
+
+func (s *stubArtistEmptyLX) SearchArtistSongs(_ context.Context, _ string, _ int) ([]LXCandidate, error) {
+	s.artistCalls++
+	return nil, nil
+}
+
+func (s *stubArtistEmptyLX) ResolveCandidate(_ context.Context, _ LXCandidate) (*LXTrack, error) {
+	return nil, nil
+}
+
+func TestFuzzyArtistFilterMatchesPhoenixLegendNotFayeWong(t *testing.T) {
+	songs := []lxSongInfo{
+		{"name": "传奇", "singer": "王菲", "source": "wy"},
+		{"name": "不赴", "singer": "凤凰传奇", "source": "wy"},
+		{"name": "荷塘月色", "singer": "凤凰传奇", "source": "wy"},
+		{"name": "荷塘月色 (伴奏)", "singer": "凤凰传奇", "source": "wy"},
+		{"name": "富士山下", "singer": "陈奕迅", "source": "wy"},
+	}
+	got := filterLXSongsBySinger("布防传奇", songs, 10)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 凤凰传奇 songs, got %d: %+v", len(got), got)
+	}
+	for _, s := range got {
+		if stringField(s, "singer") != "凤凰传奇" {
+			t.Fatalf("expected singer=凤凰传奇, got %+v", s)
+		}
+	}
+	if !fuzzyArtistMatch("周杰沦", "周杰伦") {
+		t.Fatal("expected exact homophone 周杰沦 -> 周杰伦")
+	}
+	if fuzzyArtistMatch("布防传奇", "王菲") || fuzzyArtistMatch("布拉传说", "凤凰传奇") {
+		t.Fatal("expected unrelated artists NOT to fuzzy-match")
+	}
+	if gotArtist := canonicalMatchedArtist("布防传奇", "凤凰传奇"); gotArtist != "凤凰传奇" {
+		t.Fatalf("canonicalMatchedArtist = %q, want 凤凰传奇", gotArtist)
+	}
+
+	cfg := &MusicConfig{Search: SearchConfig{MaxResults: 10}}
+	cfg.ApplyDefaults()
+	idx := NewIndexer(cfg)
+	idx.songs = []IndexedSong{
+		{Path: "/music/凤凰传奇 - 不赴.wav", TitleLower: "不赴", ArtistLower: "凤凰传奇"},
+		{Path: "/music/王菲 - 传奇.wav", TitleLower: "传奇", ArtistLower: "王菲"},
+	}
+	for i := range idx.songs {
+		populateSongSearchFields(&idx.songs[i])
+	}
+	hits := idx.SearchByArtist("布防传奇", 5)
+	if len(hits) != 1 || !strings.Contains(hits[0].Path, "凤凰传奇") {
+		t.Fatalf("SearchByArtist(布防传奇) = %+v, want 凤凰传奇", hits)
+	}
+}
+
+func TestHandleArtistPlayFallbackSpeaksWaitCueOnce(t *testing.T) {
+	cfg := &MusicConfig{
+		Enabled: true,
+		HTTP:    HTTPConfig{Port: 18994, BaseURL: "http://127.0.0.1:18994"},
+		Search:  SearchConfig{MaxResults: 10},
+		LX:      LXConfig{Enabled: true, Download: false},
+	}
+	cfg.ApplyDefaults()
+	m := New(cfg)
+	stub := &stubArtistEmptyLX{track: &LXTrack{Name: "测试曲", Singer: "某歌手", URL: "http://example.com/a.mp3"}}
+	m.lx = stub
+	var mu sync.Mutex
+	waitCueCalls := 0
+	playedURL := ""
+	m.player = NewPlayer(m.fileSrv, m.indexer, WithWatchdog(false))
+	m.player.waitCueFn = func(_, _ string) error {
+		mu.Lock()
+		waitCueCalls++
+		mu.Unlock()
+		return nil
+	}
+	m.player.playURL = func(u string) error {
+		mu.Lock()
+		playedURL = u
+		mu.Unlock()
+		return nil
+	}
+	if !m.handleArtistPlay("完全不存在歌手名") {
+		t.Fatal("expected handleArtistPlay fallback to succeed")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if waitCueCalls != 1 {
+		t.Fatalf("expected SpeakWaitCue called exactly 1 time, got %d", waitCueCalls)
+	}
+	if stub.artistCalls != 1 || stub.resolveCall != 1 {
+		t.Fatalf("expected artistCalls=1 resolveCall=1, got %d/%d", stub.artistCalls, stub.resolveCall)
+	}
+	if playedURL != "http://example.com/a.mp3" {
+		t.Fatalf("unexpected playedURL=%q", playedURL)
 	}
 }
