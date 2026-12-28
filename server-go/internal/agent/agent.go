@@ -6,19 +6,70 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"yinxiang/server-go/internal/memory"
 	"yinxiang/server-go/internal/provider"
 )
 
 const (
-	defaultMaxSteps       = 4
-	defaultFailoverCoolMs = 30000
-	voiceSystemTailAnchor = "【语音播报规则】始终使用简体中文口语化回复，简短自然（通常2到4句话），严禁输出Markdown符号、表格、代码块、URL链接、XML/HTML标签或Emoji；若没听清用户意思，只用一句简短中文温和请对方再说一遍；用户要求讲笑话或故事时直接开讲，不要先加客套前缀或标题；调用music_control时直接发tool_call，不要先输出前置口头客套话；涉及播放、切歌、选集、暂停或继续音乐/故事时，必须实际调用music_control工具，严禁在未调用工具的情况下口头承诺“我给你切过去/马上播放”。"
+	defaultMaxSteps           = 4
+	defaultFailoverCoolMs     = 30000
+	ungroundedPromiseFallback = "没听清你想听什么，可以再说一遍吗？"
+	voiceSystemTailAnchor     = "【语音播报规则】始终使用简体中文口语化回复，简短自然（通常2到4句话），严禁输出Markdown符号、表格、代码块、URL链接、XML/HTML标签或Emoji；若没听清用户意思，只用一句简短中文温和请对方再说一遍；用户要求讲笑话或故事时直接开讲，不要先加客套前缀或标题；调用music_control时直接发tool_call，不要先输出前置口头客套话；涉及播放、切歌、选集、暂停或继续音乐/故事时，必须实际调用music_control工具，未实际调用工具时严禁口头承诺“好的，我这就给你播放/切到/换到/正在播放…”，即使历史对话刚讨论过某个节目或收到疑似误识别的短词，也只能温和请对方再说一遍。"
 )
+
+var ungroundedPlaybackPromiseRe = regexp.MustCompile(`(我(?:这就|马上|现在|立刻)?(?:给|为)你(?:播放?|切(?:到|回|换|过去)|换(?:到|成)|放(?:一?首|个)?)|(?:正在|马上|这就)(?:为你|给你)?(?:播放?|切(?:到|回|换|过去)|换(?:到|成))|我给你切过去)`)
+
+var promiseLeadFillers = []string{"好的", "好呀", "好啊", "好吧", "没问题", "明白了", "明白", "收到", "了解", "可以", "行", "好", "嗯"}
+var promiseLeadStarters = []string{"我这就", "我马上", "我现在", "我立刻", "我给", "我为", "这就", "马上", "正在"}
+
+// shouldHoldPromiseCheck holds back only the opening clause when it still could turn into
+// an ungrounded playback promise (0ms extra delay for normal replies).
+func shouldHoldPromiseCheck(s string) bool {
+	if ungroundedPlaybackPromiseRe.MatchString(s) {
+		return true
+	}
+	if utf8.RuneCountInString(s) >= 36 {
+		return false
+	}
+	for _, r := range s {
+		if r == '。' || r == '！' || r == '？' || r == '\n' {
+			return false
+		}
+	}
+	rest := strings.TrimLeftFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsPunct(r)
+	})
+	if rest == "" {
+		return true
+	}
+	for _, f := range promiseLeadFillers {
+		if strings.HasPrefix(rest, f) {
+			rest = strings.TrimLeftFunc(rest[len(f):], func(r rune) bool {
+				return unicode.IsSpace(r) || unicode.IsPunct(r)
+			})
+			if rest == "" {
+				return true
+			}
+			break
+		}
+		if strings.HasPrefix(f, rest) {
+			return true
+		}
+	}
+	for _, st := range promiseLeadStarters {
+		if strings.HasPrefix(st, rest) || strings.HasPrefix(rest, st) {
+			return true
+		}
+	}
+	return false
+}
 
 // Config configures the in-process AgentProvider.
 type Config struct {
@@ -249,6 +300,26 @@ func (a *AgentProvider) runLoop(ctx context.Context, req provider.ChatRequest, o
 		var assistantText strings.Builder
 		var toolCalls []provider.ToolCall
 		var recvErr error
+		var promiseBuf strings.Builder
+		promiseChecked := emittedAnyText
+
+		flushPromiseBuf := func() error {
+			if promiseBuf.Len() == 0 {
+				return nil
+			}
+			s := promiseBuf.String()
+			promiseBuf.Reset()
+			promiseChecked = true
+			if ungroundedPlaybackPromiseRe.MatchString(s) {
+				log.Printf("🚫 [agent] blocked ungrounded playback promise (no music_control call): %q", s)
+				emittedAnyText = true
+				assistantText.WriteString(ungroundedPromiseFallback)
+				return emit(ungroundedPromiseFallback)
+			}
+			emittedAnyText = true
+			assistantText.WriteString(s)
+			return emit(s)
+		}
 
 		for {
 			chunk, rerr := stream.Recv()
@@ -265,6 +336,16 @@ func (a *AgentProvider) runLoop(ctx context.Context, req provider.ChatRequest, o
 			if chunk.Content != "" {
 				clean := sanitizer.Feed(chunk.Content)
 				if clean != "" {
+					if !promiseChecked {
+						promiseBuf.WriteString(clean)
+						if !shouldHoldPromiseCheck(promiseBuf.String()) {
+							if err := flushPromiseBuf(); err != nil {
+								_ = stream.Close()
+								return err
+							}
+						}
+						continue
+					}
 					emittedAnyText = true
 					assistantText.WriteString(clean)
 					if err := emit(clean); err != nil {
@@ -277,7 +358,7 @@ func (a *AgentProvider) runLoop(ctx context.Context, req provider.ChatRequest, o
 		_ = stream.Close()
 
 		if recvErr != nil {
-			if usePrimary && a.fallback != nil && !emittedAnyText && ctx.Err() == nil {
+			if usePrimary && a.fallback != nil && !emittedAnyText && promiseBuf.Len() == 0 && ctx.Err() == nil {
 				log.Printf("⚠️ [agent] primary stream failed (%v), failing over to %s", recvErr, a.fallback.Name())
 				a.markPrimaryFailure()
 				return a.streamFallbackOnly(ctx, req, messages, emit)
@@ -286,15 +367,44 @@ func (a *AgentProvider) runLoop(ctx context.Context, req provider.ChatRequest, o
 		}
 
 		if tail := sanitizer.Flush(); tail != "" {
-			emittedAnyText = true
-			assistantText.WriteString(tail)
-			if err := emit(tail); err != nil {
-				return err
+			if !promiseChecked {
+				promiseBuf.WriteString(tail)
+			} else {
+				emittedAnyText = true
+				assistantText.WriteString(tail)
+				if err := emit(tail); err != nil {
+					return err
+				}
 			}
 		}
 
 		if len(toolCalls) == 0 {
+			if !promiseChecked {
+				return flushPromiseBuf()
+			}
 			return nil
+		}
+
+		// Model issued real tool calls; flush any buffered lead text without false-blocking it.
+		if !promiseChecked && promiseBuf.Len() > 0 {
+			hasMusic := false
+			for _, tc := range toolCalls {
+				if tc.Function.Name == "music_control" {
+					hasMusic = true
+					break
+				}
+			}
+			if hasMusic {
+				s := promiseBuf.String()
+				promiseBuf.Reset()
+				emittedAnyText = true
+				assistantText.WriteString(s)
+				if err := emit(s); err != nil {
+					return err
+				}
+			} else if err := flushPromiseBuf(); err != nil {
+				return err
+			}
 		}
 
 		// 0ms spoken filler when slow web/encyclopedia tools trigger before any visible text.

@@ -1831,3 +1831,89 @@ func TestASRSkillTailNoiseDoesNotHangPastMaxUtterance(t *testing.T) {
 		t.Fatal("timed out waiting for fast-cut utterance")
 	}
 }
+
+func TestASRSkillFiltersMaxUtteranceNoiseHallucination(t *testing.T) {
+	if !isMaxUtteranceNoiseHallucination("发动机。", 0.045, nil) {
+		t.Fatal("expected short non-command max-utterance '发动机。' filtered")
+	}
+	if !isMaxUtteranceNoiseHallucination("今天天气好", 0.045, nil) {
+		t.Fatal("expected low-RMS 5-rune non-command max-utterance filtered")
+	}
+	if isMaxUtteranceNoiseHallucination("播放晴天。", 0.045, nil) {
+		t.Fatal("expected explicit playback command preserved even if max_utterance_ms hit")
+	}
+	if isMaxUtteranceNoiseHallucination("暂停", 0.045, nil) {
+		t.Fatal("expected exempt control command preserved")
+	}
+	if isMaxUtteranceNoiseHallucination("帮我讲一个关于小熊维尼的睡前故事", 0.045, nil) {
+		t.Fatal("expected normal long utterance preserved")
+	}
+
+	var mu sync.Mutex
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/pcm16" && r.URL.Path != "/v1/audio/transcriptions" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": "发动机。"})
+	}))
+	defer srv.Close()
+
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		Model:          "qwen3-asr",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.013,
+		SilenceMs:      680,
+		MinSpeechMs:    200,
+		MaxUtteranceMs: 800,
+		PreRollMs:      0,
+		SampleRate:     16000,
+		SpeakerID:      "default",
+		KwsSuppressMs:  0,
+	}, "", srv.Client())
+	gotCh := make(chan string, 1)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		gotCh <- device.ParseInstructionEvent(*ev.Data).Text
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	// Continuous noise (amp=1474, RMS=0.045) hits MaxUtteranceMs=800 without silence tail.
+	noise := makePCMFrame(1280, 1474)
+	for i := 0; i < 10; i++ {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", noise, nil))
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := calls
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case txt := <-gotCh:
+		t.Fatalf("expected max-utterance hallucination '发动机。' dropped, got %q", txt)
+	case <-time.After(150 * time.Millisecond):
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("expected 1 ASR call, got %d", calls)
+	}
+}

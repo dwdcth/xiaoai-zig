@@ -100,12 +100,13 @@ type EventDispatcher func(ctx context.Context, sess *device.Session, event gatew
 type BargeInHandler func(sess *device.Session)
 
 type asrJob struct {
-	sess       *device.Session
-	pcm        []byte
-	cfg        gateway.ASRConfig
-	speakerID  string
-	peakRMS    float64
-	inFollowUp bool
+	sess            *device.Session
+	pcm             []byte
+	cfg             gateway.ASRConfig
+	speakerID       string
+	peakRMS         float64
+	inFollowUp      bool
+	hitMaxUtterance bool
 }
 
 type finishResult struct {
@@ -113,6 +114,7 @@ type finishResult struct {
 	speakerID       string
 	peakRMS         float64
 	inFollowUp      bool
+	hitMaxUtterance bool
 	droppedSpeechMs int
 	droppedTotalMs  int
 }
@@ -579,6 +581,7 @@ func (s *ASRSkill) maybeFinishUtteranceLocked(cfg gateway.ASRConfig, rms float64
 	var res finishResult
 	res.peakRMS = s.peakRMS
 	res.inFollowUp = s.inFollowUp
+	res.hitMaxUtterance = s.totalMs >= cfg.MaxUtteranceMs && s.silenceMs < effectiveSilenceMs
 	if s.speechMs >= minSpeech {
 		payload := s.uttBuf
 		// R3-3: trim excess trailing silence beyond 160ms when SilenceMs >= 320 to save ~35% SenseVoice frames.
@@ -753,7 +756,7 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 			}
 		}
 		if len(res.emit) > 0 {
-			s.enqueueJob(asrJob{sess: sess, pcm: res.emit, cfg: cfg, speakerID: res.speakerID, peakRMS: res.peakRMS})
+			s.enqueueJob(asrJob{sess: sess, pcm: res.emit, cfg: cfg, speakerID: res.speakerID, peakRMS: res.peakRMS, hitMaxUtterance: res.hitMaxUtterance})
 		} else if res.droppedSpeechMs > 0 {
 			log.Printf("🔇 [asr] dropped short speech (speech=%dms < %dms, total=%dms, peak_rms=%.3f)", res.droppedSpeechMs, cfg.MinSpeechMs, res.droppedTotalMs, res.peakRMS)
 		}
@@ -854,7 +857,7 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 	}
 
 	if len(res.emit) > 0 {
-		s.enqueueJob(asrJob{sess: sess, pcm: res.emit, cfg: cfg, speakerID: res.speakerID, peakRMS: res.peakRMS, inFollowUp: res.inFollowUp})
+		s.enqueueJob(asrJob{sess: sess, pcm: res.emit, cfg: cfg, speakerID: res.speakerID, peakRMS: res.peakRMS, inFollowUp: res.inFollowUp, hitMaxUtterance: res.hitMaxUtterance})
 	} else if res.droppedSpeechMs > 0 {
 		log.Printf("🔇 [asr] dropped short speech (speech=%dms < %dms, total=%dms, peak_rms=%.3f)", res.droppedSpeechMs, cfg.MinSpeechMs, res.droppedTotalMs, res.peakRMS)
 	}
@@ -901,6 +904,10 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 	s.mu.RLock()
 	ctrlFn := s.isControlCmd
 	s.mu.RUnlock()
+	if job.hitMaxUtterance && isMaxUtteranceNoiseHallucination(text, job.peakRMS, ctrlFn) {
+		log.Printf("🔇 [asr] filtered max-utterance noise (%dms audio -> %dms, rms=%.3f, gain=%.1fx) %q", durMs, elapsedMs, job.peakRMS, gain, text)
+		return
+	}
 	if job.inFollowUp && !isExemptControlText(text, ctrlFn) && isFollowUpNoiseHallucination(text, job.peakRMS) {
 		log.Printf("🔇 [asr] filtered follow-up noise (%dms audio -> %dms, rms=%.3f, gain=%.1fx) %q", durMs, elapsedMs, job.peakRMS, gain, text)
 		return
@@ -1144,6 +1151,38 @@ func isExemptControlText(text string, ctrlFn func(string) bool) bool {
 	core := stripPunctAndSpace(text)
 	switch core {
 	case "停", "停止", "暂停", "继续", "闭嘴", "退出", "关机", "再见", "拜拜", "退下", "下一首", "上一首":
+		return true
+	}
+	return false
+}
+
+var actionVerbPrefixes = []string{"播放", "放", "暂停", "继续", "停止", "打开", "关闭", "切换", "切到", "换", "查", "讲", "提醒", "定", "调", "声音", "音量"}
+
+func hasActionVerbPrefix(text string) bool {
+	trimmed := strings.TrimLeftFunc(text, isWakeTrimRune)
+	for _, p := range actionVerbPrefixes {
+		if strings.HasPrefix(trimmed, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// isMaxUtteranceNoiseHallucination drops short non-command nouns emitted only because
+// the 8s max_utterance_ms cap forced a flush (e.g. "发动机。" after 8s of amplified noise).
+func isMaxUtteranceNoiseHallucination(text string, peakRMS float64, ctrlFn func(string) bool) bool {
+	if isExemptControlText(text, ctrlFn) || hasActionVerbPrefix(text) {
+		return false
+	}
+	core := stripPunctAndSpace(text)
+	if core == "" {
+		return true
+	}
+	n := utf8.RuneCountInString(core)
+	if n <= 4 {
+		return true
+	}
+	if peakRMS < 0.06 && n <= 5 {
 		return true
 	}
 	return false

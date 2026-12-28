@@ -495,8 +495,6 @@ fn runMain(init: std.process.Init) !void {
     var fb_chunk: [zipformer_mod.CHUNK_SIZE * fbank_mod.NUM_BINS]f32 = undefined;
 
     var aec_cooldown_chunks: u8 = 0;
-    var quiet_chunks: u8 = 0;
-    var kws_was_sleeping = false;
     var led_test_off_at_ms: u64 = 0;
     var last_poll_ms: u64 = 0;
     var last_diag_ms: u64 = nowMs(io);
@@ -644,20 +642,14 @@ fn runMain(init: std.process.Init) !void {
             // 12 向波束成形（自播报期间冻结 TV 方向追踪）
             _ = bf.process(pcm16_8ch[0 .. out_frames * 8], 8, ref_playing, kws_mono[0..out_frames]);
 
-            // 深度静默门控（未过 AGC 的干净波束能量 < 180 ≈ RMS 13.4 连续 45 块 ≈ 4.05s 才休眠，
-            // 避免 3-5m 远场弱起音（mean_sq 180..900）被截断或反复硬清隐状态；chunker 休眠期保留 64 帧 = 640ms 上下文）
+            // 计算未过 AGC 的干净波束能量，仅用于 180ms 连说检测（常驻热跑 KWS，不再静默休眠/硬清隐状态，
+            // 彻底消除长时间安静后第一次远场唤醒弱起音被 zf.reset()/kws_dec.reset() 吞掉的问题）
             var raw_energy_sq: u64 = 0;
             for (kws_mono[0..out_frames]) |s| {
                 const v: i64 = s;
                 raw_energy_sq += @intCast(v * v);
             }
             const mean_sq = raw_energy_sq / @max(out_frames, 1);
-            if (!ref_playing and aec_cooldown_chunks == 0 and mean_sq < 180) {
-                if (quiet_chunks < 255) quiet_chunks += 1;
-            } else {
-                quiet_chunks = 0;
-            }
-            const kws_sleeping = quiet_chunks >= 45;
 
             // 180ms 连说检测：若唤醒后用户没有停顿等「我在」而是直接继续说话，立刻取消本地提示音免抢嘴
             if (wake_sound_due_ms != 0 and mean_sq >= 2200) {
@@ -675,7 +667,7 @@ fn runMain(init: std.process.Init) !void {
             web_state.feedRecordingAudio(io, kws_mono[0..out_frames]);
 
             // open-xiaoai record 上行桥：永不因 wake_playing 物理关麦，确保一句话连说 0 丢字；
-            // wake_playing 固定 1.5×；唤醒后 6.5s 内轻量峰值保护自适应拉升至 10.5×~18.0×（0.80 tanh 防爆音）。
+            // wake_playing 固定 1.5×；唤醒后 6.5s 内底噪 (<45 RMS) 保守 6.5×，真语音平滑自适应 10.5×~16.0×（0.80 tanh 防爆音）。
             const in_post_wake = (last_ox_wake_ms != 0 and t_now -| last_ox_wake_ms < 6500);
             if (!cli.kws_only) {
                 @memcpy(asr_mono[0..out_frames], kws_mono[0..out_frames]);
@@ -691,136 +683,125 @@ fn runMain(init: std.process.Init) !void {
             const t_kws0 = nowMs(io);
             dsp_total_ms += t_kws0 -| t_dsp0;
 
-            // 原生让位 2s 窗内不喂 KWS；深度静默期仅更新 Fbank 左上下文环形帧
+            // 原生让位 2s 窗内不喂 KWS；其余时间全天候常驻热跑流式 Zipformer（消除冷启动硬重置）
             if (!native_mon.isBlocked(t_now)) {
-                if (kws_sleeping) {
-                    _ = chunker.acceptPcmS16(kws_mono[0..out_frames]);
-                    chunker.trimToTail(zipformer_mod.LEFT_CONTEXT);
-                    kws_was_sleeping = true;
-                } else {
-                    if (kws_was_sleeping) {
-                        zf.reset();
-                        kws_dec.reset();
-                        kws_was_sleeping = false;
-                    }
-                    var fed: usize = 0;
-                    while (fed < out_frames) {
-                        fed += chunker.acceptPcmS16(kws_mono[fed..out_frames]);
-                        while (chunker.popChunk(&fb_chunk)) {
-                            const t_e0 = nowMs(io);
-                            const enc_out = try zf.runEncoderChunk(&fb_chunk);
-                            const t_e1 = nowMs(io);
-                            enc_total_ms += t_e1 -| t_e0;
-                            kws_steps += 1;
-                            const hit_opt = try kws_dec.decodeFrames(&zf, enc_out, &cg);
-                            dec_total_ms += nowMs(io) -| t_e1;
-                            if (hit_opt) |hit| {
-                                // 唤醒瞬间提取声纹 + 老人/小孩零样本人群识别（复用 enc_out，耗时 <2ms）；
-                                // 在写遥测/触发打断前先做播报期声纹分级置信度门限校验，抑制 TTS/故事近音自唤醒。
-                                var spk_match = voiceprint_mod.MatchResult{};
-                                var prompt_buf: [512]u8 = undefined;
-                                var spk_prompt: []const u8 = "";
-                                var vp_count: usize = 0;
-                                if (cfg.voiceprint_enabled) {
-                                    const tail = VP_RING_LEN - vp_ring_pos;
-                                    @memcpy(vp_win[0..tail], vp_ring[vp_ring_pos..VP_RING_LEN]);
-                                    @memcpy(vp_win[tail..VP_RING_LEN], vp_ring[0..vp_ring_pos]);
-                                    const feat = voiceprint_mod.extractFeatures(vp_win, enc_out);
-                                    web_state.mu.lockUncancelable(io);
-                                    vp_count = web_state.vp_bank.count();
-                                    spk_match = web_state.vp_bank.identify(&feat, cfg.voiceprint_threshold);
-                                    web_state.mu.unlock(io);
-                                }
-                                const min_score = router_mod.playbackWakeMinScore(
-                                    aec_active,
-                                    cfg.voiceprint_enabled and vp_count > 0,
-                                    spk_match.is_registered,
-                                );
-                                if (hit.score < min_score) {
-                                    log.print("[kws] 低分误触发拦截 @{s} score={d:.3} < {d:.2} (aec={any}, reg={any}, f0={d:.1}Hz)\n", .{
-                                        hit.phrase, hit.score, min_score, aec_active, spk_match.is_registered, spk_match.f0_median_hz,
-                                    });
-                                    kws_dec.reset();
-                                    continue;
-                                }
-                                log.print("[kws] HIT @{s} score={d:.3} frame={d}\n", .{
-                                    hit.phrase, hit.score, hit.frame_offset,
+                var fed: usize = 0;
+                while (fed < out_frames) {
+                    fed += chunker.acceptPcmS16(kws_mono[fed..out_frames]);
+                    while (chunker.popChunk(&fb_chunk)) {
+                        const t_e0 = nowMs(io);
+                        const enc_out = try zf.runEncoderChunk(&fb_chunk);
+                        const t_e1 = nowMs(io);
+                        enc_total_ms += t_e1 -| t_e0;
+                        kws_steps += 1;
+                        const hit_opt = try kws_dec.decodeFrames(&zf, enc_out, &cg);
+                        dec_total_ms += nowMs(io) -| t_e1;
+                        if (hit_opt) |hit| {
+                            // 唤醒瞬间提取声纹 + 老人/小孩零样本人群识别（复用 enc_out，耗时 <2ms）；
+                            // 在写遥测/触发打断前先做播报期声纹分级置信度门限校验，抑制 TTS/故事近音自唤醒。
+                            var spk_match = voiceprint_mod.MatchResult{};
+                            var prompt_buf: [512]u8 = undefined;
+                            var spk_prompt: []const u8 = "";
+                            var vp_count: usize = 0;
+                            if (cfg.voiceprint_enabled) {
+                                const tail = VP_RING_LEN - vp_ring_pos;
+                                @memcpy(vp_win[0..tail], vp_ring[vp_ring_pos..VP_RING_LEN]);
+                                @memcpy(vp_win[tail..VP_RING_LEN], vp_ring[0..vp_ring_pos]);
+                                const feat = voiceprint_mod.extractFeatures(vp_win, enc_out);
+                                web_state.mu.lockUncancelable(io);
+                                vp_count = web_state.vp_bank.count();
+                                spk_match = web_state.vp_bank.identify(&feat, cfg.voiceprint_threshold);
+                                web_state.mu.unlock(io);
+                            }
+                            const min_score = router_mod.playbackWakeMinScore(
+                                aec_active,
+                                cfg.voiceprint_enabled and vp_count > 0,
+                                spk_match.is_registered,
+                            );
+                            if (hit.score < min_score) {
+                                log.print("[kws] 低分误触发拦截 @{s} score={d:.3} < {d:.2} (aec={any}, reg={any}, f0={d:.1}Hz)\n", .{
+                                    hit.phrase, hit.score, min_score, aec_active, spk_match.is_registered, spk_match.f0_median_hz,
                                 });
-                                if (cfg.voiceprint_enabled) {
-                                    spk_prompt = voiceprint_mod.formatSpeakerPrompt(&spk_match, &prompt_buf);
-                                    web_state.mu.lockUncancelable(io);
-                                    web_state.metrics.setWake(hit.phrase, hit.score);
-                                    web_state.metrics.setSpeaker(spk_match, spk_prompt);
-                                    web_state.mu.unlock(io);
-                                    if (cfg.voiceprint_auto_prompt) {
-                                        o2_sess.setSpeakerPrompt(spk_prompt);
-                                    }
-                                    log.print("[vp] speaker={s} group={s} f0={d:.1}Hz sim={d:.3} elderly={d:.2}\n", .{
-                                        if (spk_match.is_registered) spk_match.name() else "(guest)",
-                                        spk_match.group.zhLabel(),
-                                        spk_match.f0_median_hz,
-                                        spk_match.similarity,
-                                        spk_match.elderly_score,
-                                    });
-                                } else {
-                                    web_state.mu.lockUncancelable(io);
-                                    web_state.metrics.setWake(hit.phrase, hit.score);
-                                    web_state.mu.unlock(io);
+                                kws_dec.reset();
+                                continue;
+                            }
+                            log.print("[kws] HIT @{s} score={d:.3} frame={d}\n", .{
+                                hit.phrase, hit.score, hit.frame_offset,
+                            });
+                            if (cfg.voiceprint_enabled) {
+                                spk_prompt = voiceprint_mod.formatSpeakerPrompt(&spk_match, &prompt_buf);
+                                web_state.mu.lockUncancelable(io);
+                                web_state.metrics.setWake(hit.phrase, hit.score);
+                                web_state.metrics.setSpeaker(spk_match, spk_prompt);
+                                web_state.mu.unlock(io);
+                                if (cfg.voiceprint_auto_prompt) {
+                                    o2_sess.setSpeakerPrompt(spk_prompt);
                                 }
-                                if (!cli.kws_only) {
-                                    const eff = router.onKwsHit(hit, t_now);
-                                    if (eff.switch_open_xiaoai or eff.start_doubao_session or eff.close_session or eff.interrupt_playback) {
-                                        kws_dec.reset();
-                                    }
-                                    if (eff.interrupt_playback) _ = aplay.interrupt();
-                                    if (eff.cancel_cloud_response) o2_sess.cancelResponse();
-                                    if (eff.led_mode) |lm| led.setMode(io, lm);
-                                    // 唤醒词 A（小智/音乐标签）→ switch 到 open-xiaoai 后端：
-                                    // 真实拨号当前 activeUrl（Round 4：替换 activeUrl() 占位），
-                                    // 连接后服务端驱动 start_recording/play 会话流转
-                                    if (eff.switch_open_xiaoai) {
-                                        last_ox_wake_ms = t_now;
-                                        // 1) 无条件立即通知 ox_rt 置 Paused 并执行 mphelper pause（与提示音节流彻底解耦）
-                                        ox_rt.notifyLocalPlaybackPaused();
-                                        if (builtin.os.tag == .linux) {
-                                            if (pause_child_pid > 0) {
-                                                if (lx06_mod.tryReap(pause_child_pid) == null) {
-                                                    _ = std.posix.kill(pause_child_pid, .KILL) catch {};
-                                                    lx06_mod.reapBlocking(pause_child_pid);
-                                                }
-                                                pause_child_pid = 0;
+                                log.print("[vp] speaker={s} group={s} f0={d:.1}Hz sim={d:.3} elderly={d:.2}\n", .{
+                                    if (spk_match.is_registered) spk_match.name() else "(guest)",
+                                    spk_match.group.zhLabel(),
+                                    spk_match.f0_median_hz,
+                                    spk_match.similarity,
+                                    spk_match.elderly_score,
+                                });
+                            } else {
+                                web_state.mu.lockUncancelable(io);
+                                web_state.metrics.setWake(hit.phrase, hit.score);
+                                web_state.mu.unlock(io);
+                            }
+                            if (!cli.kws_only) {
+                                const eff = router.onKwsHit(hit, t_now);
+                                if (eff.switch_open_xiaoai or eff.start_doubao_session or eff.close_session or eff.interrupt_playback) {
+                                    kws_dec.reset();
+                                }
+                                if (eff.interrupt_playback) _ = aplay.interrupt();
+                                if (eff.cancel_cloud_response) o2_sess.cancelResponse();
+                                if (eff.led_mode) |lm| led.setMode(io, lm);
+                                // 唤醒词 A（小智/音乐标签）→ switch 到 open-xiaoai 后端：
+                                // 真实拨号当前 activeUrl（Round 4：替换 activeUrl() 占位），
+                                // 连接后服务端驱动 start_recording/play 会话流转
+                                if (eff.switch_open_xiaoai) {
+                                    last_ox_wake_ms = t_now;
+                                    // 1) 无条件立即通知 ox_rt 置 Paused 并执行 mphelper pause（与提示音节流彻底解耦）
+                                    ox_rt.notifyLocalPlaybackPaused();
+                                    if (builtin.os.tag == .linux) {
+                                        if (pause_child_pid > 0) {
+                                            if (lx06_mod.tryReap(pause_child_pid) == null) {
+                                                _ = std.posix.kill(pause_child_pid, .KILL) catch {};
+                                                lx06_mod.reapBlocking(pause_child_pid);
                                             }
-                                            if (std.process.spawn(io, .{
-                                                .argv = &.{ "/usr/bin/mphelper", "pause" },
-                                                .stdin = .ignore,
-                                                .stdout = .ignore,
-                                                .stderr = .ignore,
-                                            })) |child| {
-                                                if (child.id) |pid| pause_child_pid = pid;
-                                            } else |_| {}
-                                            // 2) 延迟 180ms（~2 块）再播「我在」：若期间检测到连说人声则取消不抢嘴
-                                            if (wake_child_pid == 0 and
-                                                (!wake_sound_played or t_now -| last_wake_sound_ms >= 1500))
-                                            {
-                                                wake_sound_due_ms = t_now + 180;
-                                            }
+                                            pause_child_pid = 0;
                                         }
-                                        ox_rt.notifyLocalKwsWithSpeaker(
-                                            io,
-                                            hit.phrase,
-                                            if (spk_match.is_registered) spk_match.name() else "",
-                                            spk_match.group.code(),
-                                        );
-                                        ox_rt.requestConnect();
-                                        log.print("[kws] 唤醒词 A 命中 -> 立即暂停/建连（180ms 连说检测后决定是否播「我在」）\n", .{});
+                                        if (std.process.spawn(io, .{
+                                            .argv = &.{ "/usr/bin/mphelper", "pause" },
+                                            .stdin = .ignore,
+                                            .stdout = .ignore,
+                                            .stderr = .ignore,
+                                        })) |child| {
+                                            if (child.id) |pid| pause_child_pid = pid;
+                                        } else |_| {}
+                                        // 2) 延迟 180ms（~2 块）再播「我在」：若期间检测到连说人声则取消不抢嘴
+                                        if (wake_child_pid == 0 and
+                                            (!wake_sound_played or t_now -| last_wake_sound_ms >= 1500))
+                                        {
+                                            wake_sound_due_ms = t_now + 180;
+                                        }
                                     }
-                                    // 原生让位残留退出 / `@结束` 退出词 → ox 会话 dispose
-                                    if (eff.close_session) {
-                                        wake_sound_due_ms = 0;
-                                        last_ox_wake_ms = 0;
-                                        ox_rt.requestDispose();
-                                        log.print("[kws] 会话退出 -> ox 连接 dispose\n", .{});
-                                    }
+                                    ox_rt.notifyLocalKwsWithSpeaker(
+                                        io,
+                                        hit.phrase,
+                                        if (spk_match.is_registered) spk_match.name() else "",
+                                        spk_match.group.code(),
+                                    );
+                                    ox_rt.requestConnect();
+                                    log.print("[kws] 唤醒词 A 命中 -> 立即暂停/建连（180ms 连说检测后决定是否播「我在」）\n", .{});
+                                }
+                                // 原生让位残留退出 / `@结束` 退出词 → ox 会话 dispose
+                                if (eff.close_session) {
+                                    wake_sound_due_ms = 0;
+                                    last_ox_wake_ms = 0;
+                                    ox_rt.requestDispose();
+                                    log.print("[kws] 会话退出 -> ox 连接 dispose\n", .{});
                                 }
                             }
                         }

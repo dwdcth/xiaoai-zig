@@ -407,3 +407,55 @@ func TestStreamSanitizerOrphanCloseTagsAndTerminalMusicTool(t *testing.T) {
 		t.Fatalf("unexpected music_control calls: %v", ctrl.calls)
 	}
 }
+
+func TestAgentProviderBlocksUngroundedPlaybackPromise(t *testing.T) {
+	primary := &scriptedLLM{
+		name: "cloud",
+		steps: []func(provider.ChatRequest) (provider.LLMStream, error){
+			func(req provider.ChatRequest) (provider.LLMStream, error) {
+				if len(req.Messages) == 0 || !strings.Contains(req.Messages[0].Content, "未实际调用工具时严禁口头承诺") {
+					t.Errorf("expected strengthened playback rule in system prompt, got %+v", req.Messages)
+				}
+				return &scriptedStream{chunks: []provider.ChatChunk{
+					{Content: "好的，"},
+					{Content: "我这就给你切到《神奇校车》"},
+					{Content: "第二集，稍等一下。"},
+				}}, nil
+			},
+			func(provider.ChatRequest) (provider.LLMStream, error) {
+				return &scriptedStream{chunks: []provider.ChatChunk{
+					{Content: "我喜欢"},
+					{Content: "吃面条，也喜欢散步。"},
+				}}, nil
+			},
+		},
+	}
+	ap, err := NewAgentProvider(Config{Primary: primary, Registry: NewRegistry(), MaxSteps: 4})
+	if err != nil {
+		t.Fatalf("NewAgentProvider: %v", err)
+	}
+	st, err := ap.StreamChat(context.Background(), provider.ChatRequest{
+		Model:    "agnes-3.0-flash",
+		Messages: []provider.ChatMessage{{Role: provider.RoleUser, Content: "发动机。"}},
+	})
+	if err != nil {
+		t.Fatalf("StreamChat 1: %v", err)
+	}
+	if got := readAllStream(t, st); got != ungroundedPromiseFallback {
+		t.Fatalf("expected ungrounded playback promise blocked -> %q, got %q", ungroundedPromiseFallback, got)
+	}
+
+	st2, err := ap.StreamChat(context.Background(), provider.ChatRequest{
+		Model:    "agnes-3.0-flash",
+		Messages: []provider.ChatMessage{{Role: provider.RoleUser, Content: "你喜欢什么"}},
+	})
+	if err != nil {
+		t.Fatalf("StreamChat 2: %v", err)
+	}
+	if got := readAllStream(t, st2); got != "我喜欢吃面条，也喜欢散步。" {
+		t.Fatalf("expected normal '我喜欢...' reply untouched, got %q", got)
+	}
+	if shouldHoldPromiseCheck("我喜欢") {
+		t.Fatal("expected '我喜欢' not held by promise prefix check")
+	}
+}
