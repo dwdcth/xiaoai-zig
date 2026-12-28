@@ -51,10 +51,90 @@ func lxSplitSingers(singer string) []string {
 }
 
 // lxBaseName 去掉歌名里括号部分（"晴天 (Live)" → "晴天"），用于和关键词做精确比对。
-var lxBracketRe = regexp.MustCompile(`[\(（\[【].*?[\)）\]】]`)
+var (
+	lxBracketRe       = regexp.MustCompile(`[\(（\[【].*?[\)）\]】]`)
+	lxCollectionJiRe  = regexp.MustCompile(`第\s*[0-9一二两三四五六七八九十百千]+\s*辑`)
+	lxExplicitEpRe    = regexp.MustCompile(`第\s*([0-9一二两三四五六七八九十百千]+)\s*[集话期讲章回]`)
+	lxBracketNumRe    = regexp.MustCompile(`[\(（\[【]\s*([0-9]+|[一二两三四五六七八九十百千]+)\s*[\)）\]】]`)
+	lxStandaloneNumRe = regexp.MustCompile(`[0-9]+`)
+	lxTrailingNumRe   = regexp.MustCompile(`([0-9]{1,4})\s*$`)
+)
 
 func lxBaseName(name string) string {
 	return lxNormalize(lxBracketRe.ReplaceAllString(name, ""))
+}
+
+// extractLXQueryEpisode extracts (normalized series core, episode number) from an online search query
+// such as "神奇校车 2" or "神奇校车第二集". Returns ("", 0) when no unambiguous episode number is present.
+func extractLXQueryEpisode(keyword string) (string, int) {
+	if loc := lxExplicitEpRe.FindStringSubmatchIndex(keyword); loc != nil {
+		if ep := parseEpisodeNumber(keyword[loc[2]:loc[3]]); ep > 0 {
+			series := lxNormalize(keyword[:loc[0]] + keyword[loc[1]:])
+			if series != "" {
+				return series, ep
+			}
+		}
+	}
+	if loc := lxBracketNumRe.FindStringSubmatchIndex(keyword); loc != nil {
+		if ep := parseEpisodeNumber(keyword[loc[2]:loc[3]]); ep > 0 {
+			series := lxNormalize(keyword[:loc[0]] + keyword[loc[1]:])
+			if series != "" {
+				return series, ep
+			}
+		}
+	}
+	if loc := lxTrailingNumRe.FindStringSubmatchIndex(keyword); loc != nil {
+		if ep := parseEpisodeNumber(keyword[loc[2]:loc[3]]); ep > 0 {
+			series := lxNormalize(keyword[:loc[2]])
+			if series != "" {
+				return series, ep
+			}
+		}
+	}
+	return "", 0
+}
+
+// extractLXCandidateEpisode extracts a single unambiguous episode number from a raw candidate title
+// (before brackets are stripped), ignoring "第X辑" album markers and returning 0 if multiple distinct
+// numbers appear (e.g. "神奇校车1探寻蝙蝠2").
+func extractLXCandidateEpisode(name string) int {
+	cleaned := lxCollectionJiRe.ReplaceAllString(name, " ")
+	explicitMatches := lxExplicitEpRe.FindAllStringSubmatch(cleaned, -1)
+	if len(explicitMatches) > 0 {
+		seen := make(map[int]struct{}, len(explicitMatches))
+		ep := 0
+		for _, m := range explicitMatches {
+			n := parseEpisodeNumber(m[1])
+			if n > 0 {
+				seen[n] = struct{}{}
+				ep = n
+			}
+		}
+		if len(seen) == 1 {
+			return ep
+		}
+		if len(seen) > 1 {
+			return 0
+		}
+	}
+	seen := make(map[int]struct{})
+	last := 0
+	for _, m := range lxBracketNumRe.FindAllStringSubmatch(cleaned, -1) {
+		if n := parseEpisodeNumber(m[1]); n > 0 {
+			seen[n] = struct{}{}
+			last = n
+		}
+	}
+	for _, s := range lxStandaloneNumRe.FindAllString(cleaned, -1) {
+		if n := parseEpisodeNumber(s); n > 0 {
+			seen[n] = struct{}{}
+			last = n
+		}
+	}
+	if len(seen) == 1 {
+		return last
+	}
+	return 0
 }
 
 // scoreLXCandidate 给一个在线搜索结果打分，分数越高越符合用户说的话。
@@ -196,6 +276,25 @@ func scoreLXCandidate(keyword, name, singer string, rank int) int {
 			break
 		}
 	}
+
+	// Episode-aware ranking on raw names (before brackets like "（2）" are stripped):
+	// exact episode + core series match gets +150 (+15 favoring 上集/non-下集), while
+	// wrong episode or "第X辑" collection entries are strongly penalized (-120).
+	if kwSeries, wantEp := extractLXQueryEpisode(keyword); wantEp > 0 {
+		candEp := extractLXCandidateEpisode(name)
+		isCollection := lxCollectionJiRe.MatchString(name) && !lxCollectionJiRe.MatchString(keyword)
+		seriesHit := kwSeries != "" && strings.Contains(fullName, kwSeries)
+		switch {
+		case candEp == wantEp && seriesHit && !isCollection:
+			score += 150
+			if strings.Contains(name, "上集") || !strings.Contains(name, "下集") {
+				score += 15
+			}
+		case (candEp > 0 && candEp != wantEp) || isCollection:
+			score -= 120
+		}
+	}
+
 	score -= rank
 	return score
 }

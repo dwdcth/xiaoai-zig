@@ -260,7 +260,13 @@ func (s *Session) RunShell(script string, timeoutMs uint64) (*CommandResult, err
 }
 
 // RunShellContext executes script via run_shell with context cancellation support.
+// Calls targeting tts_play.sh or miplayer automatically mark AISpeaking for their duration
+// so every skill (music, weather, custom replies, etc.) prevents self-listening feedback.
 func (s *Session) RunShellContext(ctx context.Context, script string, timeoutMs uint64) (*CommandResult, error) {
+	if strings.Contains(script, "tts_play.sh") || strings.Contains(script, "miplayer") {
+		s.SetAISpeaking(true)
+		defer s.SetAISpeaking(false)
+	}
 	if timeoutMs == 0 {
 		timeoutMs = DefaultShellTimeoutMs
 	}

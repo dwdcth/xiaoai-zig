@@ -1542,6 +1542,9 @@ func TestASRSkillTieredVADAndWakePromptEchoHandling(t *testing.T) {
 	if got := stripLeadingWakeOrPrompt("我在家看书"); got != "我在家看书" {
 		t.Fatalf("expected '我在家看书' untouched, got %q", got)
 	}
+	if got := stripLeadingWakeOrPrompt("《神奇校车》第一集，《气候大挑战》。"); got != "《神奇校车》第一集，《气候大挑战》。" {
+		t.Fatalf("expected leading '《' preserved when no prefix matches, got %q", got)
+	}
 	if !isWakeOrPromptEcho("我在。") || !isWakeOrPromptEcho("小智小智。") {
 		t.Fatal("expected bare '我在。' and '小智小智。' detected as wake/prompt echo")
 	}

@@ -17,7 +17,7 @@ import (
 const (
 	defaultMaxSteps       = 4
 	defaultFailoverCoolMs = 30000
-	voiceSystemTailAnchor = "【语音播报规则】始终使用简体中文口语化回复，简短自然（通常2到4句话），严禁输出Markdown符号、表格、代码块、URL链接、XML/HTML标签或Emoji；若没听清用户意思，只用一句简短中文温和请对方再说一遍；用户要求讲笑话或故事时直接开讲，不要先加客套前缀或标题；调用music_control时直接发tool_call，不要先输出前置口头客套话。"
+	voiceSystemTailAnchor = "【语音播报规则】始终使用简体中文口语化回复，简短自然（通常2到4句话），严禁输出Markdown符号、表格、代码块、URL链接、XML/HTML标签或Emoji；若没听清用户意思，只用一句简短中文温和请对方再说一遍；用户要求讲笑话或故事时直接开讲，不要先加客套前缀或标题；调用music_control时直接发tool_call，不要先输出前置口头客套话；涉及播放、切歌、选集、暂停或继续音乐/故事时，必须实际调用music_control工具，严禁在未调用工具的情况下口头承诺“我给你切过去/马上播放”。"
 )
 
 // Config configures the in-process AgentProvider.

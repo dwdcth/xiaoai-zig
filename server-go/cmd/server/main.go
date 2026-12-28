@@ -107,6 +107,8 @@ func main() {
 	asrSkill.SetBargeInHandler(chatSkill.InterruptAsync)
 	chatSkill.SetOnReplyFinished(asrSkill.ExtendWakeWindow)
 	chatSkill.SetOnDialogExit(asrSkill.CloseWakeWindow)
+	musicSkill.SetOnDialogClose(asrSkill.CloseWakeWindow)
+	weatherSkill.SetOnDialogClose(asrSkill.CloseWakeWindow)
 
 	var greetingMu sync.Mutex
 	var greetingCancel context.CancelFunc

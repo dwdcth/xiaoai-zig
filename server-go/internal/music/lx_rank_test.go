@@ -1,6 +1,12 @@
 package music
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestRankLXGroupsPrefersFuzzyFullMatchOverShortSubstring(t *testing.T) {
 	tx := []lxSongInfo{
@@ -42,5 +48,125 @@ func TestRankLXGroupsPrefersFuzzyFullMatchOverShortSubstring(t *testing.T) {
 	// 4. Short 2-char song title should not trigger fuzzy false matches.
 	if s1, s2 := scoreLXCandidate("晴天", "晴天", "周杰伦", 0), scoreLXCandidate("晴天", "雨天", "周杰伦", 0); s1 <= s2 || s2 != 0 {
 		t.Fatalf("short 2-char scores unexpected: exact=%d nonmatch=%d", s1, s2)
+	}
+}
+
+type fakeEpisodeLX struct {
+	queries []string
+	track   *LXTrack
+	err     error
+}
+
+func (f *fakeEpisodeLX) Resolve(_ context.Context, keyword string) (*LXTrack, error) {
+	f.queries = append(f.queries, keyword)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.track, nil
+}
+
+func (f *fakeEpisodeLX) Download(_ context.Context, _ *LXTrack, targetPath string) error {
+	return writeFakeValidMP3(targetPath)
+}
+
+func writeFakeValidMP3(path string) error {
+	return errors.New("not used in url fallback test")
+}
+
+func TestRankLXGroupsEpisodeAwareRanking(t *testing.T) {
+	cands := []lxSongInfo{
+		{"name": "神奇校车（1）上集-气候大挑战", "singer": "米粒妈英文绘本频道", "source": "kw"},
+		{"name": "神奇校车（3）上集-地球内部探秘", "singer": "米粒妈英文绘本频道", "source": "kw"},
+		{"name": "神奇校车 第二辑", "singer": "儿童故事", "source": "kw"},
+		{"name": "神奇校车1探寻蝙蝠2", "singer": "杂项合集", "source": "kw"},
+		{"name": "神奇校车（2）下集-在人体中游览", "singer": "米粒妈英文绘本频道", "source": "kw"},
+		{"name": "神奇校车（2）上集-在人体中游览", "singer": "米粒妈英文绘本频道", "source": "kw"},
+	}
+	ranked := rankLXGroups("神奇校车 2", [][]lxSongInfo{cands})
+	if got := stringField(ranked[0], "name"); got != "神奇校车（2）上集-在人体中游览" {
+		t.Fatalf("ranked[0]=%q, want 神奇校车（2）上集-在人体中游览", got)
+	}
+	if got := stringField(ranked[1], "name"); got != "神奇校车（2）下集-在人体中游览" {
+		t.Fatalf("ranked[1]=%q, want 神奇校车（2）下集-在人体中游览", got)
+	}
+	sTop := scoreLXCandidate("神奇校车 2", "神奇校车（2）上集-在人体中游览", "米粒妈英文绘本频道", 0)
+	sPart2 := scoreLXCandidate("神奇校车 2", "神奇校车（2）下集-在人体中游览", "米粒妈英文绘本频道", 0)
+	sEp1 := scoreLXCandidate("神奇校车 2", "神奇校车（1）上集-气候大挑战", "米粒妈英文绘本频道", 0)
+	sJi := scoreLXCandidate("神奇校车 2", "神奇校车 第二辑", "儿童故事", 0)
+	if !(sTop > sPart2 && sPart2 > sEp1 && sTop > sJi) {
+		t.Fatalf("unexpected episode scores: top=%d part2=%d ep1=%d ji=%d", sTop, sPart2, sEp1, sJi)
+	}
+}
+
+func TestPlayIntentMissingEpisodeResolvesOnlineWithNumericQuery(t *testing.T) {
+	dir := t.TempDir()
+	ep1 := filepath.Join(dir, "神奇校车（1）上集-气候大挑战.wav")
+	writeTinyWAV(t, ep1, 16000, 16000*2*10)
+
+	dev := &fakeDevice{}
+	noWatch := 0.0
+	zero := 0
+	cfg := &MusicConfig{
+		Enabled: true,
+		Dirs:    []string{dir},
+		HTTP:    HTTPConfig{Port: 0},
+		Search:  SearchConfig{IndexFile: filepath.Join(dir, "idx.json"), DirWatchIntervalSec: &noWatch},
+		History: HistoryConfig{
+			File:          filepath.Join(dir, "story.json"),
+			MusicFile:     filepath.Join(dir, "music.json"),
+			FavoritesFile: filepath.Join(dir, "fav.json"),
+			StateDB:       filepath.Join(dir, "state.db"),
+		},
+		Player: PlayerConfig{StatusPollSec: &zero},
+	}
+	cfg.ApplyDefaults()
+	m := New(cfg)
+	m.SetDevice(dev)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = m.Stop() }()
+	if err := m.indexer.AddSong(ep1); err != nil {
+		t.Fatalf("AddSong ep1: %v", err)
+	}
+
+	// 1) Local ep2 missing -> must query lx with "神奇校车 2" (not "第二集") and play ep2.
+	lx := &fakeEpisodeLX{
+		track: &LXTrack{
+			Name:   "神奇校车（2）上集-在人体中游览",
+			Singer: "米粒妈英文绘本频道",
+			URL:    "http://127.0.0.1/ep2.mp3",
+		},
+	}
+	m.lx = lx
+	if !m.playIntent(PlayIntent{SeriesName: "神奇校车", Episode: 2, IsStory: true}, false) {
+		t.Fatal("expected playIntent to handle missing episode 2 via lx")
+	}
+	if len(lx.queries) != 1 || lx.queries[0] != "神奇校车 2" {
+		t.Fatalf("expected lx query '神奇校车 2', got %v", lx.queries)
+	}
+	if st := m.Status(); !strings.Contains(st.CurrentSong, "在人体中游览") {
+		t.Fatalf("expected episode 2 queued/playing, got status=%+v", st)
+	}
+
+	// 2) Online returns not found for ep99 -> must NOT fall back to local ep1.
+	lxMiss := &fakeEpisodeLX{err: errors.New("not found")}
+	m.lx = lxMiss
+	dev.mu.Lock()
+	beforeLen := len(dev.scripts)
+	dev.mu.Unlock()
+	if !m.playIntent(PlayIntent{SeriesName: "神奇校车", Episode: 99, IsStory: true}, false) {
+		t.Fatal("expected playIntent to report missing episode 99")
+	}
+	if len(lxMiss.queries) != 1 || lxMiss.queries[0] != "神奇校车 99" {
+		t.Fatalf("expected lx query '神奇校车 99', got %v", lxMiss.queries)
+	}
+	dev.mu.Lock()
+	tail := strings.Join(dev.scripts[beforeLen:], "\n")
+	dev.mu.Unlock()
+	if !strings.Contains(tail, "没有找到神奇校车第99集") {
+		t.Fatalf("expected missing episode 99 speech (no local ep1 fallback), got scripts:\n%s", tail)
 	}
 }

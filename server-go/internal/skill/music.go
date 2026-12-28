@@ -57,8 +57,9 @@ type MusicSkill struct {
 	sess     *device.Session
 	baseCtx  context.Context
 	baseDir  string
-	lastHost string
-	startFn  func(mod *music.Module, ctx context.Context) error
+	lastHost      string
+	startFn       func(mod *music.Module, ctx context.Context) error
+	onDialogClose func()
 }
 
 // NewMusicSkill creates a MusicSkill bound to initial config cfg and device session sess.
@@ -74,9 +75,49 @@ func NewMusicSkill(cfg music.MusicConfig, sess *device.Session) *MusicSkill {
 			mod.SetDevice(sessionDeviceAdapter{sess: sess})
 			mod.SetAISpeakingChecker(sess.AISpeaking)
 		}
+		mod.SetOnCommandDone(s.handleCommandDone)
 		s.mod = mod
 	}
 	return s
+}
+
+// SetOnDialogClose registers a callback (typically ASRSkill.CloseWakeWindow) invoked when
+// a single-shot music command is accepted and again after execution finishes.
+func (s *MusicSkill) SetOnDialogClose(fn func()) {
+	s.mu.Lock()
+	s.onDialogClose = fn
+	s.mu.Unlock()
+}
+
+func (s *MusicSkill) notifyDialogClose() {
+	s.mu.RLock()
+	fn := s.onDialogClose
+	s.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (s *MusicSkill) finishDialogAsync(sess *device.Session) {
+	if sess == nil {
+		return
+	}
+	go func(target *device.Session) {
+		if err := target.FinishDialog(); err != nil {
+			log.Printf("⚠️ [music] finish_dialog failed: %v", err)
+		}
+	}(sess)
+}
+
+func (s *MusicSkill) handleCommandDone() {
+	s.mu.RLock()
+	sess := s.sess
+	fn := s.onDialogClose
+	s.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+	s.finishDialogAsync(sess)
 }
 
 // Name returns "music".
@@ -198,6 +239,7 @@ func (s *MusicSkill) ReloadMusicConfig(cfg music.MusicConfig) error {
 			nextMod.SetDevice(sessionDeviceAdapter{sess: sess})
 			nextMod.SetAISpeakingChecker(sess.AISpeaking)
 		}
+		nextMod.SetOnCommandDone(s.handleCommandDone)
 		if host != "" {
 			nextMod.SetBaseURLForConnection(host)
 		}
@@ -278,7 +320,11 @@ func (s *MusicSkill) OnEvent(_ context.Context, sess *device.Session, event gate
 	if mod == nil {
 		return false, nil
 	}
-	return mod.OnEvent(event.Event, event.Data), nil
+	handled := mod.OnEvent(event.Event, event.Data)
+	if handled && event.Event == "instruction" {
+		s.notifyDialogClose()
+	}
+	return handled, nil
 }
 
 // Stop pauses/clears the active playback queue when the speaker disconnects, keeping the HTTP server alive.
@@ -320,12 +366,14 @@ func (s *MusicSkill) ExecuteText(text string) (bool, string) {
 	raw := json.RawMessage(wrapBytes)
 
 	if sess != nil && sess.AISpeaking() {
+		s.notifyDialogClose()
 		go func(target *device.Session, m *music.Module, payload json.RawMessage, cmd string) {
 			deadline := time.Now().Add(10 * time.Second)
 			for target.AISpeaking() && time.Now().Before(deadline) {
 				time.Sleep(25 * time.Millisecond)
 			}
 			time.Sleep(150 * time.Millisecond)
+			s.notifyDialogClose()
 			if !m.OnEvent("instruction", &payload) {
 				log.Printf("⚠️ [music] deferred ExecuteText unmatched: %q", cmd)
 			}
@@ -337,5 +385,6 @@ func (s *MusicSkill) ExecuteText(text string) (bool, string) {
 	if !handled {
 		return false, "未匹配到音乐操作：" + text
 	}
+	s.notifyDialogClose()
 	return true, "已提交音乐指令：" + text
 }

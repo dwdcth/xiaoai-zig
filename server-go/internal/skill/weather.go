@@ -60,8 +60,26 @@ type WeatherSkill struct {
 	customFetcher bool
 	fetcher       WeatherFetcher
 
-	runMu  sync.Mutex
-	cancel context.CancelFunc
+	runMu         sync.Mutex
+	cancel        context.CancelFunc
+	onDialogClose func()
+}
+
+// SetOnDialogClose registers a callback (typically ASRSkill.CloseWakeWindow) invoked when
+// a single-shot weather command is accepted and again after TTS finishes.
+func (w *WeatherSkill) SetOnDialogClose(fn func()) {
+	w.mu.Lock()
+	w.onDialogClose = fn
+	w.mu.Unlock()
+}
+
+func (w *WeatherSkill) notifyDialogClose() {
+	w.mu.RLock()
+	fn := w.onDialogClose
+	w.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // NewWeatherSkill creates a WeatherSkill using Open-Meteo (no API key required) when fetcher is nil.
@@ -195,6 +213,7 @@ func (w *WeatherSkill) OnEvent(ctx context.Context, sess *device.Session, event 
 	w.cancel = cancel
 	w.runMu.Unlock()
 
+	w.notifyDialogClose()
 	go func() {
 		defer cancel()
 		reply, err := w.lookupReply(reqCtx, city, dayOffset)
@@ -208,6 +227,14 @@ func (w *WeatherSkill) OnEvent(ctx context.Context, sess *device.Session, event 
 		log.Printf("🌤️ [weather] city=%s day=%d reply=%q", city, dayOffset, reply)
 		if err := sess.PlayTTSContext(reqCtx, reply, device.DefaultPlayTTSTimeoutMs); err != nil && reqCtx.Err() == nil {
 			log.Printf("⚠️ [weather] tts failed: %v", err)
+		}
+		if reqCtx.Err() == nil {
+			w.notifyDialogClose()
+			go func(target *device.Session) {
+				if err := target.FinishDialog(); err != nil {
+					log.Printf("⚠️ [weather] finish_dialog failed: %v", err)
+				}
+			}(sess)
 		}
 	}()
 	return true, nil

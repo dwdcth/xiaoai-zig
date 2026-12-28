@@ -147,6 +147,7 @@ type ASRSkill struct {
 	peakRMS         float64
 	activeSpeakerID string
 	wakeUntil       time.Time
+	suppressExtend  bool
 	lastSess        *device.Session
 	suppressUntil   time.Time // wall-clock guard after wake prompt / KWS transition
 	lastWarmupAt    time.Time
@@ -280,6 +281,10 @@ func (s *ASRSkill) ExtendWakeWindow() {
 		now = nowFn()
 	}
 	s.vadMu.Lock()
+	if s.suppressExtend {
+		s.vadMu.Unlock()
+		return
+	}
 	s.inSpeech = false
 	s.inFollowUp = true
 	s.preRoll.reset()
@@ -306,6 +311,7 @@ func (s *ASRSkill) CloseWakeWindow() {
 	now := s.now()
 	s.vadMu.Lock()
 	s.wakeUntil = time.Time{}
+	s.suppressExtend = true
 	s.inSpeech = false
 	s.inFollowUp = false
 	s.preRoll.reset()
@@ -440,6 +446,7 @@ func (s *ASRSkill) OnEvent(_ context.Context, _ *device.Session, event gateway.E
 		}
 		s.inSpeech = false
 		s.inFollowUp = false
+		s.suppressExtend = false
 		s.preRoll.reset()
 		s.uttBuf = s.uttBuf[:0]
 		s.speechMs = 0
@@ -1036,29 +1043,28 @@ func isWakeOrPromptEcho(text string) bool {
 	return hit
 }
 
+func isWakeTrimRune(r rune) bool {
+	return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
+}
+
 // stripLeadingWakeOrPrompt trims glued wake words ("小智，播放...") unconditionally,
 // and trims prompt echoes ("我在"/"在呢") only when immediately followed by a control verb
 // so legitimate sentences like "我在家" or "我在看书" are never modified.
+// When no wake/prompt prefix matches, text is returned verbatim (preserving e.g. leading "《").
 func stripLeadingWakeOrPrompt(text string) string {
-	s := strings.TrimLeftFunc(text, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
-	})
+	trimmed := strings.TrimLeftFunc(text, isWakeTrimRune)
 	for _, p := range wakePrefixTokens {
-		if strings.HasPrefix(s, p) {
-			rest := strings.TrimLeftFunc(s[len(p):], func(r rune) bool {
-				return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
-			})
+		if strings.HasPrefix(trimmed, p) {
+			rest := strings.TrimLeftFunc(trimmed[len(p):], isWakeTrimRune)
 			if rest != "" {
-				s = rest
+				return rest
 			}
 			break
 		}
 	}
 	for _, p := range []string{"我在", "在呢"} {
-		if strings.HasPrefix(s, p) {
-			rest := strings.TrimLeftFunc(s[len(p):], func(r rune) bool {
-				return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
-			})
+		if strings.HasPrefix(trimmed, p) {
+			rest := strings.TrimLeftFunc(trimmed[len(p):], isWakeTrimRune)
 			for _, verb := range promptVerbPrefixes {
 				if strings.HasPrefix(rest, verb) {
 					return rest
@@ -1066,7 +1072,7 @@ func stripLeadingWakeOrPrompt(text string) string {
 			}
 		}
 	}
-	return s
+	return text
 }
 
 var followUpHallucinationWords = map[string]struct{}{

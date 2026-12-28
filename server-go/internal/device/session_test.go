@@ -214,3 +214,51 @@ func TestPlayTTSContextValidatesFirmwareOutput(t *testing.T) {
 		t.Fatalf("real LX06 /tmp/ output should succeed despite exit_code=1, got %v", err)
 	}
 }
+
+func TestRunShellContextMarksAISpeakingForTTSAndMiplayer(t *testing.T) {
+	rpc := gateway.NewRPC()
+	handlers := gateway.NewMessageHandlers(rpc)
+	defer handlers.Close()
+	mgr := gateway.NewMessageManager(rpc, handlers)
+	sess := NewSession(mgr)
+
+	var speakingDuringTTS, speakingDuringMiplayer, speakingDuringUbus bool
+	rpc.Init(func(req gateway.Request) error {
+		var script string
+		if req.Payload != nil {
+			_ = json.Unmarshal(*req.Payload, &script)
+		}
+		switch {
+		case strings.Contains(script, "tts_play.sh"):
+			speakingDuringTTS = sess.AISpeaking()
+		case strings.Contains(script, "miplayer"):
+			speakingDuringMiplayer = sess.AISpeaking()
+		case strings.Contains(script, "mediaplayer"):
+			speakingDuringUbus = sess.AISpeaking()
+		}
+		res := json.RawMessage(`{"stdout":"","stderr":"","exit_code":0}`)
+		rpc.OnResponse(gateway.Response{ID: req.ID, Data: &res})
+		return nil
+	})
+
+	if _, err := sess.RunShellContext(context.Background(), "/usr/sbin/tts_play.sh '你好'", 5000); err != nil {
+		t.Fatalf("tts_play.sh RunShellContext: %v", err)
+	}
+	if !speakingDuringTTS || sess.AISpeaking() {
+		t.Fatalf("expected AISpeaking true during tts_play.sh and false after (during=%v after=%v)", speakingDuringTTS, sess.AISpeaking())
+	}
+
+	if _, err := sess.RunShellContext(context.Background(), "miplayer -f 'http://127.0.0.1/a.mp3'", 5000); err != nil {
+		t.Fatalf("miplayer RunShellContext: %v", err)
+	}
+	if !speakingDuringMiplayer || sess.AISpeaking() {
+		t.Fatalf("expected AISpeaking true during miplayer and false after (during=%v after=%v)", speakingDuringMiplayer, sess.AISpeaking())
+	}
+
+	if _, err := sess.RunShellContext(context.Background(), "ubus -t 5 call mediaplayer player_play_url '{}'", 5000); err != nil {
+		t.Fatalf("ubus play_url RunShellContext: %v", err)
+	}
+	if speakingDuringUbus || sess.AISpeaking() {
+		t.Fatalf("expected AISpeaking false for non-blocking ubus play_url (during=%v after=%v)", speakingDuringUbus, sess.AISpeaking())
+	}
+}

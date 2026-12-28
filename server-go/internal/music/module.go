@@ -54,10 +54,12 @@ type Module struct {
 	// 串行化到这条单 goroutine 队列，避免连续指令在 Speak 期间互相覆盖队列状态。
 	// pendingJob 只保留最新一条；后到指令会丢弃尚未执行的旧指令，符合用户"最后一句话生效"
 	// 的直觉。
-	jobMu      sync.Mutex
-	pendingJob func()
-	jobWake    chan struct{}
-	jobWg      sync.WaitGroup
+	jobMu         sync.Mutex
+	pendingJob    func()
+	jobWake       chan struct{}
+	jobWg         sync.WaitGroup
+	onCmdDoneMu   sync.RWMutex
+	onCommandDone func()
 
 	defaultStoryMu     sync.RWMutex
 	defaultStorySeries string
@@ -101,6 +103,25 @@ func New(cfg *MusicConfig) *Module {
 
 		musicHistory: NewMusicHistoryStore(cfg.History.MusicFile),
 		favorites:    NewFavoritesStore(cfg.History.FavoritesFile),
+	}
+}
+
+// SetOnCommandDone registers a callback invoked after each queued voice command finishes executing.
+func (m *Module) SetOnCommandDone(fn func()) {
+	if m == nil {
+		return
+	}
+	m.onCmdDoneMu.Lock()
+	m.onCommandDone = fn
+	m.onCmdDoneMu.Unlock()
+}
+
+func (m *Module) notifyCommandDone() {
+	m.onCmdDoneMu.RLock()
+	fn := m.onCommandDone
+	m.onCmdDoneMu.RUnlock()
+	if fn != nil {
+		fn()
 	}
 }
 
@@ -786,6 +807,7 @@ func (m *Module) jobLoop(ctx context.Context) {
 				}()
 				job()
 			}()
+			m.notifyCommandDone()
 		}
 	}
 }
@@ -954,6 +976,14 @@ func (m *Module) playIntent(intent PlayIntent, isContinuation bool) bool {
 			m.player.Speak(fmt.Sprintf("没有找到%s第%d集，可能文件被移动或删除了", intent.SeriesName, intent.Episode))
 			return true
 		}
+		if useEpisode && intent.Episode > 0 && m.lx != nil {
+			epQuery := fmt.Sprintf("%s %d", intent.SeriesName, intent.Episode)
+			if m.handleLXEpisodePlay(epQuery, intent.SeriesName, intent.Episode) {
+				return true
+			}
+			m.player.Speak(fmt.Sprintf("没有找到%s第%d集，可能是集数超出范围了", intent.SeriesName, intent.Episode))
+			return true
+		}
 		if !useEpisode && m.handleLXPlayWithFallback(intent.SeriesName) {
 			return true
 		}
@@ -1077,6 +1107,62 @@ func (m *Module) handleLXPlayWithFallback(keyword string) bool {
 		return true
 	}
 	return false
+}
+
+// handleLXEpisodePlay searches online for a specific episode using "<series> <num>",
+// verifies the resolved track does not belong to a different episode, downloads it to
+// local disk (falling back to the direct URL if download fails), and starts playback.
+// Never falls back to local SearchSimilar so a missing episode won't silently replay episode 1.
+func (m *Module) handleLXEpisodePlay(epQuery, seriesName string, episode int) bool {
+	if m.lx == nil {
+		return false
+	}
+	ctx := m.context()
+	log.Printf("🌐 [music/lx] 本地缺集，在线按集搜索: query=%q series=%q ep=%d", epQuery, seriesName, episode)
+	track, err := m.lx.Resolve(ctx, epQuery)
+	if err != nil || track == nil || track.URL == "" {
+		log.Printf("⚠️ [music/lx] 在线按集搜索无结果: query=%q err=%v", epQuery, err)
+		return false
+	}
+	if candEp := extractLXCandidateEpisode(track.Name); candEp > 0 && candEp != episode {
+		log.Printf("⚠️ [music/lx] 在线候选集数不匹配，拒绝误播: want=%d got=%d name=%q", episode, candEp, track.Name)
+		return false
+	}
+	name := track.Name
+	if name == "" {
+		name = fmt.Sprintf("%s 第%d集", seriesName, episode)
+	}
+	if item, ok := m.downloadLXTrack(ctx, track, name); ok {
+		item.Title = name
+		item.Singer = track.Singer
+		if song, found := m.indexer.SongByPath(item.Path); found {
+			item.Size, item.DurationMs = song.Size, song.DurationMs
+		}
+		if item.DurationMs == 0 {
+			item.DurationMs = track.DurationMs
+		}
+		m.maybeAbortXiaoAI()
+		if m.announceOnPlay() {
+			_ = m.player.Speak(fmt.Sprintf("好的，已找到并播放%s", name))
+		}
+		m.player.SetExhaustedHandler(nil)
+		m.player.SetQueue([]SongItem{item})
+		return true
+	}
+	log.Printf("⚠️ [music/lx] 在线集数下载失败，改为直链播放: %s", name)
+	m.maybeAbortXiaoAI()
+	if m.announceOnPlay() {
+		_ = m.player.Speak(fmt.Sprintf("好的，当前在线播放%s", name))
+	}
+	m.player.SetExhaustedHandler(nil)
+	m.player.SetQueue([]SongItem{{
+		Path:       fmt.Sprintf("lx:%s-%s", track.Singer, name),
+		URL:        track.URL,
+		Title:      name,
+		Singer:     track.Singer,
+		DurationMs: track.DurationMs,
+	}})
+	return true
 }
 
 func (m *Module) handleLXPlay(keyword string) bool {

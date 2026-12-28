@@ -328,3 +328,65 @@ func TestMusicSkillReloadConfigFailureConsistency(t *testing.T) {
 		t.Fatalf("expected recovered enabled module, status=%+v", ms.Status())
 	}
 }
+
+func TestMusicSkillClosesWakeWindowAndSuppressesExtend(t *testing.T) {
+	sess, _, _, _ := newMockSession(t)
+	dir := t.TempDir()
+	noWatch := 0.0
+	cfg := music.MusicConfig{
+		Enabled: true,
+		Dirs:    []string{dir},
+		HTTP:    music.HTTPConfig{Port: 18997},
+		Search:  music.SearchConfig{IndexFile: filepath.Join(dir, "idx.json"), DirWatchIntervalSec: &noWatch},
+		History: music.HistoryConfig{
+			File:          filepath.Join(dir, "story.json"),
+			MusicFile:     filepath.Join(dir, "music.json"),
+			FavoritesFile: filepath.Join(dir, "fav.json"),
+			StateDB:       filepath.Join(dir, "state.db"),
+		},
+		Player: music.PlayerConfig{StatusPollSec: intPtr(0)},
+	}
+	ms := NewMusicSkill(cfg, sess)
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:       true,
+		BaseURL:       "http://127.0.0.1:1",
+		WakeWindowSec: 8,
+		SampleRate:    16000,
+	}, "", nil)
+	ms.SetOnDialogClose(asr.CloseWakeWindow)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := ms.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = ms.Shutdown() }()
+
+	// Open wake window as if user said "小智小智", then send a missing-episode play command.
+	if _, err := asr.OnEvent(ctx, sess, gateway.NewEvent("kws", nil)); err != nil {
+		t.Fatalf("kws OnEvent: %v", err)
+	}
+	asr.vadMu.Lock()
+	if asr.wakeUntil.IsZero() {
+		asr.vadMu.Unlock()
+		t.Fatal("expected wake window opened after kws")
+	}
+	asr.vadMu.Unlock()
+
+	line := `{"header":{"namespace":"SpeechRecognizer","name":"RecognizeResult"},"payload":{"is_final":true,"results":[{"text":"播放神奇校车第二集"}]}}`
+	payload, _ := json.Marshal(map[string]string{"NewLine": line})
+	rawInstr := json.RawMessage(payload)
+	handled, err := ms.OnEvent(ctx, sess, gateway.NewEvent("instruction", &rawInstr))
+	if err != nil || !handled {
+		t.Fatalf("expected MusicSkill to handle instruction, handled=%v err=%v", handled, err)
+	}
+
+	// Wake window must be closed immediately AND stay closed even if ExtendWakeWindow runs afterwards.
+	asr.ExtendWakeWindow()
+	asr.vadMu.Lock()
+	closed := asr.wakeUntil.IsZero()
+	asr.vadMu.Unlock()
+	if !closed {
+		t.Fatal("expected wake window closed immediately and ExtendWakeWindow suppressed after MusicSkill handled instruction")
+	}
+}
