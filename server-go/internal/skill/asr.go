@@ -761,7 +761,7 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 			}
 			return nil
 		}
-		if s.inFollowUp && rms < cfg.RMSThreshold*1.25 {
+		if s.inFollowUp && rms < math.Max(0.042, cfg.RMSThreshold*1.9) {
 			if preRollBytes > 0 {
 				s.preRoll.write(pcm)
 			}
@@ -810,7 +810,11 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 }
 
 func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
-	pcm, gain := normalizeASRPCM(job.pcm)
+	maxGain := asrMaxGainFirstTurn
+	if job.inFollowUp {
+		maxGain = asrMaxGainFollowUp
+	}
+	pcm, gain := normalizeASRPCMWithCap(job.pcm, maxGain)
 	if dumpPath := strings.TrimSpace(os.Getenv("ASR_DUMP_WAV")); dumpPath != "" {
 		dumpWAVAtomic(dumpPath, job.pcm, job.cfg.SampleRate)
 	}
@@ -828,6 +832,19 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 	if text == "" {
 		log.Printf("🔇 [asr] empty transcript (%dms audio -> %dms, rms=%.3f, gain=%.1fx, raw=%q)", durMs, elapsedMs, job.peakRMS, gain, rawText)
 		return
+	}
+	if !job.inFollowUp {
+		if isWakeOrPromptEcho(text) {
+			log.Printf("🔇 [asr] ignored wake/prompt echo (%dms audio -> %dms, rms=%.3f, gain=%.1fx) %q", durMs, elapsedMs, job.peakRMS, gain, text)
+			return
+		}
+		if stripped := stripLeadingWakeOrPrompt(text); stripped != text {
+			log.Printf("✂️ [asr] stripped wake/prompt prefix %q -> %q", text, stripped)
+			text = stripped
+			if text == "" {
+				return
+			}
+		}
 	}
 	s.mu.RLock()
 	ctrlFn := s.isControlCmd
@@ -1001,10 +1018,56 @@ func pcmRMS(pcm []byte) float64 {
 }
 
 const (
-	asrTargetRMS = 0.14
-	asrMaxPeak   = 0.85
-	asrMaxGain   = 3.8
+	asrTargetRMS         = 0.14
+	asrMaxPeak           = 0.85
+	asrMaxGainFirstTurn  = 5.5
+	asrMaxGainFollowUp   = 3.5
 )
+
+var wakePromptEchoSet = map[string]struct{}{
+	"我在": {}, "在呢": {}, "小智": {}, "小智小智": {}, "小子小子": {}, "智": {},
+}
+
+var wakePrefixTokens = []string{"小智小智", "小子小子", "小智"}
+var promptVerbPrefixes = []string{"播放", "放", "暂停", "继续", "停止", "打开", "关闭", "查", "讲"}
+
+func isWakeOrPromptEcho(text string) bool {
+	_, hit := wakePromptEchoSet[stripPunctAndSpace(text)]
+	return hit
+}
+
+// stripLeadingWakeOrPrompt trims glued wake words ("小智，播放...") unconditionally,
+// and trims prompt echoes ("我在"/"在呢") only when immediately followed by a control verb
+// so legitimate sentences like "我在家" or "我在看书" are never modified.
+func stripLeadingWakeOrPrompt(text string) string {
+	s := strings.TrimLeftFunc(text, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
+	})
+	for _, p := range wakePrefixTokens {
+		if strings.HasPrefix(s, p) {
+			rest := strings.TrimLeftFunc(s[len(p):], func(r rune) bool {
+				return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
+			})
+			if rest != "" {
+				s = rest
+			}
+			break
+		}
+	}
+	for _, p := range []string{"我在", "在呢"} {
+		if strings.HasPrefix(s, p) {
+			rest := strings.TrimLeftFunc(s[len(p):], func(r rune) bool {
+				return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
+			})
+			for _, verb := range promptVerbPrefixes {
+				if strings.HasPrefix(rest, verb) {
+					return rest
+				}
+			}
+		}
+	}
+	return s
+}
 
 var followUpHallucinationWords = map[string]struct{}{
 	"嗯": {}, "啊": {}, "哦": {}, "呃": {}, "咳": {},
@@ -1055,10 +1118,14 @@ func isFollowUpNoiseHallucination(text string, peakRMS float64) bool {
 	return false
 }
 
-// normalizeASRPCM applies bounded linear gain to quiet utterances before sending them
-// to ASR, keeping peak below 0.85 to avoid clipping and capping gain at 3.8x so room
-// noise floors are not blown up. Quiet noise buffers (rms<0.015 or peak<0.025) are untouched.
+// normalizeASRPCM applies bounded linear gain using the follow-up cap (3.5x) by default.
 func normalizeASRPCM(pcm []byte) ([]byte, float64) {
+	return normalizeASRPCMWithCap(pcm, asrMaxGainFollowUp)
+}
+
+// normalizeASRPCMWithCap applies bounded linear gain up to maxGain (5.5x first turn, 3.5x follow-up),
+// keeping peak below 0.85 to avoid clipping. Quiet noise buffers (rms<0.015 or peak<0.025) are untouched.
+func normalizeASRPCMWithCap(pcm []byte, maxGain float64) ([]byte, float64) {
 	n := len(pcm) / 2
 	if n == 0 {
 		return pcm, 1.0
@@ -1080,8 +1147,8 @@ func normalizeASRPCM(pcm []byte) ([]byte, float64) {
 	if maxPeakGain := asrMaxPeak / peak; maxPeakGain < gain {
 		gain = maxPeakGain
 	}
-	if gain > asrMaxGain {
-		gain = asrMaxGain
+	if gain > maxGain {
+		gain = maxGain
 	}
 	if gain <= 1.08 {
 		return pcm, 1.0

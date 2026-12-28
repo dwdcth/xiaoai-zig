@@ -513,6 +513,7 @@ fn runMain(init: std.process.Init) !void {
     var wake_child_pid: std.posix.pid_t = 0; // 本地唤醒提示音 aplay 子进程 PID（非阻塞回收）
     var pause_child_pid: std.posix.pid_t = 0; // 无条件暂停 mphelper pause 子进程 PID（非阻塞回收）
     var wake_sound_played = false;
+    var wake_sound_due_ms: u64 = 0; // 180ms 连说检测窗口：安静到期才播「我在」，连说则直接取消
     var last_wake_sound_ms: u64 = 0;
     defer if (builtin.os.tag == .linux and wake_child_pid > 0) lx06_mod.reapBlocking(wake_child_pid);
     defer if (builtin.os.tag == .linux and pause_child_pid > 0) lx06_mod.reapBlocking(pause_child_pid);
@@ -543,6 +544,7 @@ fn runMain(init: std.process.Init) !void {
                     log.print("[native] xiaoai wake -> ox 会话 dispose\n", .{});
                 }
                 if (eff.native_led_takeover) _ = led.nativeTakeover(io);
+                wake_sound_due_ms = 0;
                 zf.reset();
                 kws_dec.reset();
                 chunker.reset();
@@ -621,8 +623,9 @@ fn runMain(init: std.process.Init) !void {
             if (out_frames == 0) break :blk;
 
             const wake_playing = (builtin.os.tag == .linux and wake_child_pid > 0);
-            const ref_playing = aec_agc_mod.hasActiveRefCh7(pcm16_8ch[0 .. out_frames * 8]) or
-                wake_playing or aplay.playing.load(.acquire);
+            const hw_playing = aec_agc_mod.hasActiveRefCh7(pcm16_8ch[0 .. out_frames * 8]) or
+                aplay.playing.load(.acquire);
+            const ref_playing = hw_playing or wake_playing;
             if (ref_playing) {
                 aec_cooldown_chunks = 8; // 停播后继续消尾 ~720ms（audit D.2）
             } else if (aec_cooldown_chunks > 0) {
@@ -653,6 +656,14 @@ fn runMain(init: std.process.Init) !void {
             }
             const kws_sleeping = quiet_chunks >= 20;
 
+            // 180ms 连说检测：若唤醒后用户没有停顿等「我在」而是直接继续说话，立刻取消本地提示音免抢嘴
+            if (wake_sound_due_ms != 0 and mean_sq >= 2200) {
+                wake_sound_due_ms = 0;
+                wake_sound_played = true;
+                last_wake_sound_ms = t_now;
+                log.print("[kws] 检测到连说语音 (mean_sq={d})，跳过「我在」提示音\n", .{mean_sq});
+            }
+
             // 将未过 AGC 的干净 6 麦波束人声写入 1.6s 声纹滚动窗，并响应网页端声纹录制
             for (kws_mono[0..out_frames]) |s| {
                 vp_ring[vp_ring_pos] = s;
@@ -660,11 +671,11 @@ fn runMain(init: std.process.Init) !void {
             }
             web_state.feedRecordingAudio(io, kws_mono[0..out_frames]);
 
-            // open-xiaoai record 上行桥：与 KwsAgc 解耦，采用固定软限幅增益（正常聆听 8.0× / 喇叭发声期 3.5×），
-            // 避免 KwsAgc 强音节瞬时压增益（ducking）把整句语音切碎丢弃，同时避免放大残留回声误触发 barge-in。
-            if (!cli.kws_only and !wake_playing) {
+            // open-xiaoai record 上行桥：永不因 wake_playing 物理关麦，确保一句话连说 0 丢字；
+            // 仅在真实外放音乐/TTS（hw_playing and !wake_playing）时降为 3.5×，其余时刻维持 8.0× 满增益。
+            if (!cli.kws_only) {
                 @memcpy(asr_mono[0..out_frames], kws_mono[0..out_frames]);
-                aec_agc_mod.scalePcmS16InPlace(asr_mono[0..out_frames], if (ref_playing) 3.5 else 8.0);
+                aec_agc_mod.scalePcmS16InPlace(asr_mono[0..out_frames], if (hw_playing and !wake_playing) 3.5 else 8.0);
                 ox_rt.pushRecordPcm(asr_mono[0..out_frames]);
             }
 
@@ -766,43 +777,26 @@ fn runMain(init: std.process.Init) !void {
                                         // 1) 无条件立即通知 ox_rt 置 Paused 并执行 mphelper pause（与提示音节流彻底解耦）
                                         ox_rt.notifyLocalPlaybackPaused();
                                         if (builtin.os.tag == .linux) {
-                                            const play_wake_sound = (wake_child_pid == 0 and
-                                                (!wake_sound_played or t_now -| last_wake_sound_ms >= 1500));
-                                            if (play_wake_sound) {
-                                                if (std.process.spawn(io, .{
-                                                    .argv = &.{
-                                                        "/bin/sh",
-                                                        "-c",
-                                                        "/usr/bin/mphelper pause >/dev/null 2>&1; /usr/bin/aplay -q /usr/share/sound/wakeup_wozai.wav",
-                                                    },
-                                                    .stdin = .ignore,
-                                                    .stdout = .ignore,
-                                                    .stderr = .ignore,
-                                                })) |child| {
-                                                    if (child.id) |pid| {
-                                                        wake_child_pid = pid;
-                                                        wake_sound_played = true;
-                                                        last_wake_sound_ms = t_now;
-                                                    }
-                                                } else |err| {
-                                                    log.print("[kws] 唤醒提示音播放失败: {s}\n", .{@errorName(err)});
+                                            if (pause_child_pid > 0) {
+                                                if (lx06_mod.tryReap(pause_child_pid) == null) {
+                                                    _ = std.posix.kill(pause_child_pid, .KILL) catch {};
+                                                    lx06_mod.reapBlocking(pause_child_pid);
                                                 }
-                                            } else {
-                                                if (pause_child_pid > 0) {
-                                                    if (lx06_mod.tryReap(pause_child_pid) == null) {
-                                                        _ = std.posix.kill(pause_child_pid, .KILL) catch {};
-                                                        lx06_mod.reapBlocking(pause_child_pid);
-                                                    }
-                                                    pause_child_pid = 0;
-                                                }
-                                                if (std.process.spawn(io, .{
-                                                    .argv = &.{ "/usr/bin/mphelper", "pause" },
-                                                    .stdin = .ignore,
-                                                    .stdout = .ignore,
-                                                    .stderr = .ignore,
-                                                })) |child| {
-                                                    if (child.id) |pid| pause_child_pid = pid;
-                                                } else |_| {}
+                                                pause_child_pid = 0;
+                                            }
+                                            if (std.process.spawn(io, .{
+                                                .argv = &.{ "/usr/bin/mphelper", "pause" },
+                                                .stdin = .ignore,
+                                                .stdout = .ignore,
+                                                .stderr = .ignore,
+                                            })) |child| {
+                                                if (child.id) |pid| pause_child_pid = pid;
+                                            } else |_| {}
+                                            // 2) 延迟 180ms（~2 块）再播「我在」：若期间检测到连说人声则取消不抢嘴
+                                            if (wake_child_pid == 0 and
+                                                (!wake_sound_played or t_now -| last_wake_sound_ms >= 1500))
+                                            {
+                                                wake_sound_due_ms = t_now + 180;
                                             }
                                         }
                                         ox_rt.notifyLocalKwsWithSpeaker(
@@ -812,10 +806,11 @@ fn runMain(init: std.process.Init) !void {
                                             spk_match.group.code(),
                                         );
                                         ox_rt.requestConnect();
-                                        log.print("[kws] 唤醒词 A 命中 -> 暂停/提示并请求连接 open-xiaoai\n", .{});
+                                        log.print("[kws] 唤醒词 A 命中 -> 立即暂停/建连（180ms 连说检测后决定是否播「我在」）\n", .{});
                                     }
                                     // 原生让位残留退出 / `@结束` 退出词 → ox 会话 dispose
                                     if (eff.close_session) {
+                                        wake_sound_due_ms = 0;
                                         ox_rt.requestDispose();
                                         log.print("[kws] 会话退出 -> ox 连接 dispose\n", .{});
                                     }
@@ -826,6 +821,27 @@ fn runMain(init: std.process.Init) !void {
                 }
             }
         } // if (have_capture_chunk)：DSP/KWS 段（无新录音块时直达下方 play 泵水，消除 90ms 断音）
+
+        // 180ms 连说检测期已过且期间安静 → 此时才异步播本地「我在」提示音
+        if (builtin.os.tag == .linux and wake_sound_due_ms != 0 and t_now >= wake_sound_due_ms) {
+            wake_sound_due_ms = 0;
+            if (wake_child_pid == 0) {
+                if (std.process.spawn(io, .{
+                    .argv = &.{ "/usr/bin/aplay", "-q", "/usr/share/sound/wakeup_wozai.wav" },
+                    .stdin = .ignore,
+                    .stdout = .ignore,
+                    .stderr = .ignore,
+                })) |child| {
+                    if (child.id) |pid| {
+                        wake_child_pid = pid;
+                        wake_sound_played = true;
+                        last_wake_sound_ms = t_now;
+                    }
+                } else |err| {
+                    log.print("[kws] 唤醒提示音播放失败: {s}\n", .{@errorName(err)});
+                }
+            }
+        }
 
         // open-xiaoai play 下行泵（Round 4）：ox 线程把 tag=play 的 Stream PCM 入
         // SPSC 环，这里消费到 AplayPlayer（对齐 start_play 下发的采样率）；

@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +16,7 @@ import (
 
 	"yinxiang/server-go/internal/device"
 	"yinxiang/server-go/internal/gateway"
+	"yinxiang/server-go/internal/music"
 )
 
 func makePCMFrame(samples int, amp int16) []byte {
@@ -1105,14 +1108,25 @@ func TestASRSkillCloseWakeWindowStopsListeningUntilNextKws(t *testing.T) {
 }
 
 func TestNormalizeASRPCMBoostsQuietWithoutClippingOrNoiseExplosion(t *testing.T) {
-	// 1. Quiet speech (~0.0275 RMS) is boosted near 0.14 RMS, capped at 3.8x.
+	// 1. Follow-up default (normalizeASRPCM) caps quiet speech (~0.0275 RMS) at 3.5x.
 	quiet := makePCMFrame(1600, 900)
 	norm, gain := normalizeASRPCM(quiet)
-	if gain < 3.7 || gain > 3.81 {
-		t.Fatalf("expected gain capped at ~3.8x for quiet speech, got %.2fx", gain)
+	if gain < 3.45 || gain > 3.51 {
+		t.Fatalf("expected follow-up gain capped at ~3.5x for quiet speech, got %.2fx", gain)
 	}
-	if gotRMS := pcmRMS(norm); gotRMS < 0.095 || gotRMS > 0.12 {
-		t.Fatalf("expected boosted rms ~0.104, got %.4f", gotRMS)
+	if gotRMS := pcmRMS(norm); gotRMS < 0.090 || gotRMS > 0.105 {
+		t.Fatalf("expected follow-up boosted rms ~0.096, got %.4f", gotRMS)
+	}
+
+	// 1b. First-turn cap (5.5x) boosts far-field quiet speech (~0.0245 RMS, peak ~0.049 >= 0.025) up to 5.5x (~0.135 RMS).
+	farField := makePCMFrame(1600, 800)
+	binary.LittleEndian.PutUint16(farField[0:], uint16(1600))
+	normFirst, gainFirst := normalizeASRPCMWithCap(farField, asrMaxGainFirstTurn)
+	if gainFirst < 5.45 || gainFirst > 5.51 {
+		t.Fatalf("expected first-turn gain capped at ~5.5x for far-field speech, got %.2fx", gainFirst)
+	}
+	if gotRMS := pcmRMS(normFirst); gotRMS < 0.125 || gotRMS > 0.145 {
+		t.Fatalf("expected first-turn boosted rms ~0.134, got %.4f", gotRMS)
 	}
 
 	// 2. High-crest quiet audio (RMS ~0.019, peak 0.25) is capped by peak headroom (0.85/0.25 = 3.4x).
@@ -1476,3 +1490,171 @@ func (s *spySkill) OnEvent(_ context.Context, _ *device.Session, ev gateway.Even
 	return true, nil
 }
 func (s *spySkill) Stop() {}
+
+func TestASRSkillTieredVADAndWakePromptEchoHandling(t *testing.T) {
+	var mu sync.Mutex
+	replies := []string{"我在。", "小智，播放神奇校车第一集"}
+	callIdx := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/pcm16" && r.URL.Path != "/v1/audio/transcriptions" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		txt := ""
+		if callIdx < len(replies) {
+			txt = replies[callIdx]
+			callIdx++
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": txt})
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 28, 5, 5, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	adv := func(d time.Duration) { nowMu.Lock(); now = now.Add(d); nowMu.Unlock() }
+
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		Model:          "qwen3-asr",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.022,
+		SilenceMs:      240,
+		MinSpeechMs:    200,
+		MaxUtteranceMs: 5000,
+		PreRollMs:      0,
+		SampleRate:     16000,
+		SpeakerID:      "default",
+		WakeWindowSec:  8,
+		KwsSuppressMs:  0,
+	}, "", srv.Client())
+	asr.nowFunc = func() time.Time { nowMu.Lock(); defer nowMu.Unlock(); return now }
+
+	// Pure helper checks for prompt verb stripping vs legitimate first-person speech.
+	if got := stripLeadingWakeOrPrompt("我在播放晴天"); got != "播放晴天" {
+		t.Fatalf("expected '我在播放晴天' stripped to '播放晴天', got %q", got)
+	}
+	if got := stripLeadingWakeOrPrompt("我在家看书"); got != "我在家看书" {
+		t.Fatalf("expected '我在家看书' untouched, got %q", got)
+	}
+	if !isWakeOrPromptEcho("我在。") || !isWakeOrPromptEcho("小智小智。") {
+		t.Fatal("expected bare '我在。' and '小智小智。' detected as wake/prompt echo")
+	}
+
+	gotEvents := make(chan gateway.Event, 4)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		gotEvents <- ev
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	if _, err := asr.OnEvent(ctx, nil, gateway.NewEvent("kws", nil)); err != nil {
+		t.Fatalf("OnEvent kws: %v", err)
+	}
+
+	// 1) First turn (!inFollowUp): far-field low RMS=0.026 (amp=852) MUST trigger.
+	// First response is bare "我在。" -> must be ignored WITHOUT closing wake window or flipping inFollowUp.
+	farField := makePCMFrame(1280, 852) // RMS=0.0260
+	silent := makePCMFrame(1280, 0)
+	for _, f := range [][]byte{farField, farField, farField, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+		adv(80 * time.Millisecond)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := callIdx
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case ev := <-gotEvents:
+		t.Fatalf("bare prompt echo '我在。' must not dispatch, got %q", device.ParseInstructionEvent(*ev.Data).Text)
+	default:
+	}
+	asr.vadMu.Lock()
+	if asr.inFollowUp || asr.wakeUntil.IsZero() {
+		asr.vadMu.Unlock()
+		t.Fatalf("expected !inFollowUp and wakeUntil kept open after prompt echo (inFollowUp=%v wakeUntil=%v)", asr.inFollowUp, asr.wakeUntil)
+	}
+	asr.vadMu.Unlock()
+
+	// 2) Next first-turn low far-field utterance ("小智，播放神奇校车第一集") MUST trigger, strip prefix,
+	//    and dispatch cleanly to MusicSkill.
+	for _, f := range [][]byte{farField, farField, farField, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+		adv(80 * time.Millisecond)
+	}
+	var strippedEv gateway.Event
+	select {
+	case strippedEv = <-gotEvents:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stripped first-turn far-field utterance")
+	}
+	gotText := device.ParseInstructionEvent(*strippedEv.Data).Text
+	if gotText != "播放神奇校车第一集" {
+		t.Fatalf("expected stripped text '播放神奇校车第一集', got %q", gotText)
+	}
+
+	// Verify stripped instruction hits MusicSkill directly.
+	sess, _, _, _ := newMockSession(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "神奇校车（1）.mp3"), []byte("fake"), 0644); err != nil {
+		t.Fatalf("write fake mp3: %v", err)
+	}
+	noWatch := 0.0
+	ms := NewMusicSkill(music.MusicConfig{
+		Enabled: true,
+		Dirs:    []string{dir},
+		HTTP:    music.HTTPConfig{Port: 18996},
+		Search:  music.SearchConfig{IndexFile: filepath.Join(dir, "idx.json"), DirWatchIntervalSec: &noWatch},
+		History: music.HistoryConfig{
+			File:          filepath.Join(dir, "story.json"),
+			MusicFile:     filepath.Join(dir, "music.json"),
+			FavoritesFile: filepath.Join(dir, "fav.json"),
+			StateDB:       filepath.Join(dir, "state.db"),
+		},
+		Player: music.PlayerConfig{StatusPollSec: intPtr(0)},
+	}, sess)
+	if err := ms.Start(ctx); err != nil {
+		t.Fatalf("music Start: %v", err)
+	}
+	defer func() { _ = ms.Shutdown() }()
+	handled, err := ms.OnEvent(ctx, sess, strippedEv)
+	if err != nil || !handled {
+		t.Fatalf("expected MusicSkill to handle %q, got handled=%v err=%v", gotText, handled, err)
+	}
+
+	// 3) Follow-up (inFollowUp == true): low noise RMS=0.035 (amp=1147 < 0.042) MUST be rejected by VAD.
+	asr.ExtendWakeWindow()
+	adv(1 * time.Second) // past 900ms post-TTS suppress window
+	followNoise := makePCMFrame(1280, 1147)
+	for _, f := range [][]byte{followNoise, followNoise, followNoise, followNoise, silent, silent, silent} {
+		_ = asr.OnStream(ctx, nil, gateway.NewStream("record", f, nil))
+		adv(80 * time.Millisecond)
+	}
+	asr.vadMu.Lock()
+	triggered := asr.inSpeech || len(asr.uttBuf) != 0
+	asr.vadMu.Unlock()
+	if triggered {
+		t.Fatal("expected follow-up noise RMS=0.035 to be rejected by >=0.042 follow-up onset gate")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if callIdx != 2 {
+		t.Fatalf("expected no ASR call for follow-up RMS=0.035 noise, got %d calls", callIdx)
+	}
+}

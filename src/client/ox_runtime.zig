@@ -104,9 +104,12 @@ pub const OxRuntime = struct {
     local_kws_spk_len: usize = 0,
     local_kws_grp_buf: [16]u8 = undefined,
     local_kws_grp_len: usize = 0,
-    /// 本地唤醒后 2s 建连握手窗内保留 ~640ms (20KB) 预滚语音不排空（u32 兼容 arm32 原子操作）
+    /// 本地唤醒后 2.5s 建连握手窗内保留最多 61,440B (~1.92s @16kHz) 预滚语音不排空（u32 兼容 arm32 原子操作）
     kws_preroll_hold_active: std.atomic.Value(bool) = .init(false),
     kws_preroll_hold_until_ms: std.atomic.Value(u32) = .init(0),
+    /// 唤醒命中瞬间 record_ring 生产者游标：消费者据此精确裁掉唤醒词及其前序旧音频
+    kws_prewake_tail: std.atomic.Value(usize) = .init(0),
+    kws_trim_prewake: std.atomic.Value(bool) = .init(false),
 
     // ---- 配置快照（cfg_mu 保护；主循环写、ox 线程读后重建 driver）----
     cfg_mu: std.Io.Mutex = .init,
@@ -226,7 +229,10 @@ pub const OxRuntime = struct {
         @memcpy(self.local_kws_grp_buf[0..gn], speaker_group[0..gn]);
         self.local_kws_grp_len = gn;
         self.local_kws_mu.unlock(io);
-        self.kws_preroll_hold_until_ms.store(@truncate(nowMs(io) +% 2000), .release);
+        // 精确标记唤醒词结束瞬间的生产者游标，供消费者裁掉唤醒词及之前旧音频、无损保留连说指令
+        self.kws_prewake_tail.store(self.record_ring.tail.load(.monotonic), .release);
+        self.kws_trim_prewake.store(true, .release);
+        self.kws_preroll_hold_until_ms.store(@truncate(nowMs(io) +% 2500), .release);
         self.kws_preroll_hold_active.store(true, .release);
         self.local_kws_pending.store(true, .release);
     }
@@ -407,11 +413,12 @@ pub const OxRuntime = struct {
 
             // ---- D) 未连接：拨号（退避重连）或空转等待 ----
             if (!conn.connected()) {
-                // 断连期持续按 watcher_poll_ms 排空原生小爱历史日志，避免唤醒建连瞬间回放串台
+                // 断连期持续排空原生小爱历史日志与 record_ring，杜绝待命期旧静音塞满 64KiB 环造成新语音被丢弃
                 if (t_now -| last_watcher_ms >= self.watcher_poll_ms) {
                     last_watcher_ms = t_now;
                     drainLogMonitors(io, kws_mon, instr_mon);
                 }
+                self.drainIdleRecordRing(t_now);
                 if (!auto_reconnect or url_n == 0) {
                     sleepBreakable(self, 20);
                     continue;
@@ -425,8 +432,9 @@ pub const OxRuntime = struct {
                     continue;
                 };
                 driver.markConnected();
-                // 建连瞬间再次排空，杜绝最后一次空转轮询与建连之间的残留行被回放
+                // 建连瞬间再次排空日志并执行唤醒前音频精确裁剪
                 drainLogMonitors(io, kws_mon, instr_mon);
+                self.applyPrewakeTrim();
                 self.bump(io, .reconnect, 1);
                 self.setViewConnected(io, true);
                 self.setViewUrl(io, url);
@@ -528,6 +536,7 @@ pub const OxRuntime = struct {
             }
 
             // ---- H) record 上行消费（recording 时；1280 样本分块）----
+            self.applyPrewakeTrim();
             if (bridge.recording) {
                 var chunk_buf: [4096]u8 = undefined;
                 var emitted: usize = 0;
@@ -546,18 +555,7 @@ pub const OxRuntime = struct {
                     if (flushed > 0) self.bump(io, .record_frame, flushed);
                     self.setViewRecording(io, false);
                 }
-                // 未录音：唤醒建连 2s 窗口内保留最近 20KB (~640ms) 预滚语音不排空
-                const hold_until = self.kws_preroll_hold_until_ms.load(.acquire);
-                const hold_active = self.kws_preroll_hold_active.load(.acquire) and
-                    @as(i32, @bitCast(hold_until -% @as(u32, @truncate(t_now)))) > 0;
-                if (!hold_active) self.kws_preroll_hold_active.store(false, .release);
-                const keep_bytes: usize = if (hold_active) 20_480 else 0;
-                var drop_buf: [2048]u8 = undefined;
-                while (self.record_ring.readable() > keep_bytes) {
-                    const over = self.record_ring.readable() - keep_bytes;
-                    const n = self.record_ring.read(drop_buf[0..@min(over, drop_buf.len)]);
-                    if (n == 0) break;
-                }
+                self.drainIdleRecordRing(t_now);
                 recording_prev = false;
             }
 
@@ -747,6 +745,41 @@ pub const OxRuntime = struct {
             .play_frame => self.view.play_frames += n,
             .reconnect => self.view.reconnects += n,
             .play_drop => self.view.dropped_play_bytes += n,
+        }
+    }
+
+    /// 消费者线程：若唤醒命中标记了 kws_prewake_tail，精确丢弃唤醒词及更早的 stale 字节，
+    /// 100% 无损保留唤醒后紧跟写入的连说 PCM 字节。
+    fn applyPrewakeTrim(self: *OxRuntime) void {
+        if (!self.kws_trim_prewake.swap(false, .acq_rel)) return;
+        const prewake_tail = self.kws_prewake_tail.load(.acquire);
+        const head = self.record_ring.head.load(.monotonic);
+        const tail = self.record_ring.tail.load(.acquire);
+        const avail = tail -% head;
+        const stale = prewake_tail -% head;
+        if (stale == 0 or stale > self.record_ring.buf.len or stale > avail) return;
+        var drop_buf: [2048]u8 = undefined;
+        var rem: usize = stale;
+        while (rem > 0) {
+            const n = self.record_ring.read(drop_buf[0..@min(rem, drop_buf.len)]);
+            if (n == 0) break;
+            rem -= n;
+        }
+    }
+
+    /// 消费者线程：在未连接或未录音期间持续排空 record_ring；唤醒预滚保留窗内最多保留 61,440B (~1.92s @16kHz)。
+    fn drainIdleRecordRing(self: *OxRuntime, t_now: u64) void {
+        self.applyPrewakeTrim();
+        const hold_until = self.kws_preroll_hold_until_ms.load(.acquire);
+        const hold_active = self.kws_preroll_hold_active.load(.acquire) and
+            @as(i32, @bitCast(hold_until -% @as(u32, @truncate(t_now)))) > 0;
+        if (!hold_active) self.kws_preroll_hold_active.store(false, .release);
+        const keep_bytes: usize = if (hold_active) 61_440 else 0;
+        var drop_buf: [2048]u8 = undefined;
+        while (self.record_ring.readable() > keep_bytes) {
+            const over = self.record_ring.readable() - keep_bytes;
+            const n = self.record_ring.read(drop_buf[0..@min(over, drop_buf.len)]);
+            if (n == 0) break;
         }
     }
 };
@@ -1302,4 +1335,78 @@ test "drainLogMonitors 断连期排空历史 instruction.log 不回放且保留�
     }
     const next_line = instr_mon.poll(io) orelse return error.ExpectedFreshInstruction;
     try std_testing.expect(std.mem.indexOf(u8, next_line, "讲个笑话") != null);
+}
+
+test "OxRuntime 未连接待命期持续排空 record_ring 不写满死锁" {
+    const io = std_testing.io;
+    const gpa = std_testing.allocator;
+
+    var rt: OxRuntime = undefined;
+    try rt.init(io, gpa);
+    defer rt.deinitBacking();
+    rt.exec_shell = false;
+    rt.watcher_poll_ms = 50;
+
+    // 塞满整个 64KiB 环模拟旧静音积压
+    var stale_pcm: [1024]i16 = @splat(111);
+    while (rt.record_ring.writable() >= 2048) {
+        rt.pushRecordPcm(&stale_pcm);
+    }
+    try std_testing.expectEqual(@as(usize, 0), rt.record_ring.writable());
+
+    // 启动未连接线程，验证环被自动排空至 0，且后续新写入 PCM 不会被丢弃
+    try rt.start();
+    try spinWait(io, 1_000, struct {
+        rt: *OxRuntime,
+        fn check(s: @This()) bool {
+            return s.rt.record_ring.readable() == 0;
+        }
+    }{ .rt = &rt });
+    rt.shutdown();
+
+    var fresh_pcm: [128]i16 = @splat(777);
+    rt.pushRecordPcm(&fresh_pcm);
+    try std_testing.expectEqual(@as(usize, fresh_pcm.len * 2), rt.record_ring.readable());
+    var out_bytes: [256]u8 = undefined;
+    try std_testing.expectEqual(@as(usize, out_bytes.len), rt.record_ring.read(&out_bytes));
+    try std_testing.expectEqual(@as(i16, 777), std.mem.readInt(i16, out_bytes[0..2], .little));
+}
+
+test "notifyLocalKwsWithSpeaker + applyPrewakeTrim 精确裁掉唤醒前字节并 100% 保留连说字节" {
+    const io = std_testing.io;
+    const gpa = std_testing.allocator;
+
+    var rt: OxRuntime = undefined;
+    try rt.init(io, gpa);
+    defer rt.deinitBacking();
+
+    // 1) 写入唤醒词前序旧音频（含唤醒词本身）
+    var prewake: [4000]i16 = undefined;
+    for (&prewake, 0..) |*s, i| s.* = @intCast(@as(i32, @intCast(i % 1000)) - 2000);
+    rt.pushRecordPcm(&prewake);
+
+    // 2) 唤醒命中瞬间标记 kws_prewake_tail 并开启 2.5s 预滚保留窗
+    rt.notifyLocalKwsWithSpeaker(io, "小智小智", "dad", "adult_male");
+
+    // 3) 紧跟写入唤醒后的连说指令音频（第 1 毫秒起）
+    var postwake: [3200]i16 = undefined;
+    for (&postwake, 0..) |*s, i| s.* = @intCast(1000 + (i % 500));
+    rt.pushRecordPcm(&postwake);
+
+    // 4) 消费者在保留窗内执行 drainIdleRecordRing（内部调用 applyPrewakeTrim）
+    rt.drainIdleRecordRing(nowMs(io));
+    try std_testing.expectEqual(@as(usize, postwake.len * 2), rt.record_ring.readable());
+
+    // 逐字节验证仅剩完整的唤醒后连说 PCM，前序旧字节 0 残留、后续字节 0 丢失
+    var out_buf: [6400]u8 = undefined;
+    const read_n = rt.record_ring.read(&out_buf);
+    try std_testing.expectEqual(@as(usize, postwake.len * 2), read_n);
+    try std_testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&postwake), out_buf[0..read_n]);
+    try std_testing.expectEqual(@as(usize, 0), rt.record_ring.readable());
+
+    // 5) 保留窗内超过 61,440B 时仅截最旧超出部分，最多保留 61,440B
+    var fill_chunk: [4096]i16 = @splat(42);
+    for (0..8) |_| rt.pushRecordPcm(&fill_chunk); // 65,536B 塞满
+    rt.drainIdleRecordRing(nowMs(io));
+    try std_testing.expectEqual(@as(usize, 61_440), rt.record_ring.readable());
 }
