@@ -66,6 +66,9 @@ type Module struct {
 	defaultStorySeries string
 	lastStorySeries    string
 
+	searchMu    sync.Mutex
+	searchState songSearchState
+
 	// history 播放历史持久化（只针对故事/有声书）：记录"最近播放到哪个系列第几集"，
 	// 支撑"继续播放故事"跨会话/跨重启恢复。参见 history.go。
 	history *PlayHistoryStore
@@ -1382,6 +1385,7 @@ func (m *Module) handleLXEpisodePlay(epQuery, seriesName string, episode int) bo
 	if m.history != nil {
 		m.history.Update(seriesName, episode, onlineItem.Path)
 	}
+	m.setNonSongSearchKind("story")
 	m.player.SetExhaustedHandler(nil)
 	m.player.SetQueue([]SongItem{onlineItem})
 	return true
@@ -1422,6 +1426,7 @@ func (m *Module) handleLXPlayOpts(keyword string, skipWaitCue bool) bool {
 		} else {
 			_ = m.player.Speak(fmt.Sprintf("没有找到%s，为你播放本地相似歌曲%s", keyword, topName))
 		}
+		m.setLocalSongSearchState(keyword, items[0])
 		m.maybeAbortXiaoAI()
 		m.player.SetExhaustedHandler(nil)
 		m.player.SetQueue(items)
@@ -1442,7 +1447,7 @@ func (m *Module) handleLXPlayOpts(keyword string, skipWaitCue bool) bool {
 			<-cueDone
 		}
 	}
-	track, err := m.lx.Resolve(ctx, keyword)
+	track, cands, chosenIdx, err := m.resolveSongWithCandidates(ctx, keyword)
 	if err != nil {
 		waitCue()
 		<-abortDone
@@ -1479,6 +1484,11 @@ func (m *Module) handleLXPlayOpts(keyword string, skipWaitCue bool) bool {
 				if item.DurationMs == 0 {
 					item.DurationMs = track.DurationMs
 				}
+				if chosenIdx >= 0 {
+					m.setOnlineSongSearchState(keyword, cands, chosenIdx, track, item.Path)
+				} else {
+					m.setLocalSongSearchState(keyword, item)
+				}
 				m.player.SetExhaustedHandler(nil)
 				m.player.SetQueue([]SongItem{item})
 				return true
@@ -1491,14 +1501,20 @@ func (m *Module) handleLXPlayOpts(keyword string, skipWaitCue bool) bool {
 		waitCue()
 		<-abortDone
 	}
-	m.player.SetExhaustedHandler(nil)
-	m.player.SetQueue([]SongItem{{
+	onlineItem := SongItem{
 		Path:       fmt.Sprintf("lx:%s-%s", track.Singer, name),
 		URL:        track.URL,
 		Title:      name,
 		Singer:     track.Singer,
 		DurationMs: track.DurationMs,
-	}})
+	}
+	if chosenIdx >= 0 {
+		m.setOnlineSongSearchState(keyword, cands, chosenIdx, track, onlineItem.Path)
+	} else {
+		m.setLocalSongSearchState(keyword, onlineItem)
+	}
+	m.player.SetExhaustedHandler(nil)
+	m.player.SetQueue([]SongItem{onlineItem})
 	return true
 }
 

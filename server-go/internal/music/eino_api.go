@@ -27,6 +27,7 @@ func (m *Module) EinoPlaySong(query, artist string) (started bool, msg string) {
 		if len(songs) > 0 {
 			items := m.player.BuildQueueFromSongs(songs, "")
 			if len(items) > 0 {
+				m.setLocalSongSearchState(kw, items[0])
 				m.maybeAbortXiaoAI()
 				m.player.SetExhaustedHandler(nil)
 				if m.player.SetQueue(items) {
@@ -40,7 +41,7 @@ func (m *Module) EinoPlaySong(query, artist string) (started bool, msg string) {
 	}
 	ctx := m.context()
 	abortDone := m.abortXiaoAIAsync()
-	track, err := m.lx.Resolve(ctx, kw)
+	track, cands, chosenIdx, err := m.resolveSongWithCandidates(ctx, kw)
 	<-abortDone
 	if err != nil || track == nil || track.URL == "" {
 		if err != nil {
@@ -66,6 +67,11 @@ func (m *Module) EinoPlaySong(query, artist string) (started bool, msg string) {
 				if item.DurationMs == 0 {
 					item.DurationMs = track.DurationMs
 				}
+				if chosenIdx >= 0 {
+					m.setOnlineSongSearchState(kw, cands, chosenIdx, track, item.Path)
+				} else {
+					m.setLocalSongSearchState(kw, item)
+				}
 				m.player.SetExhaustedHandler(nil)
 				if m.player.SetQueue([]SongItem{item}) {
 					return true, ""
@@ -81,6 +87,11 @@ func (m *Module) EinoPlaySong(query, artist string) (started bool, msg string) {
 		Singer:     track.Singer,
 		URL:        track.URL,
 		DurationMs: track.DurationMs,
+	}
+	if chosenIdx >= 0 {
+		m.setOnlineSongSearchState(kw, cands, chosenIdx, track, item.Path)
+	} else {
+		m.setLocalSongSearchState(kw, item)
 	}
 	m.player.SetExhaustedHandler(nil)
 	if m.player.SetQueue([]SongItem{item}) {
@@ -107,6 +118,7 @@ func (m *Module) EinoPlayArtist(artist string) (started bool, msg string) {
 		if len(filtered) > 0 {
 			items := m.player.BuildQueueFromSongs(filtered, "")
 			if len(items) > 0 {
+				m.setNonSongSearchKind("artist")
 				m.maybeAbortXiaoAI()
 				m.player.SetExhaustedHandler(nil)
 				if m.player.SetQueue(items) {
@@ -148,6 +160,7 @@ func (m *Module) EinoPlayArtist(artist string) (started bool, msg string) {
 					},
 				})
 			}
+			m.setNonSongSearchKind("artist")
 			m.player.SetExhaustedHandler(nil)
 			if m.player.SetQueue(items) {
 				return true, ""
@@ -183,6 +196,7 @@ func (m *Module) EinoPlayStory(series string, episode int, continueLast bool) (s
 		if len(songs) > 0 && !exactMissing {
 			items := m.player.BuildQueueFromSongs(songs, intent.SeriesName)
 			if len(items) > 0 {
+				m.setNonSongSearchKind("story")
 				m.maybeAbortXiaoAI()
 				m.setLastStorySeries(intent.SeriesName)
 				m.player.SetExhaustedHandler(m.buildEpisodeContinuation(intent.SeriesName, songs))
@@ -245,6 +259,8 @@ func (m *Module) EinoControl(action string, volume *int) (silentOK bool, msg str
 			return true, ""
 		}
 		return false, "没有下一首了"
+	case "switch_variant", "switch", "alt", "change":
+		return m.EinoSwitchAlternative()
 	case "prev", "previous":
 		if p.Previous() {
 			return true, ""

@@ -65,10 +65,14 @@ func TestMusicSkillExactReflexOnlyAndNaturalLanguagePassesThrough(t *testing.T) 
 
 	// Zero-ambiguity short physical commands MUST match IsExactReflexCommand,
 	// and execute cleanly via OnEvent when a playback session is active.
-	for _, cmd := range []string{"暂停", "暂停播放", "继续", "继续播放", "停止", "停止播放", "下一首", "上一首", "下一曲", "上一曲", "下一集", "上一集", "大点声", "小点声", "声音大一点", "声音小一点"} {
+	for _, cmd := range []string{"暂停", "暂停播放", "继续", "继续播放", "停止", "停止播放", "下一首", "上一首", "下一曲", "上一曲", "下一集", "上一集", "换一首", "换一个", "换个版本", "不是这首", "不是这个", "大点声", "小点声", "声音大一点", "声音小一点"} {
 		if !IsExactReflexCommand(cmd) {
 			t.Fatalf("expected IsExactReflexCommand(%q) = true", cmd)
 		}
+	}
+	// When no music session is active, "换一首"/"换一个" must pass through to Eino.
+	if handled, err := ms.OnEvent(ctx, sess, makeEv("换一个")); err != nil || handled {
+		t.Fatalf("expected 换一个 passed through when no session active, got handled=%v err=%v", handled, err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && ms.Status().IndexedCount < 1 {
@@ -82,6 +86,10 @@ func TestMusicSkillExactReflexOnlyAndNaturalLanguagePassesThrough(t *testing.T) 
 	handled, err := ms.OnEvent(ctx, sess, makeEv("下一首"))
 	if err != nil || !handled {
 		t.Fatalf("expected reflex layer to handle exact 下一首, got handled=%v err=%v", handled, err)
+	}
+	handled, err = ms.OnEvent(ctx, sess, makeEv("换一首"))
+	if err != nil || !handled {
+		t.Fatalf("expected reflex layer to handle exact 换一首, got handled=%v err=%v", handled, err)
 	}
 	handled, err = ms.OnEvent(ctx, sess, makeEv("声音大一点"))
 	if err != nil || !handled {

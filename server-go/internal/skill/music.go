@@ -416,6 +416,11 @@ var exactReflexAlias = map[string]string{
 	"上一曲":   "上一首",
 	"下一集":   "下一集",
 	"上一集":   "上一集",
+	"换一首":   "换一首",
+	"换一个":   "换一首",
+	"换个版本":  "换一首",
+	"不是这首":  "换一首",
+	"不是这个":  "换一首",
 	"大点声":   "声音大一点",
 	"小点声":   "声音小一点",
 	"声音大一点": "声音大一点",
@@ -466,8 +471,13 @@ func (s *MusicSkill) OnEvent(_ context.Context, sess *device.Session, event gate
 		if !ok {
 			return false, nil
 		}
-		if (norm == "停止" || norm == "停止播放") && !mod.HasSession() {
+		if (norm == "停止" || norm == "停止播放" || canonical == "换一首") && !mod.HasSession() {
 			return false, nil
+		}
+		if canonical == "换一首" {
+			mod.PostSwitchAlternative()
+			s.notifyDialogClose()
+			return true, nil
 		}
 		lineObj := map[string]any{
 			"header": map[string]string{

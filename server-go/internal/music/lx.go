@@ -203,13 +203,20 @@ func (c *LXClient) Resolve(ctx context.Context, keyword string) (*LXTrack, error
 	return track, nil
 }
 
-// LXCandidate 在线搜索结果（尚未取直链）。直链有时效，"XX的歌"一次入队多首时
+// LXCandidate 在线搜索结果（尚未取直链）。直链有时效，"XX的歌"一次入队多首或"换一首"切版本时
 // 先只保存候选，播到那一首时再取直链。
 type LXCandidate struct {
 	Name       string
 	Singer     string
+	Source     string
 	DurationMs int64
 	info       lxSongInfo
+}
+
+// lxCandidateSearcher 可选能力：返回排序后的多条在线候选并支持按候选延迟取直链（用于"换一首"）。
+type lxCandidateSearcher interface {
+	SearchCandidates(ctx context.Context, keyword string, limit int) ([]LXCandidate, error)
+	ResolveCandidate(ctx context.Context, c LXCandidate) (*LXTrack, error)
 }
 
 // lxArtistSearcher 可选能力："XX的歌"按歌手搜多首 + 延迟取直链。
@@ -252,10 +259,48 @@ func resolveOrdered(ranked []lxSongInfo, fetch func(lxSongInfo) (*LXTrack, error
 func candidatesFromSongs(songs []lxSongInfo) []LXCandidate {
 	out := make([]LXCandidate, len(songs))
 	for i, s := range songs {
-		out[i] = LXCandidate{Name: stringField(s, "name"), Singer: stringField(s, "singer"),
-			DurationMs: parseIntervalMs(stringField(s, "interval")), info: s}
+		out[i] = LXCandidate{
+			Name:       stringField(s, "name"),
+			Singer:     stringField(s, "singer"),
+			Source:     stringField(s, "source"),
+			DurationMs: parseIntervalMs(stringField(s, "interval")),
+			info:       s,
+		}
 	}
 	return out
+}
+
+// SearchCandidates 实现 lxCandidateSearcher：多平台并发搜歌并按相关性排序返回候选列表。
+func (c *LXClient) SearchCandidates(ctx context.Context, keyword string, limit int) ([]LXCandidate, error) {
+	if c == nil || c.cfg == nil {
+		return nil, wrapLXError(LXErrConfig, errors.New("lx client is not configured"))
+	}
+	if strings.TrimSpace(c.cfg.BaseURL) == "" {
+		return nil, wrapLXError(LXErrConfig, errors.New("lx base_url is empty"))
+	}
+	keyword = strings.TrimSpace(keyword)
+	if keyword == "" {
+		return nil, wrapLXError(LXErrConfig, errors.New("lx keyword is empty"))
+	}
+	if err := c.ensureUserToken(ctx); err != nil {
+		return nil, err
+	}
+	groups, err := searchLXPlatforms(ctx, c.cfg.Source, keyword, c.searchPlatform)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, wrapLXError(LXErrTimeout, err)
+		}
+		var lxErr *LXError
+		if errors.As(err, &lxErr) {
+			return nil, err
+		}
+		return nil, wrapLXError(LXErrNotFound, err)
+	}
+	ranked := rankLXGroups(keyword, groups)
+	if limit > 0 && len(ranked) > limit {
+		ranked = ranked[:limit]
+	}
+	return candidatesFromSongs(ranked), nil
 }
 
 // SearchArtistSongs 实现 lxArtistSearcher。

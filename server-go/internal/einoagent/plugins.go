@@ -174,12 +174,12 @@ func NewMusicPlugin(ctrl MusicController) (*MusicPlugin, error) {
 	}
 
 	type controlArgs struct {
-		Action string `json:"action" jsonschema:"required,enum=pause,enum=resume,enum=stop,enum=next,enum=prev,enum=volume_set,enum=volume_up,enum=volume_down,enum=mode_repeat_one,enum=mode_repeat_all,enum=mode_shuffle,enum=favorite,enum=unfavorite" jsonschema_description:"控制动作"`
+		Action string `json:"action" jsonschema:"required,enum=pause,enum=resume,enum=stop,enum=next,enum=switch_variant,enum=prev,enum=volume_set,enum=volume_up,enum=volume_down,enum=mode_repeat_one,enum=mode_repeat_all,enum=mode_shuffle,enum=favorite,enum=unfavorite" jsonschema_description:"控制动作；switch_variant 用于换一首/换一个/换个版本/不是这首（从同名或同关键词搜索结果中切换到下一首候选）"`
 		Volume *int   `json:"volume,omitempty" jsonschema_description:"action=volume_set 时的目标音量（0到100）"`
 	}
 	tCtrl, err := utils.InferTool(
 		"music_control",
-		"控制播放器：暂停、继续、停止、上下首、音量数值调整、播放模式切换、收藏/取消收藏。",
+		"控制播放器：暂停、继续、停止、上下首、换一首/换个版本(switch_variant)、音量数值调整、播放模式切换、收藏/取消收藏。",
 		func(_ context.Context, args controlArgs) (string, error) {
 			if p.ctrl == nil {
 				return "音乐模块不可用", nil
@@ -220,14 +220,14 @@ func NewMusicPlugin(ctrl MusicController) (*MusicPlugin, error) {
 }
 
 func (p *MusicPlugin) Name() string   { return "music" }
-func (p *MusicPlugin) Tags() []string { return []string{"音乐", "歌", "播放", "放一首", "暂停", "继续", "下一首", "上一首", "音量", "声音", "故事", "第", "集", "收藏", "循环", "随机"} }
+func (p *MusicPlugin) Tags() []string { return []string{"音乐", "歌", "播放", "放一首", "暂停", "继续", "下一首", "上一首", "换一首", "换一个", "换个版本", "不是这首", "音量", "声音", "故事", "第", "集", "收藏", "循环", "随机"} }
 func (p *MusicPlugin) Enabled(cfg *gateway.Config) bool {
 	return p.ctrl != nil && cfg != nil && cfg.Agent.Enabled && cfg.Agent.EnableMusicTool && cfg.Music.Enabled
 }
 func (p *MusicPlugin) Tools() []tool.BaseTool     { return p.tools }
 func (p *MusicPlugin) DirectReturnTools() []string { return musicMutationToolNames }
 func (p *MusicPlugin) PromptGuide() string {
-	return "若上方[实时音箱播放状态]已给出曲目与歌手，用户问“播放的什么歌/谁唱的/放的啥”时直接口语回答，不要再调用搜索或播歌工具；点播或控制时直接调用对应 music_* 工具且不要说客套前缀。"
+	return "若上方[实时音箱播放状态]已给出曲目与歌手，用户问“播放的什么歌/谁唱的/放的啥”时直接口语回答，不要再调用搜索或播歌工具；用户说“换一首/换一个/换个版本/不是这首”时调用 music_control(action=\"switch_variant\")；点播或控制时直接调用对应 music_* 工具且不要说客套前缀。"
 }
 func (p *MusicPlugin) LiveState(_ context.Context, _ string) string {
 	if p.ctrl == nil {

@@ -433,6 +433,7 @@ func (m *Module) handleArtistPlay(artist string) bool {
 					displayArtist := canonicalMatchedArtist(artist, items[0].Singer)
 					_ = m.player.Speak(fmt.Sprintf("好的，找到%d首%s的歌", len(items), displayArtist))
 				}
+				m.setNonSongSearchKind("artist")
 				m.maybeAbortXiaoAI()
 				m.player.SetExhaustedHandler(nil)
 				m.player.SetQueue(items)
@@ -478,6 +479,7 @@ func (m *Module) handleArtistPlay(artist string) bool {
 					},
 				})
 			}
+			m.setNonSongSearchKind("artist")
 			m.player.SetExhaustedHandler(nil)
 			m.player.SetQueue(items)
 			return true
@@ -498,6 +500,18 @@ func (m *Module) classifyShortCommand(normalized string) func() {
 		run      func()
 	}
 	c := m.config.Commands
+	switch normalized {
+	case "换一首", "换一个", "换个版本", "不是这首", "不是这个":
+		gated := c.SessionOnlyShortCommands == nil || *c.SessionOnlyShortCommands
+		if gated && (m.getPlayer() == nil || !m.getPlayer().HasSession()) {
+			log.Printf("⏭️ [music] 命中 switch_variant 但当前没有音乐会话，交还给上层: %q", normalized)
+			return nil
+		}
+		return func() {
+			log.Printf("🎯 [music] 命中 switch_variant")
+			m.handleSwitchAlternative()
+		}
+	}
 	cmds := []shortCmd{
 		{"pause_keywords", c.PauseKeywords, func() { m.handlePause() }},
 		{"resume_short_keywords", c.ResumeShortKeywords, func() { m.handleResume() }},
