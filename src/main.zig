@@ -636,10 +636,11 @@ fn runMain(init: std.process.Init) !void {
             // 12 向波束成形（自播报期间冻结 TV 方向追踪）
             _ = bf.process(pcm16_8ch[0 .. out_frames * 8], 8, ref_playing, kws_mono[0..out_frames]);
 
-            // 播放中启用 SubbandAec（波束成形输出 vs ch7 回采，DTD+RES 保护近端唤醒与空间指向）
+            // 播放中启用 SubbandAec（相位恒定、全向拾音的 lag-0 六麦平均 vs ch7 回采），
+            // 避免波束转向变化破坏回声路径收敛并保留 360° 播报期打断唤醒灵敏度。
             const aec_active = ref_playing or aec_cooldown_chunks > 0;
             if (aec_active) {
-                kws_aec.process(kws_mono[0..out_frames], ref_ch7[0..out_frames], aec_out[0..out_frames]);
+                kws_aec.process(lag0_mic[0..out_frames], ref_ch7[0..out_frames], aec_out[0..out_frames]);
                 @memcpy(kws_mono[0..out_frames], aec_out[0..out_frames]);
             }
 

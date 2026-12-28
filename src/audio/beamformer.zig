@@ -323,7 +323,7 @@ pub const Lx06SpatialBeamformer = struct {
             }
 
             const use_card = self.tv_mode;
-            if (!self.tv_mode) {
+            if (!freeze_tv_tracker and !self.tv_mode) {
                 var best_k: usize = 0;
                 var best_e = energies[0];
                 var min_e = energies[0];

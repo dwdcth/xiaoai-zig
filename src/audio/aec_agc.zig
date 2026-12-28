@@ -311,10 +311,11 @@ pub const SubbandAec = struct {
             err_e += @as(f64, err_b.re) * @as(f64, err_b.re) + @as(f64, err_b.im) * @as(f64, err_b.im);
         }
 
-        // 2) 双讲检测（DTD）：收敛后若误差能量显著高于预测回声，冻结滤波器更新保护近端语音
+        // 2) 双讲检测（DTD）：收敛后若误差能量显著高于预测回声，冻结滤波器更新保护近端语音。
+        // 门限设为 5.0e8（对应远场弱语音 raw rms≈50），避免播报期小声唤醒被误判为纯回声。
         var dt_detected = false;
         if (self.ref_active and self.frames >= 16) {
-            if (err_e > 0.35 * mic_e and err_e > 0.25 * echo_e and err_e > 5.0e9) {
+            if (err_e > 0.35 * mic_e and err_e > 0.25 * echo_e and err_e > 5.0e8) {
                 dt_detected = true;
                 self.dtd_hold = 6; // ~96ms 拖尾
             } else if (self.dtd_hold > 0) {
@@ -331,7 +332,7 @@ pub const SubbandAec = struct {
         const one_minus_lam: f32 = 1.0 - self.lam;
         const use_res = self.ref_active and self.frames >= 8;
         const res_alpha: f32 = 0.20;
-        const res_g_min: f32 = if (self.double_talk) 0.40 else 0.25;
+        const res_g_min: f32 = if (self.double_talk) 0.60 else 0.35;
 
         // 3) 自适应更新（双讲期间冻结 + Hermitian 上三角共轭对称）+ 轻量残余回声抑制（RES）
         for (0..AEC_BINS) |b| {
