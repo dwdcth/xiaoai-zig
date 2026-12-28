@@ -2319,3 +2319,105 @@ func TestASRSkillClarifyExtendLimitPerWake(t *testing.T) {
 		t.Fatal("expected fresh kws wake to allow Turn-1 clarify once")
 	}
 }
+
+func TestASRSkillBargeInUtteranceAfterFirstMarkedFollowUp(t *testing.T) {
+	var mu sync.Mutex
+	transcript := "你好呀"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		tx := transcript
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": tx})
+	}))
+	defer srv.Close()
+
+	asr := NewASRSkill(gateway.ASRConfig{
+		Enabled:        true,
+		BaseURL:        srv.URL,
+		Model:          "qwen3-asr",
+		Language:       "zh",
+		TimeoutSec:     5,
+		RMSThreshold:   0.013,
+		SilenceMs:      680,
+		MinSpeechMs:    200,
+		MaxUtteranceMs: 8000,
+		SampleRate:     16000,
+		SpeakerID:      "default",
+		WakeWindowSec:  8,
+	}, "", srv.Client())
+
+	gotCh := make(chan device.InstructionEvent, 8)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		gotCh <- device.ParseInstructionEvent(*ev.Data)
+		return nil
+	})
+	ctx := context.Background()
+	kws := json.RawMessage(`{"Type":"Keyword","Keyword":"小智小智"}`)
+	_, _ = asr.OnEvent(ctx, nil, gateway.NewEvent("kws", &kws))
+
+	pcm := makePCMFrame(16000, 1200)
+	// Prompt echo on Turn 1 must NOT increment kwsUtteranceCount.
+	mu.Lock()
+	transcript = "我在。"
+	mu.Unlock()
+	asr.processJob(ctx, asrJob{sess: nil, pcm: pcm, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06, inFollowUp: false})
+
+	// Real Turn 1 utterance -> IsFollowUp=false, increments kwsUtteranceCount to 1.
+	mu.Lock()
+	transcript = "今天天气怎么样"
+	mu.Unlock()
+	asr.processJob(ctx, asrJob{sess: nil, pcm: pcm, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06, inFollowUp: false})
+	ev1 := <-gotCh
+	if ev1.IsFollowUp {
+		t.Fatalf("expected Turn 1 IsFollowUp=false, got %+v", ev1)
+	}
+
+	// Barge-in Turn 2 arrives with job.inFollowUp=false (before ExtendWakeWindow), no wake word -> MUST force IsFollowUp=true!
+	mu.Lock()
+	transcript = "小熊连奔带跑冲出了森林"
+	mu.Unlock()
+	asr.processJob(ctx, asrJob{sess: nil, pcm: pcm, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06, inFollowUp: false})
+	ev2 := <-gotCh
+	if !ev2.IsFollowUp {
+		t.Fatalf("expected barge-in Turn 2 forced IsFollowUp=true, got %+v", ev2)
+	}
+
+	// Barge-in Turn 3 explicitly containing "小智" stays IsFollowUp=false.
+	mu.Lock()
+	transcript = "小智帮我查明天天气"
+	mu.Unlock()
+	asr.processJob(ctx, asrJob{sess: nil, pcm: pcm, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06, inFollowUp: false})
+	ev3 := <-gotCh
+	if ev3.IsFollowUp {
+		t.Fatalf("expected Turn 3 with explicit wake word 小智 to have IsFollowUp=false, got %+v", ev3)
+	}
+
+	// Fresh kws wake resets kwsUtteranceCount back to 0 -> Turn 1 is IsFollowUp=false again.
+	_, _ = asr.OnEvent(ctx, nil, gateway.NewEvent("kws", &kws))
+	mu.Lock()
+	transcript = "讲个笑话"
+	mu.Unlock()
+	asr.processJob(ctx, asrJob{sess: nil, pcm: pcm, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06, inFollowUp: false})
+	ev4 := <-gotCh
+	if ev4.IsFollowUp {
+		t.Fatalf("expected Turn 1 after fresh kws wake to have IsFollowUp=false, got %+v", ev4)
+	}
+
+	// Barge-in 8s max-utterance chatter after Turn 1 (even with job.inFollowUp=false!) MUST be dropped and close wake window.
+	mu.Lock()
+	transcript = "小熊连奔带跑冲出了森林然后又遇到了小兔子"
+	mu.Unlock()
+	longPCM := makePCMFrame(16000*8, 1200)
+	asr.processJob(ctx, asrJob{sess: nil, pcm: longPCM, cfg: asr.cfg, speakerID: "mom", peakRMS: 0.06, inFollowUp: false, hitMaxUtterance: true})
+	select {
+	case ev := <-gotCh:
+		t.Fatalf("expected barge-in max-utterance chatter dropped, got %+v", ev)
+	default:
+	}
+	asr.vadMu.Lock()
+	closed := asr.wakeUntil.IsZero() && asr.suppressExtend
+	asr.vadMu.Unlock()
+	if !closed {
+		t.Fatal("expected wake window closed on barge-in max-utterance chatter")
+	}
+}

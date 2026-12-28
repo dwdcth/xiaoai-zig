@@ -189,6 +189,7 @@ type ASRSkill struct {
 	wakeUntil         time.Time
 	suppressExtend    bool
 	clarifyExtendUsed int
+	kwsUtteranceCount int
 	lastSess          *device.Session
 	suppressUntil   time.Time // wall-clock guard after wake prompt / KWS transition
 	lastWarmupAt    time.Time
@@ -553,6 +554,7 @@ func (s *ASRSkill) OnEvent(_ context.Context, sess *device.Session, event gatewa
 		s.inFollowUp = false
 		s.suppressExtend = false
 		s.clarifyExtendUsed = 0
+		s.kwsUtteranceCount = 0
 		s.preRoll.reset()
 		s.uttBuf = s.uttBuf[:0]
 		s.speechMs = 0
@@ -892,7 +894,7 @@ func (s *ASRSkill) OnStream(_ context.Context, sess *device.Session, stream gate
 			}
 		}
 		if len(res.emit) > 0 {
-			s.enqueueJob(asrJob{sess: sess, pcm: res.emit, cfg: cfg, speakerID: res.speakerID, peakRMS: res.peakRMS, hitMaxUtterance: res.hitMaxUtterance})
+			s.enqueueJob(asrJob{sess: sess, pcm: res.emit, cfg: cfg, speakerID: res.speakerID, peakRMS: res.peakRMS, inFollowUp: res.inFollowUp, hitMaxUtterance: res.hitMaxUtterance})
 		} else if res.droppedSpeechMs > 0 {
 			log.Printf("🔇 [asr] dropped short speech (speech=%dms < %dms, total=%dms, peak_rms=%.3f)", res.droppedSpeechMs, cfg.MinSpeechMs, res.droppedTotalMs, res.peakRMS)
 		}
@@ -1041,7 +1043,13 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 		return
 	}
 	rules := s.wakeRulesSnapshot()
-	if !job.inFollowUp {
+	hasWake := containsWakeWord(text, rules)
+	s.vadMu.Lock()
+	uttCount := s.kwsUtteranceCount
+	s.vadMu.Unlock()
+	effectiveFollowUp := job.inFollowUp || (uttCount >= 1 && !hasWake)
+
+	if !effectiveFollowUp {
 		if isWakeOrPromptEchoWithRules(text, rules) {
 			log.Printf("🔇 [asr] ignored wake/prompt echo (%dms audio -> %dms, rms=%.3f, gain=%.1fx) %q", durMs, elapsedMs, job.peakRMS, gain, text)
 			return
@@ -1053,8 +1061,8 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 				return
 			}
 		}
-	} else if (job.hitMaxUtterance || durMs >= followUpMaxUtteranceDropMs) && !containsWakeWord(text, rules) {
-		log.Printf("🔇 [asr] dropped follow-up max-utterance chatter (%dms audio -> %dms, rms=%.3f, gain=%.1fx, hit_max=%v) %q; closing wake window", durMs, elapsedMs, job.peakRMS, gain, job.hitMaxUtterance, text)
+	} else if (job.hitMaxUtterance || durMs >= followUpMaxUtteranceDropMs) && !hasWake {
+		log.Printf("🔇 [asr] dropped follow-up max-utterance chatter (%dms audio -> %dms, rms=%.3f, gain=%.1fx, hit_max=%v, utt=%d) %q; closing wake window", durMs, elapsedMs, job.peakRMS, gain, job.hitMaxUtterance, uttCount, text)
 		s.CloseWakeWindow()
 		if job.sess != nil {
 			go func(target *device.Session) {
@@ -1072,11 +1080,14 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 		log.Printf("🔇 [asr] filtered max-utterance noise (%dms audio -> %dms, rms=%.3f, gain=%.1fx) %q", durMs, elapsedMs, job.peakRMS, gain, text)
 		return
 	}
-	if job.inFollowUp && !isExemptControlText(text, ctrlFn) && isFollowUpNoiseHallucination(text, job.peakRMS) {
+	if effectiveFollowUp && !isExemptControlText(text, ctrlFn) && isFollowUpNoiseHallucination(text, job.peakRMS) {
 		log.Printf("🔇 [asr] filtered follow-up noise (%dms audio -> %dms, rms=%.3f, gain=%.1fx) %q", durMs, elapsedMs, job.peakRMS, gain, text)
 		return
 	}
-	log.Printf("🎙️ [asr] (%dms audio -> %dms, rms=%.3f, gain=%.1fx) %q", durMs, elapsedMs, job.peakRMS, gain, text)
+	s.vadMu.Lock()
+	s.kwsUtteranceCount++
+	s.vadMu.Unlock()
+	log.Printf("🎙️ [asr] (%dms audio -> %dms, rms=%.3f, gain=%.1fx, follow_up=%v) %q", durMs, elapsedMs, job.peakRMS, gain, effectiveFollowUp, text)
 
 	s.mu.RLock()
 	dispatch := s.dispatch
@@ -1085,7 +1096,7 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 		return
 	}
 	speakerID := firstNonEmptyStr(job.speakerID, job.cfg.SpeakerID)
-	ev := buildASRInstructionEvent(text, speakerID, job.inFollowUp)
+	ev := buildASRInstructionEvent(text, speakerID, effectiveFollowUp)
 	if err := dispatch(ctx, job.sess, ev); err != nil && ctx.Err() == nil {
 		log.Printf("⚠️ [asr] dispatch instruction failed: %v", err)
 	}
