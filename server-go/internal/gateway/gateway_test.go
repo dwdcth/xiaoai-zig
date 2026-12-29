@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -489,4 +490,42 @@ func TestValidateAuthAndSyncFileStatAndGracefulShutdown(t *testing.T) {
 	if reloadCount != 0 {
 		t.Fatalf("expected SyncFileStat to suppress redundant reload, got %d reloads", reloadCount)
 	}
+}
+
+func TestGatewayConcurrentReconnectNoDoubleReadAndOriginGuard(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Auth.Users = nil
+	srv := NewServer(NewConfigManager("", cfg), ServerCallbacks{})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	// 1. Cross-origin / DNS-rebinding browser WS upgrade must be rejected with 403 when auth is empty.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, badOrigin := range []string{"http://evil.example", "http://127.0.0.1:9999"} {
+		_, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Origin": []string{badOrigin}},
+		})
+		if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for Origin %q, got resp=%v err=%v", badOrigin, resp, err)
+		}
+	}
+
+	// 2. Rapid concurrent reconnects replacing active connection must never panic or double-read under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, _, err := websocket.Dial(ctx, wsURL, nil)
+			if err != nil {
+				return
+			}
+			_ = c.Write(ctx, websocket.MessageText, []byte(`{"Event":{"event":"playing","data":"Idle"}}`))
+			time.Sleep(15 * time.Millisecond)
+			_ = c.CloseNow()
+		}()
+	}
+	wg.Wait()
 }

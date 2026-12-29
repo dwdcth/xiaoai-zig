@@ -6,15 +6,19 @@ import (
 	"log"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/coder/websocket"
 )
+
+const defaultWriteTimeout = 10 * time.Second
 
 // MessageManager owns the single active device WebSocket connection and pumps frames into MessageHandlers.
 type MessageManager struct {
 	mu        sync.Mutex
 	conn      *websocket.Conn
 	ctx       context.Context
+	cancel    context.CancelFunc
 	done      chan struct{}
 	rpc       *RPC
 	handlers  *MessageHandlers
@@ -48,11 +52,17 @@ func (m *MessageManager) Init(conn *websocket.Conn) (replaced bool) {
 	defer m.mu.Unlock()
 	if m.conn != nil && m.conn != conn {
 		replaced = true
+		if m.cancel != nil {
+			m.cancel()
+			m.cancel = nil
+		}
 		_ = m.conn.CloseNow()
 		m.rpc.Dispose()
 	}
+	connCtx, connCancel := context.WithCancel(context.Background())
 	m.conn = conn
-	m.ctx = context.Background()
+	m.ctx = connCtx
+	m.cancel = connCancel
 	m.done = make(chan struct{})
 	m.rawStream.Store(false)
 
@@ -74,6 +84,10 @@ func (m *MessageManager) DisposeConn(conn *websocket.Conn) bool {
 	if m.conn != conn {
 		_ = conn.CloseNow()
 		return false
+	}
+	if m.cancel != nil {
+		m.cancel()
+		m.cancel = nil
 	}
 	_ = m.conn.CloseNow()
 	m.conn = nil
@@ -100,13 +114,17 @@ func (m *MessageManager) Dispose() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.conn != nil {
+		if m.cancel != nil {
+			m.cancel()
+			m.cancel = nil
+		}
 		_ = m.conn.CloseNow()
 		m.conn = nil
 	}
 	m.rpc.Dispose()
 }
 
-// SendText writes a text WebSocket frame to the active connection.
+// SendText writes a text WebSocket frame to the active connection with a write timeout.
 func (m *MessageManager) SendText(data []byte) error {
 	m.mu.Lock()
 	conn := m.conn
@@ -116,10 +134,12 @@ func (m *MessageManager) SendText(data []byte) error {
 	if conn == nil {
 		return fmt.Errorf("WebSocket connection is not initialized")
 	}
-	return conn.Write(ctx, websocket.MessageText, data)
+	wctx, wcancel := context.WithTimeout(ctx, defaultWriteTimeout)
+	defer wcancel()
+	return conn.Write(wctx, websocket.MessageText, data)
 }
 
-// SendBinary writes a binary WebSocket frame to the active connection.
+// SendBinary writes a binary WebSocket frame to the active connection with a write timeout.
 func (m *MessageManager) SendBinary(data []byte) error {
 	m.mu.Lock()
 	conn := m.conn
@@ -129,7 +149,9 @@ func (m *MessageManager) SendBinary(data []byte) error {
 	if conn == nil {
 		return fmt.Errorf("WebSocket connection is not initialized")
 	}
-	return conn.Write(ctx, websocket.MessageBinary, data)
+	wctx, wcancel := context.WithTimeout(ctx, defaultWriteTimeout)
+	defer wcancel()
+	return conn.Write(wctx, websocket.MessageBinary, data)
 }
 
 // SendEvent encodes and sends an Event as a JSON text frame.
@@ -171,10 +193,22 @@ func (m *MessageManager) SendStream(tag string, payload []byte, data any) error 
 	return m.SendBinary(streamData)
 }
 
-// ProcessMessages reads frames from the connection bound at entry until close or error.
+// ProcessMessages reads frames from the currently bound active connection until close or error.
 func (m *MessageManager) ProcessMessages() error {
 	m.mu.Lock()
 	conn := m.conn
+	m.mu.Unlock()
+	return m.ProcessMessagesConn(conn)
+}
+
+// ProcessMessagesConn reads frames specifically from conn, preventing concurrent double-read
+// when a rapid reconnect replaces m.conn between Init and ProcessMessages.
+func (m *MessageManager) ProcessMessagesConn(conn *websocket.Conn) error {
+	m.mu.Lock()
+	if conn == nil || m.conn != conn {
+		m.mu.Unlock()
+		return nil
+	}
 	ctx := m.ctx
 	done := m.done
 	m.mu.Unlock()
@@ -188,10 +222,6 @@ func (m *MessageManager) ProcessMessages() error {
 			}
 		}
 	}()
-
-	if conn == nil {
-		return fmt.Errorf("WebSocket connection is not initialized")
-	}
 
 	for {
 		msgType, data, err := conn.Read(ctx)

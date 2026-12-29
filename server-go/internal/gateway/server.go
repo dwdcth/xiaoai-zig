@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -138,6 +139,13 @@ func (s *Server) Handler() http.Handler {
 		if !s.authorize(w, r) {
 			return
 		}
+		// When auth is disabled, reject cross-origin browser WebSocket upgrades carrying an Origin header.
+		if !s.cfgMgr.Config().Auth.RequiresAuth() && strings.TrimSpace(r.Header.Get("Origin")) != "" {
+			if !sameOriginHostPort(r.Header.Get("Origin"), r.Host) {
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
+		}
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 			InsecureSkipVerify: true,
 		})
@@ -226,7 +234,7 @@ func (s *Server) handleConnection(conn *websocket.Conn, r *http.Request) {
 		s.cb.OnConnect(connCtx, r, host, replaced)
 	}
 
-	err := s.mgr.ProcessMessages()
+	err := s.mgr.ProcessMessagesConn(conn)
 	if err != nil && s.mgr.IsCurrent(conn) {
 		log.Printf("❌ message loop error: %v", err)
 	}
@@ -268,4 +276,34 @@ func extractHost(hostPort string) string {
 		return hostPort
 	}
 	return host
+}
+
+func sameOriginHostPort(origin, reqHost string) bool {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	origPort := u.Port()
+	if origPort == "" {
+		if strings.EqualFold(u.Scheme, "https") || strings.EqualFold(u.Scheme, "wss") {
+			origPort = "443"
+		} else {
+			origPort = "80"
+		}
+	}
+	rHost, rPort, splitErr := net.SplitHostPort(strings.TrimSpace(reqHost))
+	if splitErr != nil {
+		rHost = strings.TrimSpace(reqHost)
+		rPort = "80"
+	} else if rPort == "" {
+		rPort = "80"
+	}
+	if !strings.EqualFold(u.Hostname(), rHost) || origPort != rPort {
+		return false
+	}
+	if net.ParseIP(rHost) != nil || strings.EqualFold(rHost, "localhost") || !strings.Contains(rHost, ".") {
+		return true
+	}
+	lower := strings.ToLower(rHost)
+	return strings.HasSuffix(lower, ".local") || strings.HasSuffix(lower, ".lan")
 }

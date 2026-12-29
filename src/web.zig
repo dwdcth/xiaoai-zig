@@ -353,32 +353,73 @@ pub fn parseRequest(raw: []const u8) ?HttpRequest {
     return .{ .method = method, .path = path, .host = host, .origin = origin, .auth_token = token, .body = body };
 }
 
-fn extractHostName(authority: []const u8) []const u8 {
-    if (authority.len == 0) return "";
-    if (authority[0] == '[') {
-        const end = std.mem.indexOfScalar(u8, authority, ']') orelse return "";
-        return authority[1..end];
+fn extractHostAndPort(authority: []const u8, default_port: []const u8) struct { host: []const u8, port: []const u8 } {
+    const a = std.mem.trim(u8, authority, " \t");
+    if (a.len == 0) return .{ .host = "", .port = "" };
+    if (a[0] == '[') {
+        const end = std.mem.indexOfScalar(u8, a, ']') orelse return .{ .host = "", .port = "" };
+        const host = a[1..end];
+        const rest = a[end + 1 ..];
+        if (rest.len == 0) return .{ .host = host, .port = default_port };
+        if (rest[0] == ':' and rest.len > 1) return .{ .host = host, .port = rest[1..] };
+        return .{ .host = "", .port = "" };
     }
-    if (std.mem.indexOfScalar(u8, authority, ':')) |ci| return authority[0..ci];
-    return authority;
+    if (std.mem.lastIndexOfScalar(u8, a, ':')) |ci| {
+        const p = a[ci + 1 ..];
+        return .{ .host = a[0..ci], .port = if (p.len > 0) p else default_port };
+    }
+    return .{ .host = a, .port = default_port };
+}
+
+fn isAllowedLanHost(host: []const u8) bool {
+    if (host.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;
+    if (std.Io.net.IpAddress.parseIp4(host, 0)) |_| return true else |_| {}
+    if (std.Io.net.IpAddress.parseIp6(host, 0)) |_| return true else |_| {}
+    // 单段主机名（不含 '.'）或局域网 mDNS/LAN 后缀，阻断外部公网域名 DNS rebinding
+    if (std.mem.indexOfScalar(u8, host, '.') == null) return true;
+    if (host.len > 6 and std.ascii.eqlIgnoreCase(host[host.len - 6 ..], ".local")) return true;
+    if (host.len > 4 and std.ascii.eqlIgnoreCase(host[host.len - 4 ..], ".lan")) return true;
+    return false;
 }
 
 pub fn checkSameOrigin(origin: []const u8, host: []const u8) bool {
     const orig = std.mem.trim(u8, origin, " \t");
     if (orig.len == 0) return true;
-    const after_scheme = if (std.mem.indexOf(u8, orig, "://")) |si| orig[si + 3 ..] else return false;
+    const scheme_end = std.mem.indexOf(u8, orig, "://") orelse return false;
+    const scheme = orig[0..scheme_end];
+    const orig_default_port: []const u8 = if (std.ascii.eqlIgnoreCase(scheme, "https"))
+        "443"
+    else if (std.ascii.eqlIgnoreCase(scheme, "http"))
+        "80"
+    else
+        return false;
+    const after_scheme = orig[scheme_end + 3 ..];
     const end = std.mem.indexOfAny(u8, after_scheme, "/?#") orelse after_scheme.len;
-    const orig_host = extractHostName(after_scheme[0..end]);
-    const req_host = extractHostName(std.mem.trim(u8, host, " \t"));
-    if (orig_host.len == 0 or req_host.len == 0) return false;
-    return std.ascii.eqlIgnoreCase(orig_host, req_host);
+    const orig_hp = extractHostAndPort(after_scheme[0..end], orig_default_port);
+    const req_hp = extractHostAndPort(host, "80");
+    if (orig_hp.host.len == 0 or req_hp.host.len == 0) return false;
+    if (!isAllowedLanHost(req_hp.host)) return false;
+    return std.ascii.eqlIgnoreCase(orig_hp.host, req_hp.host) and
+        std.mem.eql(u8, orig_hp.port, req_hp.port);
+}
+
+fn constTimeEql(a: []const u8, b: []const u8) bool {
+    var diff: u8 = @intFromBool(a.len != b.len);
+    const max_len = @max(a.len, b.len);
+    for (0..max_len) |i| {
+        const ca: u8 = if (i < a.len) a[i] else 0;
+        const cb: u8 = if (i < b.len) b[i] else 0;
+        diff |= ca ^ cb;
+    }
+    return diff == 0;
 }
 
 fn checkAuth(io: std.Io, state: *SharedState, token: []const u8) bool {
     state.mu.lockUncancelable(io);
     defer state.mu.unlock(io);
     if (state.password_len == 0) return true;
-    return std.mem.eql(u8, state.password_buf[0..state.password_len], token);
+    return constTimeEql(state.password_buf[0..state.password_len], token);
 }
 
 // ---------------------------------------------------------------------------
@@ -1100,5 +1141,12 @@ test "web SharedState builds valid status, config and voiceprints JSON" {
 
     try std.testing.expect(checkSameOrigin("", "192.168.5.13:8080"));
     try std.testing.expect(checkSameOrigin("http://192.168.5.13:8080", "192.168.5.13:8080"));
+    try std.testing.expect(checkSameOrigin("http://localhost:8080", "localhost:8080"));
+    try std.testing.expect(checkSameOrigin("http://lx06.local:8080", "lx06.local:8080"));
+    try std.testing.expect(!checkSameOrigin("http://192.168.5.13:9999", "192.168.5.13:8080"));
+    try std.testing.expect(!checkSameOrigin("http://evil.example:8080", "evil.example:8080"));
     try std.testing.expect(!checkSameOrigin("http://evil.example", "192.168.5.13:8080"));
+    try std.testing.expect(constTimeEql("abc123", "abc123"));
+    try std.testing.expect(!constTimeEql("abc123", "abc124"));
+    try std.testing.expect(!constTimeEql("abc123", "abc1234"));
 }

@@ -399,6 +399,9 @@ pub const OxRuntime = struct {
         var mute_poll_backoff_ms: u64 = self.watcher_poll_ms;
         var uplink = ox_media.RecordUplink{};
 
+        // ---- 热重载前把 cancel_flag 绑定到 dispose_requested，使 connect / 退避睡眠都能被原生让位即时打断 ----
+        conn.cancel_flag = &self.dispose_requested;
+
         while (!self.stop_flag.load(.acquire)) {
             const t_now = nowMs(io);
 
@@ -813,10 +816,10 @@ fn nowMs(io: std.Io) u64 {
     return if (ms < 0) 0 else @intCast(ms);
 }
 
-/// 可打断的退避睡眠（20ms 粒度检查 stop_flag）。
+/// 可打断的退避睡眠（20ms 粒度检查 stop_flag 与 dispose_requested）。
 fn sleepBreakable(rt: *OxRuntime, total_ms: u32) void {
     var remaining: u32 = total_ms;
-    while (remaining > 0 and !rt.stop_flag.load(.acquire)) {
+    while (remaining > 0 and !rt.stop_flag.load(.acquire) and !rt.dispose_requested.load(.acquire)) {
         const chunk: u32 = @min(20, remaining);
         std.Io.sleep(rt.io, .fromMilliseconds(chunk), .awake) catch {};
         remaining -= chunk;

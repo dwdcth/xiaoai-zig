@@ -240,6 +240,8 @@ const (
 	danglingPrefixExtraHoldMs = 450
 )
 
+var asrMinJobTimeout = 10 * time.Second
+
 // NewASRSkill creates an ASRSkill. Pass a nil client to construct one with proxy and ResponseHeaderTimeout.
 func NewASRSkill(cfg gateway.ASRConfig, proxy string, client *http.Client) *ASRSkill {
 	ncfg := normalizeASRConfig(cfg)
@@ -1179,7 +1181,13 @@ func (s *ASRSkill) processJob(ctx context.Context, job asrJob) {
 		dumpWAVAtomic(dumpPath, job.pcm, job.cfg.SampleRate)
 	}
 	t0 := time.Now()
-	rawText, err := s.transcribe(ctx, job.cfg, pcm)
+	totalTimeout := time.Duration(job.cfg.TimeoutSec*2) * time.Second
+	if totalTimeout < asrMinJobTimeout {
+		totalTimeout = asrMinJobTimeout
+	}
+	reqCtx, cancelReq := context.WithTimeout(ctx, totalTimeout)
+	rawText, err := s.transcribe(reqCtx, job.cfg, pcm)
+	cancelReq()
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("⚠️ [asr] transcribe failed: %v", err)

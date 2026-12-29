@@ -141,11 +141,17 @@ pub const RecordUplink = struct {
 // 7. playing 状态轮询（audit §4.3）
 // ---------------------------------------------------------------------------
 
-/// `mphelper mute_stat` stdout 解析（audit §4.3 行 249：输出含 "1"→Playing、
-/// "2"→Paused、否则 Idle）。
+/// `mphelper mute_stat` stdout 解析：取首个非空行，严格匹配 `"1"`→Playing、`"2"`→Paused、其余 Idle
+/// （避免错误信息如 `"err=12"` 被子串误判为 Playing）。
 pub fn parseMuteStat(stdout: []const u8) ox.PlayingState {
-    if (std.mem.indexOf(u8, stdout, "1") != null) return .Playing;
-    if (std.mem.indexOf(u8, stdout, "2") != null) return .Paused;
+    var lines = std.mem.splitScalar(u8, stdout, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "1")) return .Playing;
+        if (std.mem.eql(u8, line, "2")) return .Paused;
+        return .Idle;
+    }
     return .Idle;
 }
 
@@ -267,6 +273,9 @@ test "parseMuteStat 三态与 PlayingMonitor 变化边沿" {
     try std.testing.expectEqual(ox.PlayingState.Paused, parseMuteStat("2"));
     try std.testing.expectEqual(ox.PlayingState.Idle, parseMuteStat(""));
     try std.testing.expectEqual(ox.PlayingState.Idle, parseMuteStat("other"));
+    try std.testing.expectEqual(ox.PlayingState.Idle, parseMuteStat("err=12\n"));
+    try std.testing.expectEqual(ox.PlayingState.Idle, parseMuteStat("mphelper: error 1"));
+    try std.testing.expectEqual(ox.PlayingState.Playing, parseMuteStat("  \n 1 \r\n"));
 
     var m = PlayingMonitor{};
     try std.testing.expectEqual(ox.PlayingState.Playing, m.observe("1").?);

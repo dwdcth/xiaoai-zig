@@ -640,3 +640,31 @@ func TestAdminWave22AgentReflexSoulProfilesAndExtSkills(t *testing.T) {
 		t.Fatalf("expected ok=true output=pong-test, got status=%d body=%+v", tResp.StatusCode, tData)
 	}
 }
+
+func TestAdminCheckSameOriginBlocksPortMismatchAndDNSRebinding(t *testing.T) {
+	cases := []struct {
+		name   string
+		host   string
+		origin string
+		want   bool
+	}{
+		{"empty origin allowed", "192.168.5.48:18094", "", true},
+		{"exact IP and port", "192.168.5.48:18094", "http://192.168.5.48:18094", true},
+		{"localhost and port", "localhost:18094", "http://localhost:18094", true},
+		{"mdns local host", "fold6.local:18094", "http://fold6.local:18094", true},
+		{"same IP wrong port", "192.168.5.48:18094", "http://192.168.5.48:9999", false},
+		{"dns rebinding domain", "evil.example:18094", "http://evil.example:18094", false},
+		{"cross origin domain", "192.168.5.48:18094", "http://evil.example", false},
+		{"non-http scheme", "127.0.0.1:18094", "file://127.0.0.1:18094", false},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodPut, "http://"+tc.host+"/admin/api/config", nil)
+		req.Host = tc.host
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		if got := checkSameOrigin(req); got != tc.want {
+			t.Fatalf("%s: checkSameOrigin(host=%q, origin=%q)=%v, want %v", tc.name, tc.host, tc.origin, got, tc.want)
+		}
+	}
+}

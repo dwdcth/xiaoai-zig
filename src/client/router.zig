@@ -118,11 +118,12 @@ pub const Router = struct {
             };
         }
 
-        // 4) 空闲态唤醒 -> 拉起豆包 O2 会话（支持无紧跟提问时触发「在呢」应答）
+        // 4) 空闲态唤醒 -> 若默认后端为 open-xiaoai 则拉起 open-xiaoai 会话，若为豆包 O2 则置 start_doubao_session
         self.current = self.default_backend;
         return .{
             .interrupt_playback = true,
             .start_doubao_session = (self.default_backend == .doubao_o2),
+            .switch_open_xiaoai = (self.default_backend == .open_xiaoai_chat),
             .say_hello_if_silent = true,
             .led_mode = .listen,
         };
@@ -295,4 +296,20 @@ test "shouldSkipWakeSound blocks tail reverb decay and enforces 200ms hold" {
     try std.testing.expect(shouldSkipWakeSound(220, 65_000, 65_000, 13, false));
     try std.testing.expect(!shouldSkipWakeSound(220, 16_249, 10_000, 14, false));
     try std.testing.expect(shouldSkipWakeSound(220, 16_250, 16_250, 14, false));
+}
+
+test "default wake word routes to open_xiaoai_chat when doubao_o2 is not default" {
+    const wake_hit = decoder.KeywordHit{ .phrase = "豆包豆包", .score = 0.85, .keyword_id = 0, .frame_offset = 10, .is_exit = false };
+
+    var r_ox = Router{ .default_backend = .open_xiaoai_chat };
+    const e_ox = r_ox.onKwsHit(wake_hit, 1000);
+    try std.testing.expectEqual(Backend.open_xiaoai_chat, r_ox.current);
+    try std.testing.expect(e_ox.switch_open_xiaoai);
+    try std.testing.expect(!e_ox.start_doubao_session);
+
+    var r_db = Router{ .default_backend = .doubao_o2 };
+    const e_db = r_db.onKwsHit(wake_hit, 1000);
+    try std.testing.expectEqual(Backend.doubao_o2, r_db.current);
+    try std.testing.expect(e_db.start_doubao_session);
+    try std.testing.expect(!e_db.switch_open_xiaoai);
 }

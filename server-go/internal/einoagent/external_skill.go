@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -273,7 +275,36 @@ const (
 	defaultExternalTimeoutMs = 5000
 	maxExternalTimeoutMs     = 15000
 	maxExternalOutputRunes   = 2000
+	maxExternalRawBytes      = 64 << 10
 )
+
+// limitedBuffer caps captured subprocess output to avoid OOM from runaway scripts
+// while returning len(p), nil so writers never hit spurious SIGPIPE errors.
+type limitedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	cap int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rem := b.cap - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = b.buf.Write(p[:rem])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 // ExternalSkillSpec mirrors skills/<name>/skill.json.
 type ExternalSkillSpec struct {
@@ -431,9 +462,18 @@ func (t *externalInvokableTool) InvokableRun(ctx context.Context, argumentsInJSO
 	cmd.Dir = t.dir
 	cmd.Env = safeExternalEnv()
 	cmd.Stdin = bytes.NewReader(reqLine)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
+	stdout := &limitedBuffer{cap: maxExternalRawBytes}
+	stderr := &limitedBuffer{cap: maxExternalRawBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	if err := cmd.Run(); err != nil {
 		if runCtx.Err() == context.DeadlineExceeded {

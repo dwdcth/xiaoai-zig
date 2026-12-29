@@ -89,18 +89,23 @@ pub const Lx06Decimator48To16 = struct {
         var in_idx: usize = 0;
         for (0..out_frames) |o| {
             const base = (o * DECIM) & 31;
-            inline for (0..DECIM) |sub| {
-                const raw: V8I32 = in_s32_8ch[(in_idx + sub) * NUM_CHANNELS ..][0..8].*;
-                ring[(base + HIST + sub) & 31] = @as(V8F, @floatFromInt(raw)) * v_scale;
-            }
-            in_idx += DECIM;
+            // 先仅写入 sub=0，避免 sub=2 覆盖最老抽头 ring[base]（x[-30]）
+            const raw0: V8I32 = in_s32_8ch[in_idx * NUM_CHANNELS ..][0..8].*;
+            ring[(base + HIST) & 31] = @as(V8F, @floatFromInt(raw0)) * v_scale;
 
-            // 8 通道并行 31-tap 对称 Kaiser FIR
+            // 8 通道并行 31-tap 对称 Kaiser FIR（严格线性相位，窗口 ring[base..base+30]）
             var acc: V8F = @as(V8F, @splat(FIR_HALF[15])) * ring[(base + 15) & 31];
             inline for (0..15) |k| {
                 const sym = ring[(base + k) & 31] + ring[(base + 30 - k) & 31];
                 acc = @mulAdd(V8F, @splat(FIR_HALF[k]), sym, acc);
             }
+
+            // FIR 计算完成后再补写 sub=1,2 供下一帧使用
+            inline for (1..DECIM) |sub| {
+                const raw: V8I32 = in_s32_8ch[(in_idx + sub) * NUM_CHANNELS ..][0..8].*;
+                ring[(base + HIST + sub) & 31] = @as(V8F, @floatFromInt(raw)) * v_scale;
+            }
+            in_idx += DECIM;
 
             // ch0..ch5 过 51Hz HPF；ch6=0；ch7 保持线性相位 0 样本群延迟对齐
             const hpf_y = @as(V8F, @splat(HPF_INPUT_COEF)) * (acc - xp) + @as(V8F, @splat(HPF_FEEDBACK_COEF)) * yp;
@@ -190,4 +195,36 @@ test "decimator removes DC on mics while preserving DC/phase on ch7 loopback" {
     try std.testing.expect(@abs(out_buf[799 * NUM_CHANNELS + 0]) < 10);
     try std.testing.expect(@abs(out_buf[799 * NUM_CHANNELS + 7] - 8000) <= 2);
     try std.testing.expectEqual(@as(i16, 0), out_buf[799 * NUM_CHANNELS + 6]);
+}
+
+test "31-tap Kaiser FIR impulse response is causal and strictly symmetric on ch7" {
+    var dec = Lx06Decimator48To16.init(14);
+    var in_buf: [150 * NUM_CHANNELS]i32 = @splat(0);
+    var out_buf: [50 * NUM_CHANNELS]i16 = @splat(0);
+
+    // 第 60 帧 (o=20, sub=0) 注入 ch7 单位冲激 10000 << 16
+    in_buf[60 * NUM_CHANNELS + 7] = @as(i32, 10000) << 16;
+    const n = dec.process(&in_buf, &out_buf);
+    try std.testing.expectEqual(@as(usize, 50), n);
+
+    // 严格因果：o=0..19（t < 60）全为 0，无未来样本前瞻
+    for (0..20) |o| {
+        try std.testing.expectEqual(@as(i16, 0), out_buf[o * NUM_CHANNELS + 7]);
+    }
+    // 冲激响应首尾与中心精确对齐（o=20 对应 FIR_HALF[0]，o=25 对应 FIR_HALF[15]，o=30 对应 FIR_HALF[0]）
+    const expected_edge: i16 = @intFromFloat(@round(@as(f32, 10000.0) * FIR_HALF[0]));
+    const expected_center: i16 = @intFromFloat(@round(@as(f32, 10000.0) * FIR_HALF[15]));
+    try std.testing.expect(@abs(out_buf[20 * NUM_CHANNELS + 7] - expected_edge) <= 1);
+    try std.testing.expect(@abs(out_buf[25 * NUM_CHANNELS + 7] - expected_center) <= 1);
+    try std.testing.expect(@abs(out_buf[30 * NUM_CHANNELS + 7] - expected_edge) <= 1);
+    // 严格对称：out[20 + j] == out[30 - j]（j = 0..5）
+    for (0..5) |j| {
+        const a = out_buf[(20 + j) * NUM_CHANNELS + 7];
+        const b = out_buf[(30 - j) * NUM_CHANNELS + 7];
+        try std.testing.expect(@abs(a - b) <= 1);
+    }
+    // 冲激结束后归零
+    for (31..50) |o| {
+        try std.testing.expectEqual(@as(i16, 0), out_buf[o * NUM_CHANNELS + 7]);
+    }
 }

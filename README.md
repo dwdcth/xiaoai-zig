@@ -7,7 +7,7 @@
   - **LX06 专属 6 麦 DSP 流水线**：48k/8ch 跨通道 8-lane NEON 31-tap Kaiser FIR 降采样 + 12 向分数延迟波束成形 + 抗电视心形零点 + 1024 点混合精度 `SubbandAec`（真回采 `ch7`）+ `s32_shift` 感知因果 `KwsAgc`（安静期远场增益上限 `22×`）+ 待命动态环境底噪跟踪；
   - **纯 Zig 离线 Zipformer KWS 两级唤醒引擎**：静态 Shape 折叠（`1,679` 运行时节点）+ `.ReleaseFast` 热内核，支持 RNN-T Beam 剪枝前 `ContextGraph` 偏置、常驻热跑无冷启动硬重置、**一级高灵敏召回（`≥ 0.20`）+ 二级 96 维声纹分级门控**、200ms 防混响误吞「在呢」提示音、以及网页自定义中英文唤醒词；
   - **零额外权重家庭声纹 + 老人/小孩零样本识别**：唤醒瞬间 `< 2 ms` 提取 64 维经典声学 + 32 维 Zipformer 隐状态池化特征，识别家庭成员与人群属性；
-  - **双协议支持**：`open-xiaoai` WebSocket/RPC（对接本仓 `server-go`）+ 豆包 O2 实时语音直连（纯 Zig `std.crypto.tls.Client`）；
+  - **双协议支持**：`open-xiaoai` WebSocket/RPC（当前主力，对接本仓 `server-go`）+ 豆包 O2 实时语音直连源码保留（`src/client/doubao_o2.zig`，**因实时语音接口价格较贵暂不启用，代码完整保留供后续按需接入**）；
   - **内置局域网网页控制台（`:8080`）**：实时监控、录声纹、全量远场声学与两级声纹门控参数（`s32_shift` / `kws_threshold` / `vp_wake_sim` / `owner_wake_*` / `guest_wake_*` / `wake_delay_*` / `cont_skip_*` / `kws_agc_*` / `ambient_floor_mult` / `asr_gain_*` / 音素调试开关 / 唤醒词）热更新与持久化（兼容表单与 JSON 提交）；
   - **纯内存日志轮转**：`/tmp/xiaoai-zig/xiaoai-zig.log` 写 `tmpfs`（零闪存写入），按 1 MiB / 10 分钟分片并保留最近 30 分钟。
 - **服务端 `server-go`（Fold6 Debian 13 · CloudWeGo Eino 内核）**：统一双工网关、自适应底噪 VAD 语音流水线、CloudWeGo Eino 流式智能体编排、明文 `soul.md` / `users/*.md` 人设画像、免编译 JSON-Lines 外部脚本技能、在线音乐与 `/admin/` 可视化配置与技能扩展工作台，配合 Fold6 异构本地服务（全绑 `127.0.0.1`）构成低延迟、可离线兜底的完整家庭语音助手。
@@ -157,7 +157,7 @@ http://<音箱IP>:8080/
    - 点击 **「🧪 2 秒现场识别测试」** 可实时查看各成员相似度与零样本人群判定，声纹模板落盘至 `/data/xiaoai-zig/voiceprints.dat`。
 3. **大模型与音频配置**（全部校验后写入 `/data/xiaoai-zig/config.ini`，除改端口外均保存即热生效）：
    - **自定义唤醒词**：支持一键快捷词，或直接写 `词名=带数字声调拼音`（如 `小智小智=xiao3 zhi4 xiao3 zhi4`、`你好小美=ni3 hao3 xiao3 mei3`），也支持英文 CMU 音素（如 `HH EY1 S IH1 R IY0 :2.2 #0.15 @HEY_SIRI`），自动生成儿童/老人轻声变体并保留 6 条退出指令；
-   - **豆包 O2 实时语音**：填入火山 `X-Api-Key`、音色、基础人设与联网搜索 Key；
+   - **豆包 O2 实时语音（当前暂未启用）**：因豆包实时语音接口资费较贵，日常不开启；相关客户端代码 [doubao_o2.zig](src/client/doubao_o2.zig) 与配置项完整保留，后续按需填入火山 `X-Api-Key`、音色、基础人设与联网搜索 Key 即可复用；
    - **open-xiaoai**：填入服务端 `ws://...` 地址与多服务切换词；
    - **6 麦增益、两级声纹门控与远场调参**：实时调整 `s32_shift`（`14`=原厂、`13`=常规、`12`=远场实测推荐）、`kws_threshold`、`kws_score`、`vp_wake_sim`（高置信声纹门槛）、`owner_wake_idle/play` 与 `guest_wake_idle/play` 分级放行阈值、`wake_delay_idle/play_ms` 与 `cont_skip_*` 防混响吞音参数、`kws_agc_max/target`、`ambient_floor_mult`、`asr_gain_quiet_rms/max`、`kws_debug_phones`、`playback_gain` 及可选网页访问口令。
 
@@ -170,6 +170,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o bui
 ```
 
 部署至 `/opt/server-go/`（`config.yaml` 保持 `0600`），通过 `systemd` 运行后浏览器打开 `<Fold6-IP>:18094/admin/` 即可热更新全部 VAD/反射口令/Eino 策略参数、在线编辑 `soul.md` 与声纹成员画像、以及新建/调试免编译外部脚本技能。Fold6 端 OpenCL / Hexagon V75 NPU / KleidiAI 部署与本机服务配置见独立仓库 `fold6-headless-server`。
+
+> **局域网安全提示**：`server-go` 默认配置 `auth.users: []`、音箱 `:8080` 默认 `web_password` 为空仅方便首次本地调试。生产常驻运行**务必**在 Fold6 `config.yaml` 配置 `auth.users`（如 `admin` + 强口令，`0600`），并在 LX06 `config.ini` 同步设置 `servers = ws://<Fold6-IP>:18094/?raw_stream=1&u=admin&p=<口令>` 与 `[web] password = <口令>`（双端已内置含端口与 LAN Host 校验的同源 CSRF/DNS rebinding 防护）。
 
 ### 常用运维与一键恢复原厂
 

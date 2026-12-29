@@ -429,6 +429,9 @@ func main() {
 		combinedSkills(), cfg.Admin.Enabled, cfg.ASR.Enabled, cfg.TTS.Enabled, cfg.Agent.Enabled, cfg.Music.Enabled, cfg.Weather.Enabled, cfg.Memory.Enabled)
 	log.Printf("   keywords: call_ai=%v interrupt=%v match=%s kws=%v",
 		cfg.CallAIKeywords, cfg.Interrupt.Keywords, cfg.Interrupt.MatchMode, cfg.Interrupt.KwsInterrupt)
+	if cfg.Admin.Enabled && !cfg.Auth.RequiresAuth() {
+		log.Printf("⚠️ [security] auth.users is empty; /admin and WebSocket endpoints are unauthenticated on LAN!")
+	}
 
 	if err := srv.ListenAndServe(ctx); err != nil {
 		log.Fatalf("❌ server error: %v", err)

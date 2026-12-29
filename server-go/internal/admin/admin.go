@@ -63,8 +63,27 @@ func NewServer(deps Dependencies) *Server {
 	return s
 }
 
+// isAllowedLanHost guards against DNS rebinding attacks by rejecting public domain names.
+func isAllowedLanHost(hostname string) bool {
+	h := strings.TrimSpace(hostname)
+	if h == "" {
+		return false
+	}
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	if net.ParseIP(h) != nil {
+		return true
+	}
+	if !strings.Contains(h, ".") {
+		return true
+	}
+	lower := strings.ToLower(h)
+	return strings.HasSuffix(lower, ".local") || strings.HasSuffix(lower, ".lan")
+}
+
 // checkSameOrigin allows requests without an Origin header (curl/scripts),
-// and otherwise requires Origin's hostname to match r.Host's hostname (case-insensitive).
+// and otherwise requires Origin's hostname+port to match r.Host and forbids external DNS rebinding hosts.
 func checkSameOrigin(r *http.Request) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
@@ -74,11 +93,33 @@ func checkSameOrigin(r *http.Request) bool {
 	if err != nil || u.Host == "" {
 		return false
 	}
-	reqHost := r.Host
-	if h, _, splitErr := net.SplitHostPort(reqHost); splitErr == nil {
-		reqHost = h
+	var origPort string
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		origPort = u.Port()
+		if origPort == "" {
+			origPort = "80"
+		}
+	case "https":
+		origPort = u.Port()
+		if origPort == "" {
+			origPort = "443"
+		}
+	default:
+		return false
 	}
-	return strings.EqualFold(u.Hostname(), reqHost)
+	reqHostRaw := strings.TrimSpace(r.Host)
+	reqHost, reqPort, splitErr := net.SplitHostPort(reqHostRaw)
+	if splitErr != nil {
+		reqHost = strings.Trim(reqHostRaw, "[]")
+		reqPort = "80"
+	} else if reqPort == "" {
+		reqPort = "80"
+	}
+	if !isAllowedLanHost(reqHost) {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), reqHost) && origPort == reqPort
 }
 
 // ServeHTTP dispatches requests to the internal admin ServeMux.
@@ -890,15 +931,28 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var stagedTmp string
+	if path != "" {
+		stagedTmp, err = stageFileAtomic(path, writeBytes)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("暂存配置文件失败：%v", err))
+			return
+		}
+	}
+
 	res, err := s.deps.ConfigManager.Apply(nextCfg)
 	if err != nil {
+		if stagedTmp != "" {
+			_ = os.Remove(stagedTmp)
+		}
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("配置未保存，热更新失败并已回滚：%v", err))
 		return
 	}
 
 	if path != "" {
-		if err := writeFileAtomic(path, writeBytes); err != nil {
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("配置已生效但写回磁盘失败：%v", err))
+		if err := os.Rename(stagedTmp, path); err != nil {
+			_ = os.Remove(stagedTmp)
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("配置已生效但原子替换磁盘失败：%v", err))
 			return
 		}
 		_ = s.deps.ConfigManager.SyncFileStat()
@@ -1398,30 +1452,31 @@ func parseIntParam(raw string, fallback int) int {
 	return v
 }
 
-func writeFileAtomic(path string, data []byte) error {
-	mode := os.FileMode(0o644)
+func stageFileAtomic(path string, data []byte) (string, error) {
+	mode := os.FileMode(0o600)
 	if info, err := os.Stat(path); err == nil {
 		mode = info.Mode().Perm()
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.tmp")
 	if err != nil {
-		return err
+		return "", err
 	}
 	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return err
+		_ = os.Remove(tmpPath)
+		return "", err
 	}
 	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
-		return err
+		_ = os.Remove(tmpPath)
+		return "", err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		_ = os.Remove(tmpPath)
+		return "", err
 	}
-	return os.Rename(tmpPath, path)
+	return tmpPath, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

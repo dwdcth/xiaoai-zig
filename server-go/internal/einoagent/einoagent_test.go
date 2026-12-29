@@ -612,3 +612,41 @@ func TestExternalSkillAndSoulValidationHelpers(t *testing.T) {
 		t.Fatal("expected traversal speaker id rejected")
 	}
 }
+
+func TestExternalSkillOutputCapAndProcessGroupTimeout(t *testing.T) {
+	skillsDir := t.TempDir()
+
+	// 1. Runaway stdout (>200KB) must be capped cleanly without error or OOM.
+	if err := SaveExternalSkill(skillsDir, "big_out", ExternalSkillSaveRequest{
+		SpecJSON:      `{"name":"big_out","description":"big","enabled":true,"command":["sh","run.sh"],"timeout_ms":3000}`,
+		ScriptName:    "run.sh",
+		ScriptContent: "#!/bin/sh\nawk 'BEGIN{for(i=0;i<25000;i++) print \"0123456789\"}'\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := TestExternalSkill(context.Background(), skillsDir, "big_out", nil)
+	if err != nil {
+		t.Fatalf("big_out failed: %v", err)
+	}
+	if len([]rune(out)) > maxExternalOutputRunes {
+		t.Fatalf("expected output capped at %d runes, got %d", maxExternalOutputRunes, len([]rune(out)))
+	}
+
+	// 2. Child spawning a long-lived grandchild holding stdout open must be killed as a process group on timeout.
+	if err := SaveExternalSkill(skillsDir, "hang_pg", ExternalSkillSaveRequest{
+		SpecJSON:      `{"name":"hang_pg","description":"hang","enabled":true,"command":["sh","run.sh"],"timeout_ms":250}`,
+		ScriptName:    "run.sh",
+		ScriptContent: "#!/bin/sh\n(sleep 30) &\nwait\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now()
+	_, _, runErr := TestExternalSkill(context.Background(), skillsDir, "hang_pg", nil)
+	elapsed := time.Since(t0)
+	if runErr == nil || !strings.Contains(runErr.Error(), "超时") {
+		t.Fatalf("expected timeout error, got %v", runErr)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("process group kill took too long (grandchild held pipe?): %v", elapsed)
+	}
+}

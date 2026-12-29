@@ -596,11 +596,18 @@ fn runMain(init: std.process.Init) !void {
                     // （Round 4；连接不打断，重连取新 activeUrl）
                     ox_rt.applyConfig(io, &cfg);
 
-                    // 实时热重建 Aho-Corasick 唤醒词前缀树（无需重启！）
+                    // 实时热重建 Aho-Corasick 唤醒词前缀树（保留 keywords_file，避免热重载丢失自定义词表）
                     const new_kw_txt: []const u8 = if (cfg.keywords.len > 0)
                         (decoder_mod.compileKeywordsConfigWithThreshold(cfg.keywords, cfg.kws_threshold, kw_compiled_buf) catch decoder_mod.DEFAULT_KEYWORDS_TXT)
-                    else
-                        decoder_mod.DEFAULT_KEYWORDS_TXT;
+                    else if (cfg.keywords_file.len > 0) blk: {
+                        if (std.Io.Dir.cwd().readFileAlloc(io, cfg.keywords_file, gpa, .limited(64 << 10))) |loaded| {
+                            if (kw_owned) |prev| gpa.free(prev);
+                            kw_owned = loaded;
+                            break :blk loaded;
+                        } else |_| {
+                            break :blk if (kw_owned) |prev| prev else decoder_mod.DEFAULT_KEYWORDS_TXT;
+                        }
+                    } else decoder_mod.DEFAULT_KEYWORDS_TXT;
                     if (decoder_mod.ContextGraph.init(gpa, cfg.kws_score, cfg.kws_threshold)) |*new_cg_val| {
                         var new_cg = new_cg_val.*;
                         if (new_cg.buildFromText(gpa, new_kw_txt)) |_| {

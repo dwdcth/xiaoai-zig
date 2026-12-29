@@ -590,6 +590,23 @@ pub fn setNonblocking(fd: std.posix.fd_t) bool {
     }
 }
 
+/// 清除 fd 的 O_NONBLOCK 标志，恢复阻塞模式（供非阻塞 TCP connect 完成后复位）。
+pub fn setBlocking(fd: std.posix.fd_t) bool {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const fl = linux.fcntl(fd, linux.F.GETFL, @as(usize, 0));
+        if (linux.errno(fl) != .SUCCESS) return false;
+        const nb: usize = @as(u32, @bitCast(linux.O{ .NONBLOCK = true }));
+        const rc = linux.fcntl(fd, linux.F.SETFL, fl & ~nb);
+        return linux.errno(rc) == .SUCCESS;
+    } else {
+        const rc = std.c.fcntl(fd, std.posix.F.GETFL);
+        if (rc < 0) return false;
+        const nb: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
+        return std.c.fcntl(fd, std.posix.F.SETFL, @as(c_int, @truncate(rc)) & ~nb) >= 0;
+    }
+}
+
 /// 等待任一 fd 可读（posix.poll 薄封装），返回就绪 fd 数。
 pub fn pollReadable(fds: []std.posix.pollfd, timeout_ms: i32) !usize {
     return std.posix.poll(fds, timeout_ms);

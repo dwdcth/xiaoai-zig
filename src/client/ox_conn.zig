@@ -21,6 +21,7 @@
 //! 在 `src/ox_smoke.zig`（`zig build ox-smoke`）。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ox = @import("open_xiaoai.zig");
 const lx06 = @import("../system/lx06.zig");
 const log = @import("../log.zig");
@@ -237,6 +238,8 @@ pub const Conn = struct {
 
     stream: ?std.Io.net.Stream = null,
     prng: std.Random.DefaultPrng,
+    /// 可选外部取消标志（由 ox_runtime 绑定到 dispose_requested，拨号期间即时中断）。
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
 
     /// RPC 服务端角色钩子（Round 2 接线）：设置后入站 Request 全权委托
     /// （含回复）。默认 null 走 `open_xiaoai.dispatchRequest` 同步路径。
@@ -300,13 +303,9 @@ pub const Conn = struct {
         self.prng.random().bytes(&key_raw);
         const key_b64 = std.base64.standard.Encoder.encode(&self.last_key_b64, &key_raw);
 
-        // TCP 拨号。契约要求 10s 超时（audit:61），但 Zig 0.17.1 std.Io 的
-        // Threaded 实现对带 timeout 的 connect 直接 @panic("TODO implement
-        // netConnectIpPosix with timeout")——传 .none 退化为阻塞 connect，
-        // 由 OS 级 TCP SYN 超时兜底；std 落地后恢复 DIAL_TIMEOUT_MS。
-        try std.Io.net.HostName.validate(parsed.host);
-        const hn: std.Io.net.HostName = .{ .bytes = parsed.host };
-        self.stream = try hn.connect(self.io, parsed.port, .{ .mode = .stream });
+        // TCP 拨号：IPv4 字面量走非阻塞 socket + poll(DIAL_TIMEOUT_MS) 并支持 cancel_flag 即时打断，
+        // 避免 Zig 0.17.1 Threaded 实现阻塞在 OS 级 ~2 分钟 SYN 超时；非 IPv4 域名回退 std HostName.connect。
+        self.stream = try dialTcpWithTimeout(self.io, parsed.host, parsed.port, DIAL_TIMEOUT_MS, self.cancel_flag);
         errdefer {
             self.stream.?.close(self.io);
             self.stream = null;
@@ -1631,6 +1630,82 @@ test "ox_conn sendStreamPcm zero-alloc JSON and raw_stream 0x01 paths" {
     try std.testing.expectEqual(@as(usize, 1 + pcm.len), cap2.raw_len);
 }
 
+fn dialTcpWithTimeout(
+    io: std.Io,
+    host: []const u8,
+    port: u16,
+    timeout_ms: i64,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) !std.Io.net.Stream {
+    if (cancel_flag) |cf| {
+        if (cf.load(.acquire)) return error.Canceled;
+    }
+    const ip_addr = std.Io.net.IpAddress.parseIp4(host, port) catch {
+        try std.Io.net.HostName.validate(host);
+        const hn: std.Io.net.HostName = .{ .bytes = host };
+        return hn.connect(io, port, .{ .mode = .stream });
+    };
+
+    const fd: std.posix.fd_t = if (builtin.os.tag == .linux) blk: {
+        const rc = std.os.linux.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.SocketCreateFailed;
+        break :blk @intCast(rc);
+    } else blk: {
+        const rc = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+        if (rc < 0) return error.SocketCreateFailed;
+        break :blk rc;
+    };
+    const stream = std.Io.net.Stream{ .socket = .{ .handle = fd, .address = ip_addr } };
+    errdefer stream.close(io);
+
+    _ = lx06.setNonblocking(fd);
+
+    const sa = std.posix.sockaddr.in{
+        .family = std.posix.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = @bitCast(ip_addr.ip4.bytes),
+    };
+    const e = if (builtin.os.tag == .linux)
+        std.os.linux.errno(std.os.linux.connect(fd, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in)))
+    else
+        std.posix.errno(std.c.connect(fd, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in)));
+
+    if (e != .SUCCESS) {
+        if (e != .INPROGRESS and e != .AGAIN) return error.ConnectionRefused;
+        var elapsed_ms: i64 = 0;
+        while (true) {
+            if (cancel_flag) |cf| {
+                if (cf.load(.acquire)) return error.Canceled;
+            }
+            const remaining = timeout_ms - elapsed_ms;
+            if (remaining <= 0) return error.ConnectionTimedOut;
+            const step_ms: i32 = @intCast(@min(remaining, 100));
+            var pfd = [1]std.posix.pollfd{.{
+                .fd = fd,
+                .events = std.posix.POLL.OUT,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&pfd, step_ms) catch return error.ConnectionRefused;
+            if (ready > 0) {
+                if (cancel_flag) |cf| {
+                    if (cf.load(.acquire)) return error.Canceled;
+                }
+                var so_err: c_int = 0;
+                var optlen: std.posix.socklen_t = @sizeOf(c_int);
+                const ge = if (builtin.os.tag == .linux)
+                    std.os.linux.errno(std.os.linux.getsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.ERROR, std.mem.asBytes(&so_err).ptr, &optlen))
+                else
+                    std.posix.errno(std.c.getsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.ERROR, std.mem.asBytes(&so_err).ptr, &optlen));
+                if (ge != .SUCCESS or so_err != 0) return error.ConnectionRefused;
+                break;
+            }
+            elapsed_ms += step_ms;
+        }
+    }
+    _ = lx06.setBlocking(fd);
+    return stream;
+}
+
 test "ox_conn handleMessage inbound raw binary 0x02 play and 1-byte flush" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -1652,4 +1727,14 @@ test "ox_conn handleMessage inbound raw binary 0x02 play and 1-byte flush" {
         },
         else => return error.ExpectedStreamEvent,
     }
+}
+
+test "ox_conn dialTcpWithTimeout aborts immediately when cancel_flag is set" {
+    const io = std.testing.io;
+    var cancel = std.atomic.Value(bool).init(true);
+    const t0 = std.Io.Clock.awake.now(io).toMilliseconds();
+    const res = dialTcpWithTimeout(io, "192.0.2.1", 4399, 5000, &cancel);
+    const elapsed = std.Io.Clock.awake.now(io).toMilliseconds() - t0;
+    try std.testing.expectError(error.Canceled, res);
+    try std.testing.expect(elapsed < 500);
 }

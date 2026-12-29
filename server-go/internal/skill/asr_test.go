@@ -2879,3 +2879,74 @@ func TestASRSkillElevatedAmbientFloorCutsCleanlyAndDanglingExtraGrace(t *testing
 		t.Fatal("timed out waiting for dangling '播放' flush after 670ms")
 	}
 }
+
+func TestASRSkillProcessJobBodyTimeoutDoesNotHangWorker(t *testing.T) {
+	prevMin := asrMinJobTimeout
+	asrMinJobTimeout = 300 * time.Millisecond
+	defer func() { asrMinJobTimeout = prevMin }()
+
+	var hitCount int
+	var mu sync.Mutex
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hitCount++
+		n := hitCount
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-release
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"恢复正常"}`))
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	cfg := gateway.DefaultConfig().ASR
+	cfg.Enabled = true
+	cfg.BaseURL = srv.URL
+	cfg.TimeoutSec = 0 // forces minimum asrMinJobTimeout (300ms)
+	cfg.SampleRate = 16000
+	cfg.SilenceMs = 400
+	asr := NewASRSkill(cfg, "", nil)
+	asr.cfg.TimeoutSec = 0 // bypass 15s default so totalTimeout uses asrMinJobTimeout (300ms)
+	gotCh := make(chan string, 1)
+	asr.SetDispatcher(func(_ context.Context, _ *device.Session, ev gateway.Event) error {
+		if ev.Event == "instruction" && ev.Data != nil {
+			gotCh <- device.ParseInstructionEvent(*ev.Data).Text
+		}
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := asr.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = asr.Shutdown() }()
+
+	// First request hangs in body after 200 OK header; must abort cleanly within <1.5s.
+	t0 := time.Now()
+	asr.processJob(ctx, asrJob{pcm: makePCMFrame(16000, 1200), cfg: asr.cfg, speakerID: "default", peakRMS: 0.08})
+	if elapsed := time.Since(t0); elapsed > 1500*time.Millisecond {
+		t.Fatalf("expected stalled ASR body to abort quickly, took %v", elapsed)
+	}
+
+	// Second request on the same worker must succeed immediately.
+	asr.enqueueJob(asrJob{pcm: makePCMFrame(16000, 1200), cfg: asr.cfg, speakerID: "default", peakRMS: 0.08})
+	select {
+	case txt := <-gotCh:
+		if txt != "恢复正常" {
+			t.Fatalf("unexpected recovery transcript: %q", txt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not recover after stalled ASR body")
+	}
+}

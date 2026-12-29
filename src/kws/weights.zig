@@ -69,23 +69,30 @@ pub const Weights = struct {
         errdefer w.arena.deinit();
 
         const n: usize = header.num_records;
-        const names_start = 64 + 64 * n;
-        if (names_start + header.names_bytes > blob.len) return Error.Malformed;
-        w.names = blob[names_start .. names_start + header.names_bytes];
+        const rec_bytes, const mul_ov = @mulWithOverflow(n, 64);
+        if (mul_ov != 0) return Error.Malformed;
+        const names_start, const ns_ov = @addWithOverflow(@as(usize, 64), rec_bytes);
+        if (ns_ov != 0) return Error.Malformed;
+        const names_len: usize = header.names_bytes;
+        const payload_start_raw, const ps_ov = @addWithOverflow(names_start, names_len);
+        if (ps_ov != 0 or payload_start_raw > blob.len) return Error.Malformed;
+        w.names = blob[names_start..payload_start_raw];
 
-        const payload_start_raw = names_start + header.names_bytes;
         const pad = (64 - (payload_start_raw % 64)) % 64;
-        const payload_start = payload_start_raw + pad;
+        const payload_start, const pad_ov = @addWithOverflow(payload_start_raw, pad);
+        if (pad_ov != 0 or header.payload_bytes > blob.len - payload_start) return Error.Malformed;
         const payload_bytes: usize = @intCast(header.payload_bytes);
-        if (payload_start + payload_bytes > blob.len) return Error.Malformed;
-        w.payload = blob[payload_start .. payload_start + payload_bytes];
+        const payload_end, const pe_ov = @addWithOverflow(payload_start, payload_bytes);
+        if (pe_ov != 0 or payload_end > blob.len) return Error.Malformed;
+        w.payload = blob[payload_start..payload_end];
 
         w.records = try w.arena.allocator().alloc(Record, n);
         for (0..n) |i| {
             const base = 64 + i * 64;
-            const noff = std.mem.readInt(u32, blob[base..][0..4], .little);
-            const nlen = std.mem.readInt(u32, blob[base + 4 ..][0..4], .little);
-            if (noff + nlen > w.names.len) return Error.Malformed;
+            const noff: usize = std.mem.readInt(u32, blob[base..][0..4], .little);
+            const nlen: usize = std.mem.readInt(u32, blob[base + 4 ..][0..4], .little);
+            const nend, const ne_ov = @addWithOverflow(noff, nlen);
+            if (ne_ov != 0 or nend > w.names.len) return Error.Malformed;
             var dims: [4]i32 = undefined;
             for (0..4) |d| {
                 dims[d] = std.mem.readInt(i32, blob[base + 16 + 4 * d ..][0..4], .little);
@@ -98,13 +105,18 @@ pub const Weights = struct {
                 3 => .pc_i8,
                 else => return Error.Malformed,
             };
+            const rec_offset = std.mem.readInt(u64, blob[base + 40 ..][0..8], .little);
+            const rec_size = std.mem.readInt(u64, blob[base + 48 ..][0..8], .little);
+            if (rec_offset > w.payload.len or rec_size > w.payload.len - @as(usize, @intCast(rec_offset))) {
+                return Error.Malformed;
+            }
             w.records[i] = .{
-                .name = w.names[noff .. noff + nlen],
+                .name = w.names[noff..nend],
                 .dtype = dtype,
                 .ndim = std.mem.readInt(u32, blob[base + 12 ..][0..4], .little),
                 .dims = dims,
-                .offset = std.mem.readInt(u64, blob[base + 40 ..][0..8], .little),
-                .size = std.mem.readInt(u64, blob[base + 48 ..][0..8], .little),
+                .offset = rec_offset,
+                .size = rec_size,
             };
         }
         return w;
@@ -176,4 +188,19 @@ test "parse XZW1 blob and cross-check against comptime manifest" {
 test "parse rejects garbage with BadMagic" {
     var junk: [256]u8 = @splat(0xAA);
     try std.testing.expectError(Error.BadMagic, Weights.parse(&junk, std.testing.allocator));
+}
+
+test "parse rejects record offset/size exceeding payload" {
+    var blob: [256]u8 = @splat(0);
+    @memcpy(blob[0..4], "XZW1");
+    std.mem.writeInt(u16, blob[4..6], 1, .little); // version
+    std.mem.writeInt(u32, blob[8..12], 1, .little); // num_records = 1
+    std.mem.writeInt(u32, blob[12..16], 4, .little); // names_bytes = 4
+    std.mem.writeInt(u64, blob[16..24], 16, .little); // payload_bytes = 16
+    // record[0] at offset 64: name_off=0, name_len=1, dtype=0(fp32), offset=12, size=8 (>16)
+    std.mem.writeInt(u32, blob[64 + 4 ..][0..4], 1, .little);
+    std.mem.writeInt(u64, blob[64 + 40 ..][0..8], 12, .little);
+    std.mem.writeInt(u64, blob[64 + 48 ..][0..8], 8, .little);
+    blob[128] = 'a';
+    try std.testing.expectError(Error.Malformed, Weights.parse(&blob, std.testing.allocator));
 }
