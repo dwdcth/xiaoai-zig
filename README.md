@@ -71,7 +71,7 @@ flowchart TB
         EINO <-->|原子点播/控制/状态| MUSIC_SVC
         EINO <-->|工具调用| BUILTIN_SKILLS
         EINO <-->|隔离环境变量 + 超时保护| EXT_SKILLS
-        MUSIC_SVC -.->|LiveState 注入 & OnTurnEnd 自动续播| CTX
+        MUSIC_SVC -.->|"LiveState 注入 & OnTurnEnd 自动续播"| CTX
         DATA_DIR <--> CTX
         DATA_DIR <--> BUILTIN_SKILLS
         EINO -->|流式分句文本| TTS_OUT
@@ -82,10 +82,10 @@ flowchart TB
         WEB_ADMIN -.->|新建/热扫描/一键测试| EXT_SKILLS
     end
 
-    WAKE_ACT ==>|WebSocket 上行 PCM 流 + kws 声纹事件| GW
-    MUSIC_SVC ==>|HTTP Range 音频流 (:18080) + RPC PlayURL/控制| SPK_PLAY
-    TTS_OUT ==>|RPC tts_play.sh 或 24kHz PCM 下行流| SPK_PLAY
-    WEB_ADMIN -.->|顶部一键联动跳转| WEB_ZIG
+    WAKE_ACT ==>|"WebSocket 上行 PCM 流 + kws 声纹事件"| GW
+    MUSIC_SVC ==>|"HTTP Range 音频流 (:18080) + RPC PlayURL/控制"| SPK_PLAY
+    TTS_OUT ==>|"RPC tts_play.sh 或 24kHz PCM 下行流"| SPK_PLAY
+    WEB_ADMIN -.->|"顶部一键联动跳转"| WEB_ZIG
 ```
 
 ### 核心特性一览
