@@ -45,7 +45,11 @@ alsa_device = noop
 playback_gain = 2.60
 
 [open_xiaoai]
-# 可选：open-xiaoai 服务端列表（逗号或空格分隔）
+# 可选：open-xiaoai 服务端列表（逗号或空格分隔；支持启动参数 --ws-url 临时覆盖）
+# 按需唤醒建连：喊「小智小智」后主动发起 WebSocket 长连接；喊「小爱同学」或退出词主动断开
+# 参数说明：raw_stream=1 开启原始 PCM 直传快道；u/p 会在握手时自动转为 Authorization: Basic 请求头
+# 示例：servers = ws://192.168.5.48:18094/?raw_stream=1&u=admin&p=<你的口令>
+# 未开启服务端 auth.users 时可去掉 &u=...&p=...
 servers =
 switch = off
 switch_keywords = 小智模式,对话模式
@@ -63,5 +67,5 @@ auto_prompt = on
 # 内置局域网网页配置与声纹管理后台（浏览器访问 http://<音箱IP>:8080）
 enabled = on
 port = 8080
-# 可选访问口令（留空则局域网内免密访问）
+# 可选访问口令（留空则局域网内免密访问；设置后 API 需带 X-Auth-Token 头，建议执行 chmod 600 /data/xiaoai-zig/config.ini）
 password =

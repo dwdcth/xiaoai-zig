@@ -2,7 +2,7 @@
 
 面向**小米小爱音箱 Pro（LX06）**的端侧融合语音客户端 + 局域网智能体服务端方案：
 
-- **端侧 `xiaoai-zig`（LX06 · 纯 Zig 零依赖）**：单二进制 **`438,808 B (428.5 KiB)`**（门禁 `< 512,000 B`），在 **115 MiB 内存 / 13.4 MiB `/data` 闪存 / Linux 4.9.61** 上零外部运行时库运行：
+- **端侧 `xiaoai-zig`（LX06 · 纯 Zig 零依赖）**：单二进制 **`440,912 B (430.6 KiB)`**（门禁 `< 512,000 B`），在 **115 MiB 内存 / 13.4 MiB `/data` 闪存 / Linux 4.9.61** 上零外部运行时库运行：
   - **与原厂「小爱同学」无损共存**：ALSA `dsnoop` 共享 6 麦采集 + 30ms 日志监听主动让路，米家控制与原厂能力丝毫不损；
   - **LX06 专属 6 麦 DSP 流水线**：48k/8ch 跨通道 8-lane NEON 31-tap Kaiser FIR 降采样 + 12 向分数延迟波束成形 + 抗电视心形零点 + 1024 点混合精度 `SubbandAec`（真回采 `ch7`）+ `s32_shift` 感知因果 `KwsAgc`（安静期远场增益上限 `22×`）+ 待命动态环境底噪跟踪；
   - **纯 Zig 离线 Zipformer KWS 两级唤醒引擎**：静态 Shape 折叠（`1,679` 运行时节点）+ `.ReleaseFast` 热内核，支持 RNN-T Beam 剪枝前 `ContextGraph` 偏置、常驻热跑无冷启动硬重置、**一级高灵敏召回（`≥ 0.20`）+ 二级 96 维声纹分级门控**、200ms 防混响误吞「在呢」提示音、以及网页自定义中英文唤醒词；
@@ -100,7 +100,7 @@ flowchart TB
 
 | 指标 | 实测数据 | 硬件/预算红线 |
 |---|---:|---:|
-| `xiaoai-zig` 单二进制（`aarch64-linux-musl`, strip） | **438,808 B (428.5 KiB)** | < 512,000 B |
+| `xiaoai-zig` 单二进制（`aarch64-linux-musl`, strip） | **440,912 B (430.6 KiB)** | < 512,000 B |
 | `arm32` 回退二进制（`arm-linux-musleabihf`） | **380,100 B (371.2 KiB)** | 构建绿灯 |
 | `/data` 持久化总占用（二进制 + 双 `.xz` 模型 + 脚本 + 配置） | **~3.48 MiB** | ≤ 4.00 MiB |
 | 真机运行常驻内存 (`VmRSS`) | **11.7 MiB**（3 线程） | 可用内存 ~51 MiB |
@@ -161,7 +161,17 @@ http://<音箱IP>:8080/
    - **open-xiaoai**：填入服务端 `ws://...` 地址与多服务切换词；
    - **6 麦增益、两级声纹门控与远场调参**：实时调整 `s32_shift`（`14`=原厂、`13`=常规、`12`=远场实测推荐）、`kws_threshold`、`kws_score`、`vp_wake_sim`（高置信声纹门槛）、`owner_wake_idle/play` 与 `guest_wake_idle/play` 分级放行阈值、`wake_delay_idle/play_ms` 与 `cont_skip_*` 防混响吞音参数、`kws_agc_max/target`、`ambient_floor_mult`、`asr_gain_quiet_rms/max`、`kws_debug_phones`、`playback_gain` 及可选网页访问口令。
 
-### 第 4 步（可选）：部署 `server-go` 服务端（Fold6 Debian 13）
+### 第 4 步（可选）：部署 `server-go` 并配置音箱连接服务端
+
+#### 1. 连接工作机制（按需唤醒建连）
+
+音箱端 `xiaoai-zig` 采用**主动发起 WebSocket 长连接、按需唤醒建连**的模式，不会开机抢占原生小爱：
+
+1. **开机/重启待命**：启动后加载 `servers` 配置并开启后台线程 `OxRuntime`，此时 `auto_reconnect = false`；`/api/status` 返回 `ox_connected: false` 属正常待命状态，仅在端侧运行离线 Zipformer KWS 唤醒检测。
+2. **喊「小智小智」触发建连**：本地 KWS 命中后调用 `ox_rt.requestConnect()`，后台线程置位 `auto_reconnect = true` 并主动拨号连接 `ws://<服务端IP>:<端口>/?...`，建立双向长连接（上行 PCM 录音流、KWS/播放状态事件与下行 RPC 控制指令）；网络闪断会自动退避重连。
+3. **主动断开让位**：只有喊原生「小爱同学」或说退出词触发 `ox_rt.requestDispose()` 时，才发送 `close(1000)` 断开并清除重连意图，回到待命状态。
+
+#### 2. 服务端侧配置（`server-go/config.yaml`）
 
 ```bash
 cd server-go
@@ -169,9 +179,62 @@ go test ./...
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o build/server-go-arm64 ./cmd/server
 ```
 
-部署至 `/opt/server-go/`（`config.yaml` 保持 `0600`），通过 `systemd` 运行后浏览器打开 `<Fold6-IP>:18094/admin/` 即可热更新全部 VAD/反射口令/Eino 策略参数、在线编辑 `soul.md` 与声纹成员画像、以及新建/调试免编译外部脚本技能。Fold6 端 OpenCL / Hexagon V75 NPU / KleidiAI 部署与本机服务配置见独立仓库 `fold6-headless-server`。
+部署至 `/opt/server-go/`，在 `config.yaml` 中确认监听端口与局域网鉴权（模板 [server-go/config.yaml](server-go/config.yaml) 默认 `port: 4399`、`auth.users: []`，生产 Fold6 示例端口为 `18094`）：
 
-> **局域网安全提示**：`server-go` 默认配置 `auth.users: []`、音箱 `:8080` 默认 `web_password` 为空仅方便首次本地调试。生产常驻运行**务必**在 Fold6 `config.yaml` 配置 `auth.users`（如 `admin` + 强口令，`0600`），并在 LX06 `config.ini` 同步设置 `servers = ws://<Fold6-IP>:18094/?raw_stream=1&u=admin&p=<口令>` 与 `[web] password = <口令>`（双端已内置含端口与 LAN Host 校验的同源 CSRF/DNS rebinding 防护）。
+```yaml
+server:
+  host: "0.0.0.0"
+  port: 18094
+
+auth:
+  users:
+    - username: "admin"
+      password: "<替换为强口令>"
+```
+
+修改后保持文件权限 `chmod 600 /opt/server-go/config.yaml`（通过 `systemd` 运行）。浏览器打开 `http://<服务端IP>:18094/admin/` 即可热更新全部 VAD、反射口令与 Eino 策略参数，在线编辑 `soul.md` 与声纹成员画像，以及新建/调试免编译外部脚本技能。Fold6 端 OpenCL / Hexagon V75 NPU / KleidiAI 部署与本机服务配置见独立仓库 `fold6-headless-server`。
+
+#### 3. 音箱侧配置服务端地址（3 种方式）
+
+- **方式 A（推荐）：网页控制台热配置**
+  访问 `http://<音箱IP>:8080/` → **「大模型与音频配置」** → 在 `open-xiaoai 服务端` 填入：
+
+  ```text
+  ws://<服务端IP>:<端口>/?raw_stream=1&u=admin&p=<口令>
+  ```
+
+  （若服务端未启用 `auth.users`，去掉 `&u=admin&p=<口令>` 即可；同页可同步设置「网页访问口令」并点击保存，配置会写入 `/data/xiaoai-zig/config.ini` 并立即热生效。）
+
+- **方式 B：直接编辑 `/data/xiaoai-zig/config.ini`**
+  在音箱上编辑 `[open_xiaoai]` 与 `[web]` 段（多服务端可用逗号或空格分隔，配合 `switch = on` 与 `switch_keywords` 切换）：
+
+  ```ini
+  [open_xiaoai]
+  # raw_stream=1 开启原始 PCM 二进制直传快道；u/p 会在握手时自动转为 Authorization: Basic 请求头
+  servers = ws://192.168.5.48:18094/?raw_stream=1&u=admin&p=<口令>
+  switch = off
+  switch_keywords = 小智模式,对话模式
+
+  [web]
+  enabled = on
+  port = 8080
+  # 设置口令后，API 请求需带 X-Auth-Token 头（与网页控制台登录一致）
+  password = <口令>
+  ```
+
+  配置包含口令时请执行 `chmod 600 /data/xiaoai-zig/config.ini`，然后运行 `/data/xiaoai-zig/init_lx06.sh restart` 使配置生效。
+
+- **方式 C：命令行参数临时覆盖**
+  启动 `xiaoai-zig` 时传入 `--ws-url 'ws://<服务端IP>:<端口>/?raw_stream=1&u=admin&p=<口令>'` 临时覆盖 `config.ini` 中的 `servers`（宿主机无硬件联调可加 `--ox-only` 跳过唤醒词启动即连接）。
+
+> **局域网安全提示**：`server-go` 默认 `auth.users: []`、音箱 `:8080` 默认 `web_password` 为空仅方便首次本地调试。生产常驻运行**务必**在双端启用匹配口令并保持配置文件 `0600`（双端已内置含端口与 LAN Host 校验的同源 CSRF/DNS rebinding 防护）。
+
+#### 4. 联调验收要点
+
+配置完成后，对音箱喊一声「小智小智」，依次核对以下信号即代表链路打通：
+- **音箱日志**（`tail -f /tmp/xiaoai-zig/xiaoai-zig.log`）：出现 `[ox] 已连接`；
+- **服务端日志**（`journalctl -u server-go.service -n 30`）：出现 `device connected` 与 `raw_stream=1 fast lane enabled`；
+- **音箱状态接口**（`curl -H "X-Auth-Token: <口令>" http://<音箱IP>:8080/api/status`）：显示 `"ox_connected":true`，且 `ox_url` 会自动剥离 `?u=&p=` 凭据。
 
 ### 常用运维与一键恢复原厂
 
@@ -190,7 +253,7 @@ ssh root@<音箱IP> /data/xiaoai-zig/init_lx06.sh restore   # 一键停用并恢
 LX06 硬件资源非常紧凑：**115 MiB 内存（原生小爱占用后仅余 ~51 MiB）+ 13.4 MiB `/data` UBIFS 闪存（仅余 ~9 MiB）**，且系统是 **64 位 aarch64 内核 + 32 位 ARMv7 glibc 2.25 老旧用户态**。
 - 传统方案（C++ + ONNX Runtime + sherpa-onnx + OpenSSL + WebRTC APM）仅依赖库和二进制就要十几 MB，放不进 `/data`，运行内存动辄 40+ MiB 容易触发 OOM；
 - 纯 Zig 静态链接 `aarch64-linux-musl` 不依赖音箱上任何 `.so`，直接跑在 64 位 Cortex-A53 原生指令集上（享受完整 32 个 NEON 寄存器），同时通过子进程管道对接系统自带的 32 位 `arecord`/`aplay`/`ubus`；
-- 把 Zipformer 解释器、Kaldi Fbank、6 麦 DSP、TLS 1.3、WebSocket、声纹引擎、内置 `--unxz` 和预 Gzip 中文 Web UI 全部打进一个 **`332 KB`** 的可执行文件。
+- 把 Zipformer 解释器、Kaldi Fbank、6 麦 DSP、TLS 1.3、WebSocket、声纹引擎、内置 `--unxz` 和预 Gzip 中文 Web UI 全部打进一个 **`440.9 KB`** 的可执行文件（预算 `< 512 KB`）。
 
 ### 2. 为什么坚持「共存让路」而不是劫持 `speech.usock` 杀掉原生小爱？
 很多早期改装直接停掉或劫持 `mipns-xiaomi`，代价是原厂小爱控制米家设备、蓝牙/闹钟/童锁联动全部残废，一旦外网断了音箱直接变哑巴。
