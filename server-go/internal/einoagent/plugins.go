@@ -298,7 +298,7 @@ func NewWeatherPlugin(fetcher WeatherFetcher, defaultCity string) (*WeatherPlugi
 	}
 	t, err := utils.InferTool(
 		"weather_query",
-		"查询指定城市今天、明天或后天的天气预报。",
+		fmt.Sprintf("查询指定城市今天、明天或后天的天气预报。用户未指定城市时 city 留空（默认城市：%s）。", p.defaultCity),
 		func(ctx context.Context, args weatherArgs) (string, error) {
 			if p.fetcher == nil {
 				return "", fmt.Errorf("天气服务不可用")

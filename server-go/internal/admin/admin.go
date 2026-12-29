@@ -318,6 +318,70 @@ type agentTuningPatch struct {
 	EnableWebTool             *bool   `json:"enable_web_tool,omitempty"`
 }
 
+type weatherConfigJSON struct {
+	Enabled     bool   `json:"enabled"`
+	DefaultCity string `json:"default_city"`
+	TimeoutSec  int    `json:"timeout_sec"`
+}
+
+type weatherConfigPatch struct {
+	Enabled     *bool   `json:"enabled,omitempty"`
+	DefaultCity *string `json:"default_city,omitempty"`
+	TimeoutSec  *int    `json:"timeout_sec,omitempty"`
+}
+
+func weatherConfigFromConfig(cfg *gateway.Config) weatherConfigJSON {
+	if cfg == nil {
+		return weatherConfigJSON{Enabled: false, DefaultCity: "北京", TimeoutSec: 8}
+	}
+	city := strings.TrimSpace(cfg.Weather.DefaultCity)
+	if city == "" {
+		city = "北京"
+	}
+	timeout := cfg.Weather.TimeoutSec
+	if timeout <= 0 {
+		timeout = 8
+	}
+	return weatherConfigJSON{
+		Enabled:     cfg.Weather.Enabled && cfg.Agent.ShouldEnableWeatherTool(),
+		DefaultCity: city,
+		TimeoutSec:  timeout,
+	}
+}
+
+func applyWeatherConfigPatch(ag *gateway.AgentConfig, w *gateway.WeatherConfig, p *weatherConfigPatch) error {
+	if p == nil {
+		return nil
+	}
+	if p.Enabled != nil {
+		v := *p.Enabled
+		w.Enabled = v
+		if ag != nil {
+			ag.EnableWeatherTool = &v
+		}
+	}
+	if p.DefaultCity != nil {
+		city := strings.TrimSpace(*p.DefaultCity)
+		if city == "" {
+			return fmt.Errorf("默认城市不能为空")
+		}
+		if strings.ContainsAny(city, "\r\n") {
+			return fmt.Errorf("默认城市不能包含换行")
+		}
+		if len([]rune(city)) > 32 {
+			return fmt.Errorf("默认城市长度不能超过 32 字")
+		}
+		w.DefaultCity = city
+	}
+	if p.TimeoutSec != nil {
+		if *p.TimeoutSec < 1 || *p.TimeoutSec > 60 {
+			return fmt.Errorf("天气查询超时须在 1 ~ 60 秒之间")
+		}
+		w.TimeoutSec = *p.TimeoutSec
+	}
+	return nil
+}
+
 func agentTuningFromConfig(cfg *gateway.Config) agentTuningJSON {
 	var ag gateway.AgentConfig
 	weatherOn := true
@@ -586,7 +650,7 @@ func asrWakeFields(cfg *gateway.Config) map[string][]string {
 	}
 }
 
-func patchStructuredYAML(raw []byte, asr gateway.ASRConfig, ag gateway.AgentConfig, patchWakeWords, patchIncomplete bool, tuning *asrTuningPatch, agTuning *agentTuningPatch, patchReflex bool) ([]byte, error) {
+func patchStructuredYAML(raw []byte, asr gateway.ASRConfig, ag gateway.AgentConfig, weather gateway.WeatherConfig, patchWakeWords, patchIncomplete bool, tuning *asrTuningPatch, agTuning *agentTuningPatch, patchReflex bool, weatherPatch *weatherConfigPatch) ([]byte, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return nil, err
@@ -778,6 +842,30 @@ func patchStructuredYAML(raw []byte, asr gateway.ASRConfig, ag gateway.AgentConf
 			setMapVal(agNode, "reflex_commands", rxNode)
 		}
 	}
+
+	if weatherPatch != nil {
+		wNode := findMapVal(root, "weather")
+		if wNode == nil || wNode.Kind != yaml.MappingNode {
+			wNode = &yaml.Node{Kind: yaml.MappingNode}
+			setMapVal(root, "weather", wNode)
+		}
+		if weatherPatch.Enabled != nil {
+			wOn := *weatherPatch.Enabled
+			setMapVal(wNode, "enabled", makeBool(wOn))
+			agNode := findMapVal(root, "agent")
+			if agNode == nil || agNode.Kind != yaml.MappingNode {
+				agNode = &yaml.Node{Kind: yaml.MappingNode}
+				setMapVal(root, "agent", agNode)
+			}
+			setMapVal(agNode, "enable_weather_tool", makeBool(wOn))
+		}
+		if weatherPatch.DefaultCity != nil {
+			setMapVal(wNode, "default_city", makeStr(weather.DefaultCity))
+		}
+		if weatherPatch.TimeoutSec != nil {
+			setMapVal(wNode, "timeout_sec", makeInt(weather.TimeoutSec))
+		}
+	}
 	return yaml.Marshal(&doc)
 }
 
@@ -811,6 +899,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 		"message":              "配置已读取",
 		"asr_tuning":           asrTuningFromConfig(curCfg),
 		"agent_tuning":         agentTuningFromConfig(curCfg),
+		"weather":              weatherConfigFromConfig(curCfg),
 		"reflex_commands":      curCfg.Agent.EffectiveReflexCommands(),
 		"reflex_order":         gateway.ReflexActionOrder,
 		"wake_prompt_echoes":   wf["wake_prompt_echoes"],
@@ -834,6 +923,7 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		Content            string               `json:"content"`
 		ASRTuning          *asrTuningPatch      `json:"asr_tuning,omitempty"`
 		AgentTuning        *agentTuningPatch    `json:"agent_tuning,omitempty"`
+		Weather            *weatherConfigPatch  `json:"weather,omitempty"`
 		ReflexCommands     *map[string][]string `json:"reflex_commands,omitempty"`
 		WakePromptEchoes   *[]string            `json:"wake_prompt_echoes,omitempty"`
 		WakePrefixTokens   *[]string            `json:"wake_prefix_tokens,omitempty"`
@@ -851,8 +941,9 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 	hasIncompletePatch := req.IncompletePhrases != nil
 	hasTuningPatch := req.ASRTuning != nil
 	hasAgentPatch := req.AgentTuning != nil
+	hasWeatherPatch := req.Weather != nil
 	hasReflexPatch := req.ReflexCommands != nil
-	hasStructuredPatch := hasWakePatch || hasIncompletePatch || hasTuningPatch || hasAgentPatch || hasReflexPatch
+	hasStructuredPatch := hasWakePatch || hasIncompletePatch || hasTuningPatch || hasAgentPatch || hasWeatherPatch || hasReflexPatch
 
 	path := s.deps.ConfigManager.Path()
 	var nextCfg *gateway.Config
@@ -876,6 +967,10 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := applyAgentTuningPatch(&updatedAgent, &updatedWeather, req.AgentTuning); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := applyWeatherConfigPatch(&updatedAgent, &updatedWeather, req.Weather); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -908,7 +1003,7 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInternalServerError, fmt.Sprintf("读取配置文件失败：%v", rerr))
 				return
 			}
-			writeBytes, err = patchStructuredYAML(diskBytes, updatedASR, updatedAgent, hasWakePatch, hasIncompletePatch, req.ASRTuning, req.AgentTuning, hasReflexPatch)
+			writeBytes, err = patchStructuredYAML(diskBytes, updatedASR, updatedAgent, updatedWeather, hasWakePatch, hasIncompletePatch, req.ASRTuning, req.AgentTuning, hasReflexPatch, req.Weather)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, fmt.Sprintf("更新 YAML 参数失败：%v", err))
 				return
@@ -960,7 +1055,9 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 
 	msg := fmt.Sprintf("配置已保存并热更新（hooks=%d）", res.HooksApplied)
 	if strings.TrimSpace(req.Content) == "" {
-		if hasAgentPatch || hasReflexPatch {
+		if hasWeatherPatch && !hasAgentPatch && !hasReflexPatch && !hasTuningPatch && !hasIncompletePatch && !hasWakePatch {
+			msg = fmt.Sprintf("天气技能配置已保存并实时生效（hooks=%d）", res.HooksApplied)
+		} else if hasAgentPatch || hasReflexPatch {
 			msg = fmt.Sprintf("智能体策略与反射口令已保存并实时生效（hooks=%d）", res.HooksApplied)
 		} else if hasTuningPatch || hasIncompletePatch {
 			msg = fmt.Sprintf("VAD 与防抢切参数已保存并实时生效（hooks=%d）", res.HooksApplied)
@@ -980,6 +1077,7 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		"restart_required":     res.RestartRequired,
 		"asr_tuning":           asrTuningFromConfig(nextCfg),
 		"agent_tuning":         agentTuningFromConfig(nextCfg),
+		"weather":              weatherConfigFromConfig(nextCfg),
 		"reflex_commands":      nextCfg.Agent.EffectiveReflexCommands(),
 		"reflex_order":         gateway.ReflexActionOrder,
 		"wake_prompt_echoes":   wf["wake_prompt_echoes"],

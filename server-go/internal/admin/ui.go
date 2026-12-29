@@ -306,6 +306,13 @@ const adminHTML = `<!doctype html>
     <div class="card">
       <h2>天气技能配置</h2>
       <div id="weatherInfo" class="status"></div>
+      <div class="row" style="margin-top:10px;align-items:flex-end;">
+        <label style="display:flex;align-items:center;gap:6px;margin-bottom:8px;"><input id="wEnabled" type="checkbox"> 启用天气技能</label>
+        <div class="field"><label for="wDefaultCity">默认城市 (default_city)</label><input id="wDefaultCity" placeholder="例如：北京 / 上海 / 深圳 / 杭州"></div>
+        <div class="field" style="max-width:160px;"><label for="wTimeoutSec">查询超时 (秒)</label><input id="wTimeoutSec" type="number" min="1" max="60"></div>
+        <button id="saveWeatherBtn" class="btn" type="button">保存天气配置</button>
+      </div>
+      <div id="weatherSaveStatus" class="status"></div>
     </div>
   </section>
 
@@ -528,12 +535,50 @@ function fillWakeWords(data) {
   $('wkVerbs').value = (data.prompt_verb_prefixes || []).join(', ');
 }
 
+function fillWeatherConfig(data) {
+  const w = data.weather || {};
+  $('wEnabled').checked = !!w.enabled;
+  $('wDefaultCity').value = w.default_city || '北京';
+  $('wTimeoutSec').value = w.timeout_sec != null ? w.timeout_sec : 8;
+}
+
+async function saveWeatherConfig() {
+  $('saveWeatherBtn').disabled = true;
+  try {
+    const city = $('wDefaultCity').value.trim();
+    if (!city) throw new Error('默认城市不能为空');
+    const timeout = parseInt($('wTimeoutSec').value, 10);
+    if (Number.isNaN(timeout)) throw new Error('查询超时必须是有效整数');
+    const data = await api('/admin/api/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        weather: {
+          enabled: $('wEnabled').checked,
+          default_city: city,
+          timeout_sec: timeout
+        }
+      })
+    });
+    if (data.content) $('configText').value = data.content;
+    fillWeatherConfig(data);
+    fillAgentTuning(data);
+    setStatus($('weatherSaveStatus'), data.message || '天气配置已热生效', true);
+    await loadStatus();
+  } catch (e) {
+    setStatus($('weatherSaveStatus'), e.message, false);
+  } finally {
+    $('saveWeatherBtn').disabled = false;
+  }
+}
+
 async function loadConfig() {
   try {
     const data = await api('/admin/api/config');
     $('configPath').textContent = data.path || '(in-memory)';
     $('configText').value = data.content || '';
     fillAgentTuning(data);
+    fillWeatherConfig(data);
     fillAsrTuning(data);
     fillWakeWords(data);
     setStatus($('configStatus'), data.message || '已读取', true);
@@ -580,6 +625,7 @@ async function saveAgentTuning() {
     });
     if (data.content) $('configText').value = data.content;
     fillAgentTuning(data);
+    fillWeatherConfig(data);
     setStatus($('agentTuningStatus'), data.message || '已热生效', true);
     await loadStatus();
   } catch (e) {
@@ -1051,6 +1097,7 @@ document.querySelectorAll('nav.tabs button').forEach((btn) => {
 
 $('refreshAllBtn').onclick = () => loadStatus();
 $('saveAgentTuningBtn').onclick = () => saveAgentTuning();
+$('saveWeatherBtn').onclick = () => saveWeatherConfig();
 $('saveAsrTuningBtn').onclick = () => saveAsrTuning();
 $('saveWakeWordsBtn').onclick = () => saveWakeWords();
 $('saveCfgBtn').onclick = () => saveConfig();

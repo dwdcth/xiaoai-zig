@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -666,5 +667,98 @@ func TestAdminCheckSameOriginBlocksPortMismatchAndDNSRebinding(t *testing.T) {
 		if got := checkSameOrigin(req); got != tc.want {
 			t.Fatalf("%s: checkSameOrigin(host=%q, origin=%q)=%v, want %v", tc.name, tc.host, tc.origin, got, tc.want)
 		}
+	}
+}
+
+func TestAdminWeatherConfigEditValidationAndHotReload(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	initialYAML := "server:\n  host: 127.0.0.1\n  port: 4399\nadmin:\n  enabled: true\nweather:\n  enabled: true\n  default_city: 北京\n  timeout_sec: 8\n"
+	if err := os.WriteFile(cfgPath, []byte(initialYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := gateway.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr := gateway.NewConfigManager(cfgPath, cfg)
+	adm := NewServer(Dependencies{ConfigManager: cfgMgr})
+	ts := httptest.NewServer(adm)
+	defer ts.Close()
+
+	// UI HTML exposes editable city input and save button.
+	htmlResp, err := http.Get(ts.URL + "/admin/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	htmlBytes, _ := io.ReadAll(htmlResp.Body)
+	_ = htmlResp.Body.Close()
+	if htmlResp.StatusCode != http.StatusOK || !strings.Contains(string(htmlBytes), `id="wDefaultCity"`) || !strings.Contains(string(htmlBytes), `id="saveWeatherBtn"`) {
+		t.Fatalf("expected editable weather fields in /admin/ HTML, status=%d", htmlResp.StatusCode)
+	}
+
+	// GET /admin/api/config includes weather object.
+	getResp, err := http.Get(ts.URL + "/admin/api/config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var getBody map[string]any
+	_ = json.NewDecoder(getResp.Body).Decode(&getBody)
+	_ = getResp.Body.Close()
+	wGet, ok := getBody["weather"].(map[string]any)
+	if getResp.StatusCode != http.StatusOK || !ok || wGet["default_city"] != "北京" || wGet["enabled"] != true || wGet["timeout_sec"] != float64(8) {
+		t.Fatalf("unexpected GET weather config: status=%d body=%+v", getResp.StatusCode, getBody["weather"])
+	}
+
+	// Reject invalid patches with 400.
+	badPayloads := []string{
+		`{"weather":{"default_city":"   "}}`,
+		`{"weather":{"timeout_sec":0}}`,
+		`{"weather":{"timeout_sec":99}}`,
+	}
+	for _, payload := range badPayloads {
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/admin/api/config", strings.NewReader(payload))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d", payload, resp.StatusCode)
+		}
+	}
+
+	// Valid patch updates YAML, hot-reloads ConfigManager, and reflects in status.
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/admin/api/config", strings.NewReader(`{"weather":{"enabled":true,"default_city":"杭州","timeout_sec":12}}`))
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var putBody map[string]any
+	_ = json.NewDecoder(putResp.Body).Decode(&putBody)
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on weather PUT, got %d body=%+v", putResp.StatusCode, putBody)
+	}
+	reloaded, err := gateway.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.Weather.Enabled || reloaded.Weather.DefaultCity != "杭州" || reloaded.Weather.TimeoutSec != 12 || !reloaded.Agent.ShouldEnableWeatherTool() {
+		t.Fatalf("unexpected reloaded weather/agent config: weather=%+v agent.enable_weather=%v", reloaded.Weather, reloaded.Agent.ShouldEnableWeatherTool())
+	}
+	if cur := cfgMgr.Config(); cur.Weather.DefaultCity != "杭州" || cur.Weather.TimeoutSec != 12 {
+		t.Fatalf("expected ConfigManager hot reload, got %+v", cur.Weather)
+	}
+	stResp, err := http.Get(ts.URL + "/admin/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stBody map[string]any
+	_ = json.NewDecoder(stResp.Body).Decode(&stBody)
+	_ = stResp.Body.Close()
+	wSt, ok := stBody["weather"].(map[string]any)
+	if stResp.StatusCode != http.StatusOK || !ok || wSt["default_city"] != "杭州" || wSt["timeout_sec"] != float64(12) {
+		t.Fatalf("unexpected status weather: status=%d weather=%+v", stResp.StatusCode, stBody["weather"])
 	}
 }
