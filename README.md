@@ -2,48 +2,97 @@
 
 面向**小米小爱音箱 Pro（LX06）**的端侧融合语音客户端 + 局域网智能体服务端方案：
 
-- **端侧 `xiaoai-zig`（LX06 · 纯 Zig 零依赖）**：单二进制 **`431,576 B (421.5 KiB)`**（门禁 `< 512,000 B`），在 **115 MiB 内存 / 13.4 MiB `/data` 闪存 / Linux 4.9.61** 上零外部运行时库运行：
+- **端侧 `xiaoai-zig`（LX06 · 纯 Zig 零依赖）**：单二进制 **`438,808 B (428.5 KiB)`**（门禁 `< 512,000 B`），在 **115 MiB 内存 / 13.4 MiB `/data` 闪存 / Linux 4.9.61** 上零外部运行时库运行：
   - **与原厂「小爱同学」无损共存**：ALSA `dsnoop` 共享 6 麦采集 + 30ms 日志监听主动让路，米家控制与原厂能力丝毫不损；
-  - **LX06 专属 6 麦 DSP 流水线**：48k/8ch 跨通道 8-lane NEON 31-tap Kaiser FIR 降采样 + 12 向分数延迟波束成形 + 抗电视心形零点 + 1024 点混合精度 `SubbandAec`（真回采 `ch7`）+ `s32_shift` 感知因果 `KwsAgc`；
-  - **纯 Zig 离线 Zipformer KWS 唤醒引擎**：静态 Shape 折叠（`1,679` 运行时节点）+ `.ReleaseFast` 热内核，支持 RNN-T Beam 剪枝前 `ContextGraph` 偏置、常驻热跑无冷启动硬重置、以及网页自定义中英文唤醒词；
-  - **零额外权重家庭声纹 + 老人/小孩零样本识别**：唤醒瞬间 `< 2 ms` 识别家庭成员与人群属性；
+  - **LX06 专属 6 麦 DSP 流水线**：48k/8ch 跨通道 8-lane NEON 31-tap Kaiser FIR 降采样 + 12 向分数延迟波束成形 + 抗电视心形零点 + 1024 点混合精度 `SubbandAec`（真回采 `ch7`）+ `s32_shift` 感知因果 `KwsAgc`（安静期远场增益上限 `22×`）+ 待命动态环境底噪跟踪；
+  - **纯 Zig 离线 Zipformer KWS 两级唤醒引擎**：静态 Shape 折叠（`1,679` 运行时节点）+ `.ReleaseFast` 热内核，支持 RNN-T Beam 剪枝前 `ContextGraph` 偏置、常驻热跑无冷启动硬重置、**一级高灵敏召回（`≥ 0.20`）+ 二级 96 维声纹分级门控**、200ms 防混响误吞「在呢」提示音、以及网页自定义中英文唤醒词；
+  - **零额外权重家庭声纹 + 老人/小孩零样本识别**：唤醒瞬间 `< 2 ms` 提取 64 维经典声学 + 32 维 Zipformer 隐状态池化特征，识别家庭成员与人群属性；
   - **双协议支持**：`open-xiaoai` WebSocket/RPC（对接本仓 `server-go`）+ 豆包 O2 实时语音直连（纯 Zig `std.crypto.tls.Client`）；
-  - **内置局域网网页控制台（`:8080`）**：实时监控、录声纹、远场参数（`s32_shift` / `kws_threshold` / `asr_gain_*` / 音素调试开关 / 唤醒词）热更新与持久化；
+  - **内置局域网网页控制台（`:8080`）**：实时监控、录声纹、全量远场声学与两级声纹门控参数（`s32_shift` / `kws_threshold` / `vp_wake_sim` / `owner_wake_*` / `guest_wake_*` / `wake_delay_*` / `cont_skip_*` / `kws_agc_*` / `ambient_floor_mult` / `asr_gain_*` / 音素调试开关 / 唤醒词）热更新与持久化（兼容表单与 JSON 提交）；
   - **纯内存日志轮转**：`/tmp/xiaoai-zig/xiaoai-zig.log` 写 `tmpfs`（零闪存写入），按 1 MiB / 10 分钟分片并保留最近 30 分钟。
-- **服务端 `server-go`（Fold6 Debian 13 · CloudWeGo Eino 内核）**：统一网关、本地语音流水线、智能体编排、在线音乐与 `/admin/` 热配置控制台，配合 Fold6 异构本地服务（全绑 `127.0.0.1`）构成低延迟、可离线兜底的完整家庭语音助手。
+- **服务端 `server-go`（Fold6 Debian 13 · CloudWeGo Eino 内核）**：统一双工网关、自适应底噪 VAD 语音流水线、CloudWeGo Eino 流式智能体编排、明文 `soul.md` / `users/*.md` 人设画像、免编译 JSON-Lines 外部脚本技能、在线音乐与 `/admin/` 可视化配置与技能扩展工作台，配合 Fold6 异构本地服务（全绑 `127.0.0.1`）构成低延迟、可离线兜底的完整家庭语音助手。
 
 ---
 
 ## 一、整体架构（`xiaoai-zig` + `server-go` + Fold6 异构推理）
 
-```text
-LX06 小爱音箱 Pro (192.168.5.13)
-  xiaoai-zig (421.5 KiB, 6麦AEC/波束/Zipformer KWS/96维声纹/Web :8080)
-        │  WebSocket (raw_stream=1) + RPC
-        ▼
-Fold6 Debian 13 · server-go (*:18094 网关与 /admin/, *:18080 音乐 HTTP)
-  ├─ Layer 0 零延迟反射 (internal/skill/music.go)
-  │    精准物理口令直达：暂停/继续/停止/上一首/下一首/换一首(换一个/换个版本/不是这首)/音量微调
-  ├─ Layer 1 CloudWeGo Eino 智能体 (internal/einoagent/)
-  │    ├─ SkillPlugin：music / weather / reminder / memory / web
-  │    ├─ soul.md + users/<speaker>.md 明文人设热加载 + CompactMessages 压缩
-  │    ├─ SkillSelector 动态工具裁剪（离线 3B NPU 回退时仅暴露记忆 + Top-3 技能）
-  │    └─ 流式护栏：ReasoningContent 剥离、CoT/虚假播放承诺拦截、[SILENT_OK] 静默退下
-  ├─ Layer 2 热插拔外部技能 (server-go/skills/<name>/{skill.json,SKILL.md,run.py})
-  │    JSON-Lines 子进程调用（示例：device_health），无需重新编译
-  └─ 本机异构服务（均仅监听 127.0.0.1）
-       ├─ 127.0.0.1:18090  mnn-asr      (Qwen3-ASR 0.6B KleidiAI)
-       ├─ 127.0.0.1:18091  audiocpp-tts (Kokoro，默认 offline_only，日常优先原生 tts_play.sh)
-       ├─ 127.0.0.1:18092  lxgo-server  (在线多平台搜歌 / 直链 / 下载缓存)
-       └─ 127.0.0.1:18093  llama-npu    (Hexagon V75 NPU 离线回退)
+```mermaid
+flowchart TB
+    subgraph LX06["小米小爱音箱 Pro (LX06 · 192.168.5.13 · 纯内存日志 30min)"]
+        direction TB
+        MIC["8 路 48kHz 音频采集<br/>6 麦环形阵列 + ch7 功放回采"]
+        DSP["端侧声学前端 xiaoai-zig (体积小于 512KB)<br/>6 麦子带 AEC → 12 向抗电视波束 → 因果 AGC 22x"]
+        KWS1["一级高灵敏流式唤醒<br/>常驻 Zipformer RNN-T (初筛 ≥ 0.20)"]
+        VP["二级 96 维声纹门控 (耗时小于 2ms)<br/>64 维声学 + 32 维隐层池化<br/>家人 sim≥0.84 放行 0.20/0.22 · 非家人 0.34/0.36"]
+        WAKE_ACT["唤醒反馈与动态底噪上行<br/>200ms 防混响误吞『在呢』 · ambient_rms_ema 增益控制"]
+        SPK_PLAY["音箱硬件播放执行层<br/>mediaplayer HTTP Range 流 · tts_play.sh · PCM aplay"]
+        WEB_ZIG["音箱端网页控制台 (:8080)<br/>config.ini 声学/门控热调 · 3s 声纹注册 (XVP1)"]
+
+        MIC --> DSP --> KWS1 --> VP --> WAKE_ACT
+        WEB_ZIG -.->|毫秒级热重载| DSP
+        WEB_ZIG -.->|声纹库读写| VP
+    end
+
+    subgraph FOLD6["三星 Galaxy Z Fold6 容器服务端 (fold6-debian · 192.168.5.48 · 纯内存日志 30min)"]
+        direction TB
+
+        subgraph ENTRY["接入网关与第 0 层物理反射"]
+            GW["WebSocket 双工网关 (:18094)<br/>raw_stream=1 音频快道 · 设备 RPC 会话"]
+            VAD["自适应环境底噪 VAD 与追问护栏<br/>动态判停 · 半句防抢切 (+450ms) · 打断/追问旁白过滤"]
+            ASR_LOCAL["本地流式语音识别 (127.0.0.1:18090)<br/>mnn-asr (Qwen3-ASR)"]
+            REFLEX{"第 0 层：0ms 精确反射<br/>整句 100% 匹配短物理口令?"}
+
+            GW --> VAD --> ASR_LOCAL --> REFLEX
+        end
+
+        subgraph BRAIN["第 1 层：CloudWeGo Eino 流式编排大脑 (internal/einoagent)"]
+            CTX["动态上下文组装与自动压缩<br/>soul.md 人设 + users/{speaker_id}.md 画像<br/>LiveState 0ms 播放快照 + 历史摘要 Compaction"]
+            SEL["SkillSelector 工具动态裁剪<br/>云端全量挂载 · 离线 NPU 或超 16 工具筛 Top-3"]
+            EINO["Eino ReAct 流式智能体内核<br/>全流 ToolCall 识别 · ToolReturnDirectly 短路<br/>StreamSanitizer 剥离思考链与防虚假点歌承诺"]
+            CLOUD_LLM["云端主大模型<br/>OpenAI 兼容流式接口 (语音限长 350 Tokens)"]
+            NPU_LLM["本地 Hexagon NPU 兜底模型 (127.0.0.1:18093)<br/>llama-npu (首包超时自动降级 · 30s 冷却恢复)"]
+
+            CTX --> SEL --> EINO
+            EINO <-->|主路 SSE 流| CLOUD_LLM
+            EINO <-->|断网/超时自动容灾| NPU_LLM
+        end
+
+        subgraph ECO["第 2 层：高内聚技能生态、存储与可视化工作台"]
+            MUSIC_SVC["eino:music 音乐与故事引擎 (:18080 文件流)<br/>本地拼音模糊索引 + lxgo-server (127.0.0.1:18092)<br/>起播返回 [SILENT_OK] 静默关灯 · status=0 断点重推续播"]
+            BUILTIN_SKILLS["内置 Go 强类型技能包<br/>eino:weather · eino:reminder · eino:memory · eino:web"]
+            EXT_SKILLS["GoGogot 风格免编译外部技能<br/>/opt/server-go/skills/* (skill.json + JSON-Lines 子进程)"]
+            DATA_DIR["持久化数据目录 (/opt/server-go/data)<br/>yinxiang.db · music_state.db · soul.md · users/*.md"]
+            TTS_OUT["双路分句 TTS 路由 (offline_only)<br/>在线走原生 TTS · 离线/故障零掉句切 Kokoro (127.0.0.1:18091)"]
+            WEB_ADMIN["服务端管理与扩展工作台 (:18094/admin)<br/>全参数热更新 · 人设画像编辑 · 外部技能在线编写与实测"]
+        end
+
+        REFLEX -->|命中短口令 0ms 直达| MUSIC_SVC
+        REFLEX -->|一切自然语言放行| CTX
+        EINO <-->|原子点播/控制/状态| MUSIC_SVC
+        EINO <-->|工具调用| BUILTIN_SKILLS
+        EINO <-->|隔离环境变量 + 超时保护| EXT_SKILLS
+        MUSIC_SVC -.->|LiveState 注入 & OnTurnEnd 自动续播| CTX
+        DATA_DIR <--> CTX
+        DATA_DIR <--> BUILTIN_SKILLS
+        EINO -->|流式分句文本| TTS_OUT
+
+        WEB_ADMIN -.->|热更新 config.yaml| VAD
+        WEB_ADMIN -.->|热更新策略| EINO
+        WEB_ADMIN -.->|在线读写| DATA_DIR
+        WEB_ADMIN -.->|新建/热扫描/一键测试| EXT_SKILLS
+    end
+
+    WAKE_ACT ==>|WebSocket 上行 PCM 流 + kws 声纹事件| GW
+    MUSIC_SVC ==>|HTTP Range 音频流 (:18080) + RPC PlayURL/控制| SPK_PLAY
+    TTS_OUT ==>|RPC tts_play.sh 或 24kHz PCM 下行流| SPK_PLAY
+    WEB_ADMIN -.->|顶部一键联动跳转| WEB_ZIG
 ```
 
-### 近期核心能力
-- **「换一首」多候选切换**：搜歌（`EinoPlaySong` / `handleLXPlayOpts`）保留最多 20 条排序候选；说「换一首 / 换一个 / 换个版本 / 不是这首 / 不是这个」时自动跨平台去重（同歌名+歌手且时长差 ≤5s）并跳过坏链，本地单曲或重启恢复时支持按歌名懒加载在线候选，歌手歌单与故事剧集仍按队列推进。
-- **网络等待提示与本地秒切**：所有需要加载网络资源的播放/切歌路径（在线点歌、在线歌手、在线选集、在线「换一首」及未解析直链的「下一首」）均并发播放音箱预缓存 `/data/xiaoai-zig/tts_cache/wait_music.mp3`，严格等提示音播完再推送网络音频；Fold6 本地已有文件零提示秒切，且与 `ChatSkill` 1.2s 慢查询提示互斥防叠播。
-- **VAD 防抢切与未说完短句合并**：`fast_cut_silence_ms` 可配置/禁用，`hold_rms_ratio` 自适应低底噪防止句中弱音节被截断，`speechMs < min_speech_ms` 短毛刺 400ms 快过期防回声桥接；对悬空短句（如「播放这个」「帮我放」「我想听」）暂挂 `incomplete_hold_ms` 并与后续语音自动合并（说话中自动顺延）。
-- **追问窗防偷听护栏**：`kwsUtteranceCount` 按每次真实 `kws` 唤醒归零，第 2 句起（含 AI 播报中被 barge-in 打断的录音）若未显式喊「小智」均强制标为 `IsFollowUp = true`；追问窗触顶 `follow_up_max_utterance_drop_ms` 直接丢弃并关窗熄灯，每次唤醒最多允许 `max_clarify_extends` 次反问/兜底续窗，Eino 追问轮检测到旁白杂音直接返回 `[SILENT_OK]` 安静退下。
-- **`/admin/` 网页实时热配置**：`http://<Fold6-IP>:18094/admin/` 支持在线可视化热调全部 VAD/防抢切/防偷听参数（`silence_ms`、`fast_cut_silence_ms`、`hold_rms_ratio`、`incomplete_hold_ms`、`incomplete_phrases`、`rms_threshold`、`min_speech_ms`、`max_utterance_ms`、`pre_roll_ms`、`wake_window_sec`、`kws_suppress_ms`、`barge_in_*`、`follow_up_max_utterance_drop_ms`、`max_clarify_extends`）以及唤醒/近音容错词表，原子写回 `config.yaml` 无需重启。
+### 核心特性一览
+- **两级远场唤醒与防混响吞提示音**：端侧常驻 Zipformer 以 `0.20` 高灵敏召回远场轻声细语，唤醒瞬间核对 96 维声纹（家人 `sim ≥ 0.84` 按 `0.20 / 0.22` 放行，非家人/电视/绘本串音抬高至 `0.34 / 0.36`）；连说检测强制延后 `200ms` 并校验非混响衰减态，确保单喊唤醒词干脆应答「在呢」。
+- **双端自适应底噪、未说完合并与防偷听护栏**：端侧待命期实时跟踪 `ambient_rms_ema` 动态抬升上行增益起跳线，配合服务端 `ASRSkill` 自适应底噪判停解决高底噪拖尾；悬空半句（如「播放这个」「帮我放」）自动暂挂合并；同一唤醒会话第 2 句起（含播报中途被 `barge-in` 打断的录音）强制按追问态管控，触顶长背景闲聊自动丢弃关窗，旁白杂音返回 `[SILENT_OK]` 静默退下。
+- **Eino 流式大脑、`LiveState` 实时曲目注入与 `status=0` 断点真续播**：全部自然语言走 CloudWeGo Eino `react.Agent` 强类型工具编排；每轮 0ms 注入当前播放快照（问「播放的什么歌」零工具单轮秒答），回答完毕后针对 LX06 `mediaplayer` `status=0` 空闲态自动走 HTTP Range `StartOffsetMs` 断点重推流续播；支持「换一首」跨平台 20 候选去重切换与预缓存网络等待音。
+- **双端全参数网页热调与免 SSH 扩展工作台**：音箱 `:8080` 与服务端 `:18094/admin` 覆盖全部声学、两级声纹门控、VAD、第 0 层反射口令表与 Eino 策略热更新；`/admin` 内置 `soul.md` 与 `users/<speaker>.md` 在线编辑器，以及 `skills/*` 外部 JSON-Lines 脚本技能在线新建、编辑、热重载与一键实测工作台。
 
 ---
 
@@ -51,16 +100,15 @@ Fold6 Debian 13 · server-go (*:18094 网关与 /admin/, *:18080 音乐 HTTP)
 
 | 指标 | 实测数据 | 硬件/预算红线 |
 |---|---:|---:|
-| `xiaoai-zig` 单二进制（`aarch64-linux-musl`, strip） | **431,576 B (421.5 KiB)** | < 512,000 B |
+| `xiaoai-zig` 单二进制（`aarch64-linux-musl`, strip） | **438,808 B (428.5 KiB)** | < 512,000 B |
 | `arm32` 回退二进制（`arm-linux-musleabihf`） | **380,100 B (371.2 KiB)** | 构建绿灯 |
-| `/data` 持久化总占用（二进制 + 双 `.xz` 模型 + 脚本 + 配置） | **~3.47 MiB** | ≤ 4.00 MiB |
+| `/data` 持久化总占用（二进制 + 双 `.xz` 模型 + 脚本 + 配置） | **~3.48 MiB** | ≤ 4.00 MiB |
 | 真机运行常驻内存 (`VmRSS`) | **11.7 MiB**（3 线程） | 可用内存 ~51 MiB |
 | `/tmp` 运行时解压模型（`tmpfs` 物理内存） | **4.10 MiB** | 零丢包低占 |
 | 6 麦 DSP 延迟（90 ms / 块） | **1.67 ms** | 90 ms |
 | Zipformer Encoder + RNN-T Beam（320 ms / 步） | **132.5 ms + 5.9 ms** | 320 ms（`overruns = 0`） |
 | 声纹 + 老人/小孩提取（2 秒语音） | **39.3 ms**（2 KB 栈帧） | 唤醒瞬间异步零感 |
 | 内置 `--unxz` 解压两份模型（纯 Zig LZMA2） | **2 秒** | 固件默认无 `unxz` |
-
 ---
 
 ## 三、快速上手（怎么用）
@@ -111,7 +159,7 @@ http://<音箱IP>:8080/
    - **自定义唤醒词**：支持一键快捷词，或直接写 `词名=带数字声调拼音`（如 `小智小智=xiao3 zhi4 xiao3 zhi4`、`你好小美=ni3 hao3 xiao3 mei3`），也支持英文 CMU 音素（如 `HH EY1 S IH1 R IY0 :2.2 #0.15 @HEY_SIRI`），自动生成儿童/老人轻声变体并保留 6 条退出指令；
    - **豆包 O2 实时语音**：填入火山 `X-Api-Key`、音色、基础人设与联网搜索 Key；
    - **open-xiaoai**：填入服务端 `ws://...` 地址与多服务切换词；
-   - **6 麦增益与远场调参**：实时调整 `s32_shift`（`14`=原厂、`13`=常规、`12`=远场实测推荐）、`kws_threshold`、`kws_score`、`asr_gain_quiet_rms`、`asr_gain_max`、`kws_debug_phones` 音素调试开关、`playback_gain`、声纹阈值及可选网页访问口令。
+   - **6 麦增益、两级声纹门控与远场调参**：实时调整 `s32_shift`（`14`=原厂、`13`=常规、`12`=远场实测推荐）、`kws_threshold`、`kws_score`、`vp_wake_sim`（高置信声纹门槛）、`owner_wake_idle/play` 与 `guest_wake_idle/play` 分级放行阈值、`wake_delay_idle/play_ms` 与 `cont_skip_*` 防混响吞音参数、`kws_agc_max/target`、`ambient_floor_mult`、`asr_gain_quiet_rms/max`、`kws_debug_phones`、`playback_gain` 及可选网页访问口令。
 
 ### 第 4 步（可选）：部署 `server-go` 服务端（Fold6 Debian 13）
 
@@ -121,7 +169,7 @@ go test ./...
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o build/server-go-arm64 ./cmd/server
 ```
 
-部署至 `/opt/server-go/`（`config.yaml` 保持 `0600`），通过 `systemd` 运行后访问 `http://<Fold6-IP>:18094/admin/` 即可热更新配置、查看记忆与会话记录、调节 VAD/防抢切/防偷听参数及唤醒容错词表。Fold6 端 OpenCL / Hexagon V75 NPU / KleidiAI 部署与本机服务配置见独立仓库 `fold6-headless-server`。
+部署至 `/opt/server-go/`（`config.yaml` 保持 `0600`），通过 `systemd` 运行后浏览器打开 `<Fold6-IP>:18094/admin/` 即可热更新全部 VAD/反射口令/Eino 策略参数、在线编辑 `soul.md` 与声纹成员画像、以及新建/调试免编译外部脚本技能。Fold6 端 OpenCL / Hexagon V75 NPU / KleidiAI 部署与本机服务配置见独立仓库 `fold6-headless-server`。
 
 ### 常用运维与一键恢复原厂
 
@@ -220,7 +268,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o bui
 ├── server-go/
 │   ├── cmd/server/                # 服务端入口与模块装配
 │   ├── internal/
-│   │   ├── admin/                 # /admin/ 嵌入式网页台（VAD/防抢切/容错词热配置、记忆、会话、TTS 测试）
+│   │   ├── admin/                 # /admin/ 嵌入式工作台（全参数热调、soul.md/成员画像编辑、外部技能在线编写与实测）
 │   │   ├── agent/                 # 流式清洗（StreamSanitizer / CoT 与虚假承诺拦截）、提醒调度、联网搜索
 │   │   ├── device/                # 设备会话、RPC、AISpeaking 引用计数、wait cue 预缓存播放
 │   │   ├── einoagent/             # CloudWeGo Eino 智能体内核、SkillPlugin、soul.md、压缩与外部技能加载
